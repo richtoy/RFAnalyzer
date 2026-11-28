@@ -129,6 +129,11 @@ pub struct RfaApp {
     /// Source stopped by itself (e.g. USB reset after sleep): restart it at this time
     reconnect_at: Option<f64>,
     reconnect_tries: u32,
+    /// Stop was pressed but the engine has not yet reported `running = false`. `Cmd::Stop`
+    /// is handled asynchronously (stopping an RTL-SDR can take a few hundred ms while the
+    /// driver cancels its USB transfers), so until then the shared status still says
+    /// running and must not switch the app back to "running" (that made Stop need two presses).
+    stop_pending: bool,
     /// (audio callback count, when it last changed): detects a stream that stopped silently.
     audio_watch: (u32, f64),
     next_default_check: f64,
@@ -236,6 +241,7 @@ impl RfaApp {
             saved_settings: String::new(),
             reconnect_at: None,
             reconnect_tries: 0,
+            stop_pending: false,
             audio_watch: (0, 0.0),
             next_default_check: 5.0,
             s,
@@ -465,6 +471,7 @@ impl RfaApp {
         } else {
             self.ensure_channel_in_band();
         }
+        self.stop_pending = false;
         self.engine.send(Cmd::Start(self.s.source.clone()));
         self.last_src = Some(self.s.source.clone());
         self.view.clear();
@@ -478,6 +485,7 @@ impl RfaApp {
         }
         self.reconnect_at = None;
         self.reconnect_tries = 0;
+        self.stop_pending = true;
         self.engine.send(Cmd::Stop);
         self.running = false;
         self.scan = None;
@@ -497,7 +505,18 @@ impl RfaApp {
         // take ownership of the queued frames, leaving the engine's queue empty
         let frames: Vec<_> = st.frames.drain(..).collect();
         let was_running = self.running;
-        self.running = st.running || (self.running && st.error.is_none());
+        if self.stop_pending {
+            // the user stopped the source: stay stopped whatever the stale status says, and
+            // ignore the "source stopped" error the driver thread may raise while shutting down
+            // (it must not trigger an auto-reconnect)
+            self.running = false;
+            if !st.running {
+                self.stop_pending = false;
+            }
+            st.error = None;
+        } else {
+            self.running = st.running || (self.running && st.error.is_none());
+        }
         if !st.running && st.error.is_some() {
             self.running = false;
         }
