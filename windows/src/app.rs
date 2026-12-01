@@ -995,9 +995,9 @@ impl RfaApp {
 
     fn top_bar(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 12.0;
+            ui.spacing_mut().item_spacing.x = 6.0;
             let (label, col) = if self.running { ("■  Stop", Color32::from_rgb(190, 50, 50)) } else { ("▶  Start", Color32::from_rgb(40, 140, 70)) };
-            if ui.add(egui::Button::new(RichText::new(label).size(20.0).color(Color32::WHITE)).fill(col).min_size(egui::vec2(120.0, 44.0))).clicked() {
+            if ui.add(egui::Button::new(RichText::new(label).size(16.0).color(Color32::WHITE)).fill(col).min_size(egui::vec2(96.0, 36.0))).clicked() {
                 self.toggle_run();
             }
             ui.vertical(|ui| {
@@ -1009,7 +1009,7 @@ impl RfaApp {
             // channel frequency
             let freq = self.channel_freq();
             let editable = self.s.mode != Mode::Dab;
-            if let Some(nf) = frequency_display(ui, "chan", freq, 40.0, editable) {
+            if let Some(nf) = frequency_display(ui, "chan", freq, 32.0, editable) {
                 if self.s.mode == Mode::Off {
                     self.s.channel_freq = nf;
                     self.s.source.frequency = nf;
@@ -1019,7 +1019,7 @@ impl RfaApp {
             }
             ui.label(RichText::new("Hz").weak());
             ui.vertical(|ui| {
-                let r = ui.add(egui::TextEdit::singleline(&mut self.freq_input).hint_text("Go to… (e.g. 97.3)").desired_width(130.0));
+                let r = ui.add(egui::TextEdit::singleline(&mut self.freq_input).hint_text("Go to…").desired_width(80.0));
                 if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                     if let Some(f) = parse_frequency(&self.freq_input) {
                         if self.s.mode == Mode::Dab {
@@ -1043,17 +1043,29 @@ impl RfaApp {
                 }
             });
             ui.separator();
-            // modes
+            // modes: compact buttons; the status line below is clipped to the button row's width
+            // so a long description never widens the bar
             ui.vertical(|ui| {
-                ui.horizontal(|ui| {
+                let row = ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 3.0;
+                    ui.spacing_mut().button_padding = egui::vec2(5.0, 2.0);
                     for m in Mode::ALL {
                         let sel = self.s.mode == m;
-                        let b = egui::Button::selectable(sel, RichText::new(m.name()).size(15.0).strong()).min_size(egui::vec2(48.0, 26.0));
+                        let b = egui::Button::selectable(sel, RichText::new(m.name()).size(12.5).strong()).min_size(egui::vec2(0.0, 22.0));
                         if ui.add(b).on_hover_text(m.description()).clicked() {
                             self.set_mode(m);
                         }
                     }
+                    // next phase: Wi-Fi and Bluetooth analysis (2.4 GHz, needs the HackRF)
+                    for (name, tip) in [
+                        ("WIFI", "Wi-Fi (2.4 GHz): channel occupancy, beacons and packet timing. Planned for the next phase; needs the HackRF."),
+                        ("BT", "Bluetooth / BLE (2.4 GHz): advertising channels and frequency hopping. Planned for the next phase; needs the HackRF."),
+                    ] {
+                        ui.add_enabled(false, egui::Button::new(RichText::new(name).size(12.5).strong()).min_size(egui::vec2(0.0, 22.0)))
+                            .on_disabled_hover_text(tip);
+                    }
                 });
+                ui.set_max_width(row.response.rect.width());
                 // status line under the modes
                 let txt = match self.s.mode {
                     Mode::Wfm => {
@@ -1073,7 +1085,7 @@ impl RfaApp {
                         .unwrap_or_else(|| "DAB+ (start the source)".into()),
                     _ => self.s.mode.description().to_string(),
                 };
-                ui.label(RichText::new(txt).weak());
+                ui.add(egui::Label::new(RichText::new(txt).weak()).truncate());
             });
             ui.separator();
             // level meter
@@ -1081,8 +1093,9 @@ impl RfaApp {
                 let lvl = if self.s.mode == Mode::Off { self.input_db } else { self.channel_db };
                 let frac = ((lvl + 100.0) / 80.0).clamp(0.0, 1.0);
                 let col = if self.s.squelch_enabled && !self.squelch_open { Color32::from_rgb(120, 120, 120) } else { Color32::from_rgb(60, 180, 90) };
-                ui.add(egui::ProgressBar::new(frac).desired_width(140.0).fill(col).text(format!("{lvl:.1} dB")));
+                ui.add(egui::ProgressBar::new(frac).desired_width(96.0).fill(col).text(format!("{lvl:.1} dB")));
                 ui.horizontal(|ui| {
+                    ui.spacing_mut().slider_width = 64.0;
                     let mute = if self.s.muted { "🔇" } else { "🔊" };
                     if ui.button(mute).on_hover_text("Mute (M)").clicked() {
                         self.s.muted = !self.s.muted;
@@ -1092,15 +1105,15 @@ impl RfaApp {
             });
             ui.separator();
             let rec = self.recording.is_some();
-            let rec_label = if rec { RichText::new("⏺ Recording").color(Color32::from_rgb(230, 60, 60)) } else { RichText::new("⏺ Record") };
-            if ui.add(egui::Button::new(rec_label.size(16.0)).min_size(egui::vec2(110.0, 36.0))).clicked() {
+            let rec_label = if rec { RichText::new("⏺ Rec").color(Color32::from_rgb(230, 60, 60)) } else { RichText::new("⏺ Rec") };
+            if ui.add(egui::Button::new(rec_label.size(14.0)).min_size(egui::vec2(0.0, 30.0))).on_hover_text("Record IQ or audio (see the Recording tab)").clicked() {
                 if rec { self.stop_recording() } else { self.start_recording() }
             }
             if let Some(r) = &self.recording {
                 ui.label(format!("{:.1} MB\n{:.0} s", r.bytes as f64 / 1e6, r.seconds));
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.menu_button(RichText::new("☰").size(20.0), |ui| {
+                ui.menu_button(RichText::new("⚙").size(20.0), |ui| {
                     ui.checkbox(&mut self.s.show_side_panel, "Settings panel");
                     ui.checkbox(&mut self.s.show_info_panel, "Info panel (RDS / DAB)");
                     ui.checkbox(&mut self.s.display.dark, "Dark theme");
