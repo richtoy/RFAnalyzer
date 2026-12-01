@@ -995,7 +995,7 @@ impl RfaApp {
 
     fn top_bar(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 8.0;
+            ui.spacing_mut().item_spacing.x = 6.0;
             let (label, col) = if self.running { ("■  Stop", Color32::from_rgb(190, 50, 50)) } else { ("▶  Start", Color32::from_rgb(40, 140, 70)) };
             if ui.add(egui::Button::new(RichText::new(label).size(16.0).color(Color32::WHITE)).fill(col).min_size(egui::vec2(96.0, 36.0))).clicked() {
                 self.toggle_run();
@@ -1019,7 +1019,7 @@ impl RfaApp {
             }
             ui.label(RichText::new("Hz").weak());
             ui.vertical(|ui| {
-                let r = ui.add(egui::TextEdit::singleline(&mut self.freq_input).hint_text("Go to… (e.g. 97.3)").desired_width(110.0));
+                let r = ui.add(egui::TextEdit::singleline(&mut self.freq_input).hint_text("Go to…").desired_width(80.0));
                 if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                     if let Some(f) = parse_frequency(&self.freq_input) {
                         if self.s.mode == Mode::Dab {
@@ -1093,8 +1093,9 @@ impl RfaApp {
                 let lvl = if self.s.mode == Mode::Off { self.input_db } else { self.channel_db };
                 let frac = ((lvl + 100.0) / 80.0).clamp(0.0, 1.0);
                 let col = if self.s.squelch_enabled && !self.squelch_open { Color32::from_rgb(120, 120, 120) } else { Color32::from_rgb(60, 180, 90) };
-                ui.add(egui::ProgressBar::new(frac).desired_width(120.0).fill(col).text(format!("{lvl:.1} dB")));
+                ui.add(egui::ProgressBar::new(frac).desired_width(96.0).fill(col).text(format!("{lvl:.1} dB")));
                 ui.horizontal(|ui| {
+                    ui.spacing_mut().slider_width = 64.0;
                     let mute = if self.s.muted { "🔇" } else { "🔊" };
                     if ui.button(mute).on_hover_text("Mute (M)").clicked() {
                         self.s.muted = !self.s.muted;
@@ -1104,8 +1105,8 @@ impl RfaApp {
             });
             ui.separator();
             let rec = self.recording.is_some();
-            let rec_label = if rec { RichText::new("⏺ Recording").color(Color32::from_rgb(230, 60, 60)) } else { RichText::new("⏺ Record") };
-            if ui.add(egui::Button::new(rec_label.size(14.0)).min_size(egui::vec2(96.0, 30.0))).clicked() {
+            let rec_label = if rec { RichText::new("⏺ Rec").color(Color32::from_rgb(230, 60, 60)) } else { RichText::new("⏺ Rec") };
+            if ui.add(egui::Button::new(rec_label.size(14.0)).min_size(egui::vec2(0.0, 30.0))).on_hover_text("Record IQ or audio (see the Recording tab)").clicked() {
                 if rec { self.stop_recording() } else { self.start_recording() }
             }
             if let Some(r) = &self.recording {
