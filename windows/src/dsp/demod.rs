@@ -305,6 +305,8 @@ impl Demod {
             Mode::Off | Mode::Dab => Demod::Off,
             Mode::Am => Demod::Am(AmDemod::new(rate, width)),
             Mode::Nfm => Demod::Nfm(NfmDemod::new(rate, width)),
+            // LAB: FM audio so FSK can be heard; the analysis runs in dsp::lab
+            Mode::Lab => Demod::Nfm(NfmDemod::new(rate, width)),
             Mode::Wfm => Demod::Wfm(Box::new(WfmDemod::new(rate, width))),
             Mode::Lsb => Demod::Ssb(SsbDemod::new(rate, width, false)),
             Mode::Usb => Demod::Ssb(SsbDemod::new(rate, width, true)),

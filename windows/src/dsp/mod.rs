@@ -6,6 +6,7 @@
 //! signal, which `crate::rds` decodes. `spectrum::SpectrumProcessor` works on the raw IQ.
 pub mod demod;
 pub mod filters;
+pub mod lab;
 pub mod mpx;
 pub mod resampler;
 pub mod sincos;

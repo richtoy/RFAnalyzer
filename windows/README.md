@@ -5,6 +5,10 @@ spectrum + waterfall, AM / NFM / WFM / LSB / USB / CW demodulation, squelch, raw
 playback, FM stereo + RDS (with a full details window), and DAB/DAB+ with scanning, slideshow, DLS
 and technical screens (services, ensemble/CU map, signal/constellation, now playing).
 
+Windows-only additions for RF teaching (see below): a **LAB** mode that decodes test signals, a
+**Measure** tab, and a link to the [ADF Lab](https://github.com/richtoy/esp32-adf4351-lab)
+transmitter (ESP32 + ADF4351).
+
 ## Running
 
 `rfanalyzer.exe` is self-contained (no extra DLLs). Settings live in `%APPDATA%\RFAnalyzer`,
@@ -20,8 +24,26 @@ recordings go to `%USERPROFILE%\RFAnalyzer recordings` by default.
 
 Good DAB settings: RTL-SDR AGC off, gain 30-40 dB; HackRF amp on, LNA 24, VGA 40.
 
+### LAB mode (test signals)
+192 kS/s channel, 1–90 kHz wide. Decodes 2-FSK, 4-FSK, OOK, 4-ASK and Morse:
+- frequency-vs-time and amplitude-vs-time traces (optionally frozen at each burst), eye diagram
+  and symbol-level histogram;
+- carrier offset, tone spacing, measured symbol rate, SNR;
+- frames `AA AA AA AA | 2D D4 | len | payload | CRC-16/CCITT-FALSE` (MSB first; 4-level schemes
+  Gray-coded 00, 01, 11, 10) shown as text with the CRC result, frames OK/bad and error rate.
+
+**Link to ADF Lab** reads `http://adflab.local/api/rf` once a second. With **follow** ticked, LAB
+copies the transmitter's modulation, rate and frequency, and counts the frames that match what was
+sent. It also shows the PLL settings and the frequency error between receiver and transmitter.
+
+### Measure tab
+Strongest signal (interpolated frequency and level), other peaks in dBc, noise floor, SNR, 99 %
+occupied bandwidth, phase noise at 1 k/10 k/100 k/1 MHz offsets, optional 1 s max hold, and a
+peak-frequency history that finds hop channels, spacing, dwell and hop rate (time resolution is one
+spectrum frame).
+
 ### Command line
-`rfanalyzer.exe [file] [--file F] [--mode am|nfm|wfm|lsb|usb|cw|dab] [--freq 97.3M] [--dab-channel 12C] [--start]`
+`rfanalyzer.exe [file] [--file F] [--mode am|nfm|wfm|lsb|usb|cw|dab|lab] [--freq 97.3M] [--dab-channel 12C] [--start]`
 
 Testing helpers: `--fm-scan` (scan the FM band into the presets, log in `%APPDATA%\RFAnalyzer\fm_scan_log.txt`), `--scan N [--scan-lna-step D]` (DAB scans, log in `dab_scan_log.txt`), `--quit-after-scan`.
 
