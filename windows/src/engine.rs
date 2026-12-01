@@ -23,6 +23,7 @@ use crate::audio::AudioShared;
 use crate::dab::model::DabState;
 use crate::dab::receiver::{DabReceiver, INPUT_RATE as DAB_RATE};
 use crate::dsp::demod::Demod;
+use crate::dsp::lab::{LabAnalyzer, LabParams, LabStatus};
 use crate::dsp::resampler::Channelizer;
 use crate::dsp::spectrum::SpectrumProcessor;
 use crate::dsp::C32;
@@ -67,6 +68,10 @@ pub enum Cmd {
     DabRemembered(HashMap<String, u32>),
     /// Compute the MPX spectrum (costs CPU, so only while that view is open).
     MpxView(bool),
+    /// LAB mode analyser settings.
+    Lab(LabParams),
+    /// Clear LAB counters and decoded frames.
+    LabReset,
 }
 
 /// One FFT line for the spectrum/waterfall. The UI drains these from `Status::frames`.
@@ -138,6 +143,8 @@ pub struct Status {
     pub fixed_tuning: Option<(u64, u32)>,
     pub fm: FmStats,
     pub mpx_spectrum: Vec<f32>,
+    /// LAB mode analysis, refreshed about 10 times a second while LAB is on.
+    pub lab: Option<LabStatus>,
     /// Snapshot of the RDS station state; None until a PI has been decoded.
     pub rds: Option<RdsStation>,
     pub rds_stats: RdsStats,
@@ -203,6 +210,10 @@ struct Worker {
     demod: Demod,
     /// Built lazily for the current (input rate, mode); rebuilt when `chan_key` changes.
     channelizer: Option<Channelizer>,
+    /// LAB analyser (created on first use in LAB mode) and its settings
+    lab: Option<LabAnalyzer>,
+    lab_params: Option<LabParams>,
+    lab_published: Instant,
     chan_key: (u32, Mode),
     /// Created lazily in WFM when RDS is on; dropped (= reset) on station change.
     rds: Option<RdsDecoder>,
@@ -252,6 +263,9 @@ impl Worker {
             demod_params: DemodParams { mode: Mode::Off, width: 0, channel_freq: 0, stereo: true, deemphasis_us: 50.0, rds: true },
             demod: Demod::Off,
             channelizer: None,
+            lab: None,
+            lab_params: None,
+            lab_published: Instant::now(),
             chan_key: (0, Mode::Off),
             rds: None,
             dab: DabReceiver::new(),
@@ -434,6 +448,17 @@ impl Worker {
             Cmd::DabSelect(sid) => self.dab.select(sid),
             Cmd::DabRemembered(m) => self.dab.remembered = m,
             Cmd::MpxView(on) => self.mpx_view = on,
+            Cmd::Lab(p) => {
+                if let Some(l) = self.lab.as_mut() {
+                    l.set_params(p.clone());
+                }
+                self.lab_params = Some(p);
+            }
+            Cmd::LabReset => {
+                if let Some(l) = self.lab.as_mut() {
+                    l.reset_stats();
+                }
+            }
         }
     }
 
@@ -592,6 +617,23 @@ impl Worker {
                 ch.process(&blk.samples, &mut self.bb);
                 let in_band = offset.abs() < rate / 2.0;
                 self.demod.process(&self.bb, &mut self.audio_buf);
+                // LAB: test-signal analysis on the same baseband
+                if mode == Mode::Lab {
+                    if let Some(lp) = &self.lab_params {
+                        let lab = self.lab.get_or_insert_with(|| LabAnalyzer::new(out_rate as f64, lp.clone()));
+                        if in_band {
+                            lab.process(&self.bb);
+                        }
+                        if self.lab_published.elapsed() >= Duration::from_millis(100) {
+                            self.lab_published = Instant::now();
+                            let snap = lab.status(1200);
+                            self.status.lock().lab = Some(snap);
+                        }
+                    }
+                } else if self.lab.is_some() {
+                    self.lab = None;
+                    self.status.lock().lab = None;
+                }
                 // WFM: hand the MPX produced by this block to RDS and the MPX view
                 if let Demod::Wfm(w) = &mut self.demod {
                     let mpx = &w.mpx.mpx;

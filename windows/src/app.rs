@@ -30,6 +30,7 @@ pub enum SideTab {
     Display,
     Recording,
     Bookmarks,
+    Measure,
 }
 
 /// DAB scan steps per channel: wait for the tune to take effect, wait for OFDM sync (4 s),
@@ -81,6 +82,22 @@ pub struct RfaApp {
     pub rds_stats: RdsStats,
     pub mpx: Vec<f32>,
     pub dab: Option<DabState>,
+    /// LAB mode snapshot from the engine
+    pub lab: Option<crate::dsp::lab::LabStatus>,
+    last_lab: Option<crate::dsp::lab::LabParams>,
+    /// (frames identical to what ADF Lab sent, frames compared) and frames already counted
+    pub lab_match: (u64, u64),
+    pub lab_seen_frames: u64,
+    /// ADF Lab link
+    pub link: crate::link::Link,
+    pub link_status: crate::link::LinkStatus,
+    /// Measure tab
+    pub meas: crate::measure::Measurements,
+    pub meas_ignore_dc: bool,
+    pub meas_hold: bool,
+    meas_hold_buf: Vec<f32>,
+    meas_hold_t: f64,
+    pub peak_track: crate::measure::PeakTrack,
     pub dab_error: Option<String>,
     pub overflows: u64,
     // what was sent to the engine last
@@ -203,6 +220,18 @@ impl RfaApp {
             rds_stats: RdsStats::default(),
             mpx: Vec::new(),
             dab: None,
+            lab: None,
+            last_lab: None,
+            lab_match: (0, 0),
+            lab_seen_frames: 0,
+            link: crate::link::Link::spawn(),
+            link_status: Default::default(),
+            meas: Default::default(),
+            meas_ignore_dc: true,
+            meas_hold: false,
+            meas_hold_buf: Vec::new(),
+            meas_hold_t: 0.0,
+            peak_track: crate::measure::PeakTrack::new(20.0),
             dab_error: None,
             overflows: 0,
             last_src: None,
@@ -447,6 +476,14 @@ impl RfaApp {
             self.engine.send(Cmd::MpxView(mpx_view));
             self.last_mpx_view = mpx_view;
         }
+        let l = &self.s.lab;
+        let lp = crate::dsp::lab::LabParams { modulation: l.modulation, baud: l.baud, baud_auto: l.baud_auto, window_s: l.window_s, trigger: l.trigger, width: self.s.width(Mode::Lab) };
+        if force || self.last_lab.as_ref() != Some(&lp) {
+            self.engine.send(Cmd::Lab(lp.clone()));
+            self.last_lab = Some(lp);
+        }
+        self.link.configure(self.s.lab.link, &self.s.lab.link_host);
+        self.link_status = self.link.status();
         self.audio.set_volume(self.s.volume);
         self.audio.set_muted(self.s.muted);
     }
@@ -558,6 +595,10 @@ impl RfaApp {
             self.mpx = st.mpx_spectrum.clone();
         }
         self.dab = st.dab.clone();
+        match (&st.lab, &self.lab) {
+            (Some(n), Some(o)) if n.serial == o.serial => {}
+            _ => self.lab = st.lab.clone(),
+        }
         self.dab_error = st.dab_error.clone();
         self.overflows = st.overflow_blocks;
         if !st.dab_remembered.is_empty() && st.dab_remembered != self.s.dab_last_service {
@@ -567,6 +608,38 @@ impl RfaApp {
         drop(st);
         if self.fm_scan.is_some() {
             self.fm_scan_frames(&frames);
+        }
+        let want_meas = self.tab == SideTab::Measure && self.s.show_side_panel;
+        if want_meas {
+            let now = self.now();
+            for f in &frames {
+                self.peak_track.push(now, &f.db, f.center, f.rate);
+            }
+            if let Some(f) = frames.last() {
+                let dc = if self.meas_ignore_dc { 2_000.0 } else { 0.0 };
+                if self.meas_hold {
+                    // max hold over ~1 s, restarted every second (and when the frame size changes)
+                    if self.meas_hold_buf.len() != f.db.len() || now - self.meas_hold_t > 1.0 {
+                        if self.meas_hold_buf.len() == f.db.len() {
+                            self.meas = crate::measure::analyse(&self.meas_hold_buf, f.center, f.rate, dc);
+                        }
+                        self.meas_hold_buf = f.db.clone();
+                        self.meas_hold_t = now;
+                    }
+                    for fr in &frames {
+                        if fr.db.len() == self.meas_hold_buf.len() {
+                            for (h, &v) in self.meas_hold_buf.iter_mut().zip(&fr.db) {
+                                *h = h.max(v);
+                            }
+                        }
+                    }
+                    if !self.meas.valid {
+                        self.meas = crate::measure::analyse(&self.meas_hold_buf, f.center, f.rate, dc);
+                    }
+                } else {
+                    self.meas = crate::measure::analyse(&f.db, f.center, f.rate, dc);
+                }
+            }
         }
         let d = &self.s.display;
         for f in frames {
@@ -1205,7 +1278,8 @@ impl eframe::App for RfaApp {
         if self.s.show_side_panel {
             egui::Panel::left("side").default_size(340.0).min_size(260.0).show(ui, |ui| self.side_panel(ui));
         }
-        let info_wanted = self.s.show_info_panel && matches!(self.s.mode, Mode::Wfm | Mode::Dab);
+        let info_wanted = self.s.show_info_panel && matches!(self.s.mode, Mode::Wfm | Mode::Dab | Mode::Lab);
+        self.lab_follow();
         if info_wanted {
             egui::Panel::right("info").default_size(400.0).min_size(300.0).show(ui, |ui| self.info_panel(ui));
         }

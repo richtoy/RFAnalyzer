@@ -18,6 +18,8 @@ mod dab;
 mod dsp;
 mod engine;
 mod fmscan;
+mod link;
+mod measure;
 mod rds;
 mod settings;
 mod source;

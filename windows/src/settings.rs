@@ -19,10 +19,12 @@ pub enum Mode {
     Usb,
     Cw,
     Dab,
+    /// Test-signal analysis: FSK/OOK/ASK/Morse decoder, frequency trace, eye diagram
+    Lab,
 }
 
 impl Mode {
-    pub const ALL: [Mode; 8] = [Mode::Off, Mode::Am, Mode::Nfm, Mode::Wfm, Mode::Lsb, Mode::Usb, Mode::Cw, Mode::Dab];
+    pub const ALL: [Mode; 9] = [Mode::Off, Mode::Am, Mode::Nfm, Mode::Wfm, Mode::Lsb, Mode::Usb, Mode::Cw, Mode::Dab, Mode::Lab];
     pub fn name(self) -> &'static str {
         match self {
             Mode::Off => "OFF",
@@ -33,6 +35,7 @@ impl Mode {
             Mode::Usb => "USB",
             Mode::Cw => "CW",
             Mode::Dab => "DAB+",
+            Mode::Lab => "LAB",
         }
     }
     pub fn description(self) -> &'static str {
@@ -45,6 +48,7 @@ impl Mode {
             Mode::Usb => "Upper sideband: HF/VHF voice above 10 MHz",
             Mode::Cw => "Continuous wave: Morse code",
             Mode::Dab => "DAB/DAB+ digital radio (Band III)",
+            Mode::Lab => "Test signals: FSK/OOK/ASK/Morse decoder, frequency trace, eye diagram",
         }
     }
     /// Demodulator input rate.
@@ -55,6 +59,7 @@ impl Mode {
             Mode::Wfm => 192_000,
             Mode::Cw => 48_000,
             Mode::Dab => 2_048_000,
+            Mode::Lab => 192_000,
         }
     }
     pub fn width_range(self) -> (u32, u32) {
@@ -66,6 +71,7 @@ impl Mode {
             Mode::Lsb | Mode::Usb => (1_500, 5_000),
             Mode::Cw => (100, 600),
             Mode::Dab => (768_000, 768_000),
+            Mode::Lab => (1_000, 90_000),
         }
     }
     pub fn default_width(self) -> u32 {
@@ -77,6 +83,7 @@ impl Mode {
             Mode::Lsb | Mode::Usb => 2_800,
             Mode::Cw => 200,
             Mode::Dab => 768_000,
+            Mode::Lab => 40_000,
         }
     }
     pub fn tune_steps(self) -> &'static [u32] {
@@ -88,6 +95,7 @@ impl Mode {
             Mode::Lsb | Mode::Usb => &[10, 50, 100, 500, 1_000],
             Mode::Cw => &[10, 20, 50, 100, 500],
             Mode::Dab => &[1_000, 8_000, 16_000],
+            Mode::Lab => &[100, 1_000, 5_000, 12_500, 25_000, 100_000],
         }
     }
     pub fn default_step(self) -> u32 {
@@ -99,6 +107,7 @@ impl Mode {
             Mode::Lsb | Mode::Usb => 100,
             Mode::Cw => 50,
             Mode::Dab => 16_000,
+            Mode::Lab => 1_000,
         }
     }
     /// The channel's extent relative to the channel frequency, for the spectrum overlay
@@ -107,7 +116,7 @@ impl Mode {
         let w = width as f64;
         match self {
             Mode::Off => (0.0, 0.0),
-            Mode::Am | Mode::Nfm | Mode::Wfm | Mode::Dab => (-w, w),
+            Mode::Am | Mode::Nfm | Mode::Wfm | Mode::Dab | Mode::Lab => (-w, w),
             Mode::Lsb => (-w, 0.0),
             Mode::Usb => (0.0, w),
             Mode::Cw => (-w / 2.0, w / 2.0),
@@ -347,6 +356,30 @@ pub struct Settings {
     pub fm_scan: crate::fmscan::FmScanConfig,
     pub show_side_panel: bool,
     pub show_info_panel: bool,
+    /// LAB mode (test-signal analysis) and the ADF Lab link
+    pub lab: LabConfig,
+}
+
+/// Settings for LAB mode and the link to an ADF Lab transmitter.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LabConfig {
+    pub modulation: crate::dsp::lab::LabMod,
+    pub baud: f32,
+    pub baud_auto: bool,
+    /// trace window, seconds
+    pub window_s: f32,
+    pub trigger: bool,
+    /// poll an ADF Lab transmitter for its settings (http://host/api/rf)
+    pub link: bool,
+    pub link_host: String,
+    /// follow the transmitter: copy its modulation/rate and keep the channel on its frequency
+    pub follow: bool,
+}
+impl Default for LabConfig {
+    fn default() -> Self {
+        Self { modulation: Default::default(), baud: 100.0, baud_auto: false, window_s: 0.2, trigger: true, link: false, link_host: "adflab.local".into(), follow: true }
+    }
 }
 
 impl Default for Settings {
@@ -378,6 +411,7 @@ impl Default for Settings {
             fm_scan: Default::default(),
             show_side_panel: true,
             show_info_panel: true,
+            lab: LabConfig::default(),
         }
     }
 }

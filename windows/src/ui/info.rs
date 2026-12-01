@@ -39,10 +39,17 @@ impl RfaApp {
     }
 
     pub fn info_panel(&mut self, ui: &mut egui::Ui) {
-        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| match self.s.mode {
+        // both directions: content wider than the panel scrolls instead of widening the panel
+        // (a panel that changes width every frame moves its buttons and loses clicks)
+        let w = ui.available_width();
+        egui::ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| {
+            ui.set_max_width(w); // wrap text at the panel width
+            match self.s.mode {
             Mode::Wfm => self.rds_panel(ui),
             Mode::Dab => self.dab_panel(ui),
+            Mode::Lab => self.lab_panel(ui),
             _ => {}
+            }
         });
     }
 

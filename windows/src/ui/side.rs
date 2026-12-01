@@ -18,17 +18,25 @@ impl RfaApp {
                 (SideTab::Display, "Display"),
                 (SideTab::Recording, "Recording"),
                 (SideTab::Bookmarks, "Bookmarks"),
+                (SideTab::Measure, "Measure"),
             ] {
                 ui.selectable_value(&mut self.tab, t, RichText::new(name).size(15.0));
             }
         });
         ui.separator();
-        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| match self.tab {
-            SideTab::Source => self.source_tab(ui),
-            SideTab::Demod => self.demod_tab(ui),
-            SideTab::Display => self.display_tab(ui),
-            SideTab::Recording => self.recording_tab(ui),
-            SideTab::Bookmarks => self.bookmarks_tab(ui),
+        // both directions, wrapping at the panel width: over-wide content scrolls instead of
+        // widening the panel (a panel that changes width every frame loses clicks)
+        let w = ui.available_width();
+        egui::ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| {
+            ui.set_max_width(w);
+            match self.tab {
+                SideTab::Source => self.source_tab(ui),
+                SideTab::Demod => self.demod_tab(ui),
+                SideTab::Display => self.display_tab(ui),
+                SideTab::Recording => self.recording_tab(ui),
+                SideTab::Bookmarks => self.bookmarks_tab(ui),
+                SideTab::Measure => self.measure_tab(ui),
+            }
         });
     }
 
