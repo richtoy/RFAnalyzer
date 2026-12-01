@@ -1113,7 +1113,7 @@ impl RfaApp {
                 ui.label(format!("{:.1} MB\n{:.0} s", r.bytes as f64 / 1e6, r.seconds));
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.menu_button(RichText::new("☰").size(20.0), |ui| {
+                ui.menu_button(RichText::new("⚙").size(20.0), |ui| {
                     ui.checkbox(&mut self.s.show_side_panel, "Settings panel");
                     ui.checkbox(&mut self.s.show_info_panel, "Info panel (RDS / DAB)");
                     ui.checkbox(&mut self.s.display.dark, "Dark theme");
