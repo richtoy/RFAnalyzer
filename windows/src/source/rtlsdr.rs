@@ -3,7 +3,10 @@
 //! The library is normally linked statically (feature `static-sdr`, built by build.rs); the
 //! DLL loader path remains for builds without it. Either way the functions end up in an
 //! [`Api`] table of function pointers, so the rest of the code doesn't care which.
-//! Reading uses `rtlsdr_read_sync` in a loop on our own thread.
+//! Reading uses `rtlsdr_read_async` (a ring of USB transfers kept queued by librtlsdr) on our
+//! own thread. A `rtlsdr_read_sync` loop leaves a gap between transfers in which the dongle's
+//! FIFO overflows: about 1–2 ms of samples were lost 20 times a second, enough to break any
+//! symbol timing (LAB frames) even though the spectrum looked fine.
 
 #[allow(unused_imports)]
 use super::{convert_u8, hw_freq, load_library, IqBlock, SendPtr, Source};
@@ -16,6 +19,8 @@ use std::thread::JoinHandle;
 
 /// Opaque `rtlsdr_dev_t*` handle.
 type Dev = *mut c_void;
+/// `rtlsdr_read_async_cb_t`: called by librtlsdr with each filled transfer.
+type ReadAsyncCb = unsafe extern "C" fn(*mut u8, u32, *mut c_void);
 
 /// librtlsdr entry points as function pointers. `_lib` keeps a dynamically loaded DLL alive
 /// for as long as the pointers are in use (None when statically linked).
@@ -34,7 +39,8 @@ struct Api {
     set_agc_mode: unsafe extern "C" fn(Dev, c_int) -> c_int,
     set_direct_sampling: unsafe extern "C" fn(Dev, c_int) -> c_int,
     reset_buffer: unsafe extern "C" fn(Dev) -> c_int,
-    read_sync: unsafe extern "C" fn(Dev, *mut c_void, c_int, *mut c_int) -> c_int,
+    read_async: unsafe extern "C" fn(Dev, ReadAsyncCb, *mut c_void, u32, u32) -> c_int,
+    cancel_async: unsafe extern "C" fn(Dev) -> c_int,
     set_bias_tee: Option<unsafe extern "C" fn(Dev, c_int) -> c_int>,
     get_tuner_type: unsafe extern "C" fn(Dev) -> c_int,
 }
@@ -57,7 +63,8 @@ mod linked {
         pub fn rtlsdr_set_agc_mode(d: Dev, on: c_int) -> c_int;
         pub fn rtlsdr_set_direct_sampling(d: Dev, on: c_int) -> c_int;
         pub fn rtlsdr_reset_buffer(d: Dev) -> c_int;
-        pub fn rtlsdr_read_sync(d: Dev, buf: *mut c_void, len: c_int, n: *mut c_int) -> c_int;
+        pub fn rtlsdr_read_async(d: Dev, cb: super::ReadAsyncCb, ctx: *mut c_void, buf_num: u32, buf_len: u32) -> c_int;
+        pub fn rtlsdr_cancel_async(d: Dev) -> c_int;
         pub fn rtlsdr_set_bias_tee(d: Dev, on: c_int) -> c_int;
         pub fn rtlsdr_get_tuner_type(d: Dev) -> c_int;
     }
@@ -82,7 +89,8 @@ impl Api {
             set_agc_mode: rtlsdr_set_agc_mode,
             set_direct_sampling: rtlsdr_set_direct_sampling,
             reset_buffer: rtlsdr_reset_buffer,
-            read_sync: rtlsdr_read_sync,
+            read_async: rtlsdr_read_async,
+            cancel_async: rtlsdr_cancel_async,
             set_bias_tee: Some(rtlsdr_set_bias_tee),
             get_tuner_type: rtlsdr_get_tuner_type,
         })
@@ -114,7 +122,8 @@ impl Api {
                 set_agc_mode: sym!("rtlsdr_set_agc_mode"),
                 set_direct_sampling: sym!("rtlsdr_set_direct_sampling"),
                 reset_buffer: sym!("rtlsdr_reset_buffer"),
-                read_sync: sym!("rtlsdr_read_sync"),
+                read_async: sym!("rtlsdr_read_async"),
+                cancel_async: sym!("rtlsdr_cancel_async"),
                 get_tuner_type: sym!("rtlsdr_get_tuner_type"),
                 set_bias_tee,
                 _lib: Some(lib),
@@ -139,7 +148,7 @@ pub fn list_devices() -> Vec<String> {
 }
 
 pub struct RtlSdrSource {
-    /// Shared with the reader thread (Arc) so it can call read_sync.
+    /// Shared with the reader thread (Arc) so it can call read_async / cancel_async.
     api: Arc<Api>,
     dev: SendPtr,
     /// Last applied settings, to send only what changes in `apply`.
@@ -227,10 +236,38 @@ impl RtlSdrSource {
     }
 }
 
+/// What the async callback needs; lives on the reader thread's stack while read_async runs.
+struct RxCtx {
+    tx: Sender<IqBlock>,
+    freq: Arc<AtomicU64>,
+    rate: Arc<AtomicU32>,
+    running: Arc<AtomicBool>,
+    api: Arc<Api>,
+    dev: Dev,
+}
+
+/// librtlsdr calls this on its event thread with each filled transfer (the buffer is only
+/// valid during the call, so it is copied out).
+unsafe extern "C" fn rx_callback(buf: *mut u8, len: u32, ctx: *mut c_void) {
+    let c = unsafe { &*(ctx as *const RxCtx) };
+    if !c.running.load(Ordering::Relaxed) || buf.is_null() || len == 0 {
+        return;
+    }
+    let raw = unsafe { std::slice::from_raw_parts(buf, len as usize) }.to_vec();
+    let mut samples = Vec::new();
+    convert_u8(&raw, &mut samples);
+    let blk = IqBlock { samples, raw, frequency: c.freq.load(Ordering::Relaxed), rate: c.rate.load(Ordering::Relaxed) };
+    if c.tx.send(blk).is_err() {
+        // receiver gone: end streaming
+        c.running.store(false, Ordering::SeqCst);
+        unsafe { (c.api.cancel_async)(c.dev) };
+    }
+}
+
 impl Source for RtlSdrSource {
     fn start(&mut self, tx: Sender<IqBlock>) -> Result<(), String> {
         let api = self.api.clone();
-        let dev = self.dev;
+        let dev = SendPtr(self.dev.0);
         let running = self.running.clone();
         let freq = self.freq.clone();
         let rate = self.rate.clone();
@@ -243,32 +280,13 @@ impl Source for RtlSdrSource {
                 .name("rtlsdr-rx".into())
                 .spawn(move || {
                     let dev = dev;
-                    let mut errors = 0;
-                    while running.load(Ordering::Relaxed) {
-                        let r = rate.load(Ordering::Relaxed);
-                        // ~20 blocks per second, multiple of 512 bytes
-                        let len = ((r as usize * 2 / 20) / 16384).clamp(1, 32) * 16384;
-                        let mut raw = vec![0u8; len];
-                        let mut n_read: c_int = 0;
-                        // blocking read straight into the Vec's buffer; n_read = bytes filled.
-                        // 50 consecutive failures (~0.5 s) = device gone; end the thread
-                        let res = unsafe { (api.read_sync)(dev.0, raw.as_mut_ptr() as *mut c_void, len as c_int, &mut n_read) };
-                        if res < 0 || n_read <= 0 {
-                            errors += 1;
-                            if errors > 50 {
-                                break;
-                            }
-                            std::thread::sleep(std::time::Duration::from_millis(10));
-                            continue;
-                        }
-                        errors = 0;
-                        raw.truncate(n_read as usize);
-                        let mut samples = Vec::new();
-                        convert_u8(&raw, &mut samples);
-                        let blk = IqBlock { samples, raw, frequency: freq.load(Ordering::Relaxed), rate: r };
-                        if tx.send(blk).is_err() {
-                            break;
-                        }
+                    let r = rate.load(Ordering::Relaxed);
+                    // ~20 transfers per second, a multiple of 16 KiB; 12 queued = about 0.6 s of slack
+                    let len = ((r as usize * 2 / 20) / 16384).clamp(1, 32) * 16384;
+                    let ctx = RxCtx { tx, freq, rate, running: running.clone(), api: api.clone(), dev: dev.0 };
+                    // blocks until cancel_async (stop) or a USB error (device gone)
+                    unsafe {
+                        (api.read_async)(dev.0, rx_callback, &ctx as *const RxCtx as *mut c_void, 12, len as u32);
                     }
                     running.store(false, Ordering::SeqCst);
                 })
@@ -280,7 +298,20 @@ impl Source for RtlSdrSource {
     fn stop(&mut self) {
         self.running.store(false, Ordering::SeqCst);
         if let Some(t) = self.thread.take() {
-            let _ = t.join();
+            // cancel until the thread ends: a cancel that lands just before read_async has
+            // started would otherwise be missed and leave it blocked (give up after ~2 s)
+            for _ in 0..200 {
+                unsafe {
+                    (self.api.cancel_async)(self.dev.0);
+                }
+                if t.is_finished() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            if t.is_finished() {
+                let _ = t.join();
+            }
         }
     }
 
