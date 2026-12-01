@@ -25,6 +25,8 @@ recordings go to `%USERPROFILE%\RFAnalyzer recordings` by default.
 Good DAB settings: RTL-SDR AGC off, gain 30-40 dB; HackRF amp on, LNA 24, VGA 40.
 
 ### LAB mode (test signals)
+![LAB mode decoding 4-FSK from ADF Lab](docs/rfa-lab-4fsk.jpg)
+
 192 kS/s channel, 1–90 kHz wide. Decodes 2-FSK, 4-FSK, OOK, 4-ASK and Morse:
 - frequency-vs-time and amplitude-vs-time traces (optionally frozen at each burst), eye diagram
   and symbol-level histogram;
@@ -36,11 +38,16 @@ Good DAB settings: RTL-SDR AGC off, gain 30-40 dB; HackRF amp on, LNA 24, VGA 40
 copies the transmitter's modulation, rate and frequency, and counts the frames that match what was
 sent. It also shows the PLL settings and the frequency error between receiver and transmitter.
 
+![LAB mode decoding Morse, following ADF Lab](docs/rfa-lab-morse.jpg)
+
 ### Measure tab
+<img src="docs/rfa-measure-hop.jpg" alt="Measure tab tracking ADF Lab hop channels" width="420">
+
 Strongest signal (interpolated frequency and level), other peaks in dBc, noise floor, SNR, 99 %
 occupied bandwidth, phase noise at 1 k/10 k/100 k/1 MHz offsets, optional 1 s max hold, and a
 peak-frequency history that finds hop channels, spacing, dwell and hop rate (time resolution is one
-spectrum frame).
+spectrum frame). A step-by-step guide with the transmitter is in the
+[ADF Lab user manual](https://github.com/richtoy/esp32-adf4351-lab/blob/main/docs/USER_MANUAL.md).
 
 ### Command line
 `rfanalyzer.exe [file] [--file F] [--mode am|nfm|wfm|lsb|usb|cw|dab|lab] [--freq 97.3M] [--dab-channel 12C] [--start]`
