@@ -8,6 +8,7 @@ pub mod ble;
 pub mod demod;
 pub mod filters;
 pub mod lab;
+pub mod ofdm;
 pub mod mpx;
 pub mod resampler;
 pub mod sincos;

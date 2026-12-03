@@ -456,7 +456,7 @@ impl RfaApp {
     pub fn wifi_channel_now(&self) -> u8 {
         match &self.wifi {
             Some(w) if self.s.wireless.wifi_scan && w.channel > 0 => w.channel,
-            _ => self.s.wireless.wifi_channel.clamp(1, 13),
+            _ => self.wireless_params().channel_at(0),
         }
     }
     /// BLE advertising channel being received.
@@ -472,7 +472,8 @@ impl RfaApp {
         let w = &self.s.wireless;
         crate::wireless::WirelessParams {
             mode: self.s.mode,
-            wifi_channel: w.wifi_channel.clamp(1, 13),
+            wifi_channel: if w.wifi_band5 { w.wifi_channel5 } else { w.wifi_channel.clamp(1, 13) },
+            wifi_band5: w.wifi_band5,
             wifi_scan: w.wifi_scan,
             wifi_dwell_ms: w.wifi_dwell_ms.clamp(100, 5000),
             threshold_db: w.threshold_db,
@@ -729,10 +730,17 @@ impl RfaApp {
         match self.s.mode {
             Mode::Dab => return,
             Mode::Wifi => {
-                // nearest Wi-Fi channel
-                let ch = (1..=13u8).min_by_key(|&c| crate::dsp::wifi::channel_freq(c).abs_diff(f)).unwrap_or(6);
-                self.s.wireless.wifi_channel = ch;
-                self.s.wireless.wifi_scan = false;
+                // nearest Wi-Fi channel, in whichever band it falls
+                use crate::dsp::wifi::{channel_freq, CHANNELS_24, CHANNELS_5};
+                let ch = CHANNELS_24.iter().chain(CHANNELS_5.iter()).copied().min_by_key(|&c| channel_freq(c).abs_diff(f)).unwrap_or(6);
+                let w = &mut self.s.wireless;
+                w.wifi_band5 = ch > 14;
+                if w.wifi_band5 {
+                    w.wifi_channel5 = ch;
+                } else {
+                    w.wifi_channel = ch;
+                }
+                w.wifi_scan = false;
                 return;
             }
             Mode::Bt => {
@@ -772,7 +780,15 @@ impl RfaApp {
         match self.s.mode {
             Mode::Wifi => {
                 let w = &mut self.s.wireless;
-                w.wifi_channel = (w.wifi_channel as i32 + n).clamp(1, 13) as u8;
+                let list = crate::dsp::wifi::band_channels(w.wifi_band5);
+                let cur = if w.wifi_band5 { w.wifi_channel5 } else { w.wifi_channel };
+                let i = list.iter().position(|&c| c == cur).unwrap_or(0) as i32;
+                let c = list[(i + n).clamp(0, list.len() as i32 - 1) as usize];
+                if w.wifi_band5 {
+                    w.wifi_channel5 = c;
+                } else {
+                    w.wifi_channel = c;
+                }
                 w.wifi_scan = false;
                 return;
             }

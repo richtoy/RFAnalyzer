@@ -10,7 +10,7 @@
 
 use crate::app::RfaApp;
 use crate::dsp::ble::fmt_addr;
-use crate::dsp::wifi::{channel_freq, fmt_mac};
+use crate::dsp::wifi::{band_channels, channel_freq, fmt_mac};
 use crate::settings::SourceKind;
 use crate::wireless::{BleStatus, WifiStatus};
 use eframe::egui::{self, pos2, vec2, Color32, RichText, Sense, Stroke};
@@ -21,7 +21,7 @@ const BAD: Color32 = Color32::from_rgb(192, 57, 43);
 const GRID: Color32 = Color32::from_gray(45);
 /// burst kinds on the timing strip: decoded 802.11b, other DSSS, OFDM, other
 const KIND_COL: [Color32; 4] = [Color32::from_rgb(70, 200, 110), Color32::from_rgb(230, 190, 60), Color32::from_rgb(90, 160, 255), Color32::from_gray(140)];
-const KIND_NAME: [&str; 4] = ["802.11b decoded", "802.11b other", "OFDM (g/n/ax)", "other"];
+const KIND_NAME: [&str; 4] = ["decoded", "802.11b, not decoded", "OFDM, not decoded", "other"];
 const BLE_COL: [Color32; 3] = [Color32::from_rgb(90, 160, 255), Color32::from_rgb(70, 200, 110), Color32::from_rgb(230, 150, 60)];
 
 fn ago(now: f64, t: f64) -> String {
@@ -69,8 +69,24 @@ impl RfaApp {
             }
             ui.label(RichText::new(format!("noise {:.0} dBFS · {:.0} bursts/s · load {:.0} %", s.noise_db, s.bursts_per_s, s.load * 100.0)).weak());
         });
-        ui.label(RichText::new(format!("802.11b frames: {} good, {} with FCS errors · {} networks · {} devices probing", s.frames_ok, s.fcs_bad, s.networks.len(), s.clients.len())).weak());
+        ui.label(RichText::new(format!(
+            "Decoded: {} 802.11b + {} OFDM frames, {} failed · {} networks · {} devices",
+            s.frames_ok,
+            s.ofdm_ok,
+            s.fcs_bad + s.ofdm_bad,
+            s.networks.len(),
+            s.stations.len() + s.clients.len()
+        ))
+        .weak())
+        .on_hover_text("Failed: checksum errors plus packets whose header could not be read (weak, colliding or partly outside the channel). OFDM frames longer than 800 bytes (data) are decoded only as far as their addresses, without a checksum.");
+        let g = s.gens;
+        if g.iter().sum::<u64>() > 0 {
+            ui.label(RichText::new(format!("OFDM packets by generation: 802.11a/g {} · 802.11n {} · 802.11ac {} · 802.11ax {}", g[0], g[1], g[2], g[3])).weak());
+        }
         self.wireless_warnings(ui, s.rate_ok, s.dropped_blocks, s.load);
+        if s.reduced {
+            ui.label(RichText::new("Busy channel: reading packet headers only until the decoder catches up").color(WARN));
+        }
         ui.separator();
 
         // ---- controls
@@ -78,19 +94,28 @@ impl RfaApp {
         {
             let w = &mut self.s.wireless;
             ui.horizontal_wrapped(|ui| {
+                ui.selectable_value(&mut w.wifi_band5, false, "2.4 GHz");
+                ui.selectable_value(&mut w.wifi_band5, true, "5 GHz").on_hover_text("Channels 36–64, 100–140 and 149–165. Beacons there are OFDM. Wide (40/80/160 MHz) networks send their beacons on their primary 20 MHz channel.");
+                ui.separator();
                 ui.label("Channel");
-                egui::ComboBox::from_id_salt("wifich").selected_text(format!("{}", w.wifi_channel)).width(48.0).show_ui(ui, |ui| {
-                    for c in 1..=13u8 {
-                        ui.selectable_value(&mut w.wifi_channel, c, format!("{c}  ({} MHz)", channel_freq(c) / 1_000_000));
+                let list = band_channels(w.wifi_band5);
+                let ch = if w.wifi_band5 { &mut w.wifi_channel5 } else { &mut w.wifi_channel };
+                if !list.contains(ch) {
+                    *ch = list[0];
+                }
+                egui::ComboBox::from_id_salt("wifich").selected_text(format!("{ch}")).width(52.0).height(400.0).show_ui(ui, |ui| {
+                    for &c in list {
+                        ui.selectable_value(ch, c, format!("{c}  ({} MHz)", channel_freq(c) / 1_000_000));
                     }
                 });
-                ui.checkbox(&mut w.wifi_scan, "Scan 1–13").on_hover_text("Step through all channels to measure how busy each one is and find every network");
+                let scan_label = if w.wifi_band5 { "Scan all" } else { "Scan 1–13" };
+                ui.checkbox(&mut w.wifi_scan, scan_label).on_hover_text("Step through all channels of the band to measure how busy each one is and find every network");
                 if w.wifi_scan {
                     ui.add(egui::DragValue::new(&mut w.wifi_dwell_ms).range(100..=5000).speed(10.0).suffix(" ms")).on_hover_text("Time on each channel. Beacons come about every 100 ms, so 300 ms or more catches each network.");
                 }
                 ui.separator();
                 ui.label("Threshold");
-                ui.add(egui::DragValue::new(&mut w.threshold_db).range(3.0..=30.0).speed(0.2).suffix(" dB")).on_hover_text("How far above the noise floor a burst must rise to count as a packet");
+                ui.add(egui::DragValue::new(&mut w.threshold_db).range(3.0..=30.0).speed(0.2).suffix(" dB")).on_hover_text("How far above the noise floor a burst must rise to count as a packet. Lower (5 dB) finds weak 5 GHz networks; higher ignores noise on a busy, strong channel.");
                 if ui.small_button("Reset").on_hover_text("Clear the tables and counters").clicked() {
                     reset = true;
                 }
@@ -124,12 +149,12 @@ impl RfaApp {
         ui.separator();
 
         // ---- networks
-        ui.label(RichText::new(format!("Networks ({})", s.networks.len())).strong()).on_hover_text("From beacons and probe responses sent at 1 or 2 Mbit/s (802.11b). Networks that only send OFDM beacons are counted as OFDM bursts but cannot be named.");
+        ui.label(RichText::new(format!("Networks ({})", s.networks.len())).strong()).on_hover_text("From beacons and probe responses, 802.11b (1–2 Mbit/s) or OFDM (usually 6 Mbit/s; always OFDM on 5 GHz).");
         if s.networks.is_empty() {
             ui.label(RichText::new("None yet. Beacons arrive about 10 times a second per network.").weak());
         } else {
-            egui::Grid::new("wifinets").striped(true).num_columns(8).spacing([10.0, 2.0]).show(ui, |ui| {
-                hdr(ui, &["Name (SSID)", "BSSID", "Ch", "Security", "Signal", "Beacons", "Interval", "Seen"]);
+            egui::Grid::new("wifinets").striped(true).num_columns(9).spacing([10.0, 2.0]).show(ui, |ui| {
+                hdr(ui, &["Name (SSID)", "BSSID", "Ch", "Security", "Signal", "Beacons", "Interval", "Rate", "Seen"]);
                 for n in &s.networks {
                     let name = if n.ssid.is_empty() { RichText::new("(hidden)").italics().weak() } else { RichText::new(&n.ssid).strong() };
                     ui.label(name);
@@ -149,6 +174,7 @@ impl RfaApp {
                         _ => "—".into(),
                     };
                     ui.label(iv).on_hover_text("Announced beacon interval / measured between beacons heard");
+                    ui.label(format!("{} M", n.rate_kbps as f32 / 1000.0)).on_hover_text("Rate of its beacons: 1 or 2 = 802.11b, 6 and up = OFDM");
                     ui.label(ago(s.now, n.last_s));
                     ui.end_row();
                 }
@@ -169,6 +195,28 @@ impl RfaApp {
                     ui.label(format!("{:.0} dB", c.rssi_db));
                     ui.label(c.frames.to_string());
                     ui.label(ago(s.now, c.last_s));
+                    ui.end_row();
+                }
+            });
+            ui.add_space(4.0);
+        }
+
+        // ---- stations
+        if !s.stations.is_empty() {
+            ui.label(RichText::new(format!("Devices sending data ({})", s.stations.len())).strong()).on_hover_text("Stations seen sending data frames to an access point, from frame headers (the data itself is encrypted). Only 802.11b and 802.11a/g frames can be read; 802.11n/ac/ax devices show up when they send legacy frames.");
+            let names: std::collections::HashMap<[u8; 6], String> = s.networks.iter().map(|n| (n.bssid, n.ssid.clone())).collect();
+            egui::Grid::new("wifista").striped(true).num_columns(6).spacing([10.0, 2.0]).show(ui, |ui| {
+                hdr(ui, &["Address", "Network", "Frames", "Max rate", "Signal", "Seen"]);
+                for st in s.stations.iter().take(40) {
+                    ui.label(mono(fmt_mac(&st.mac)));
+                    match names.get(&st.bssid) {
+                        Some(n) if !n.is_empty() => ui.label(n.as_str()),
+                        _ => ui.label(mono(fmt_mac(&st.bssid)).weak()),
+                    };
+                    ui.label(st.frames.to_string());
+                    ui.label(format!("{} M", st.max_rate));
+                    ui.label(format!("{:.0} dB", st.rssi_db));
+                    ui.label(ago(s.now, st.last_s));
                     ui.end_row();
                 }
             });
@@ -322,10 +370,11 @@ fn occupancy_chart(ui: &mut egui::Ui, s: &WifiStatus, current: u8) {
         p.line_segment([pos2(plot.left(), y), pos2(plot.right(), y)], Stroke::new(1.0, GRID));
         p.text(pos2(plot.left() - 4.0, y), egui::Align2::RIGHT_CENTER, format!("{:.0}%", top * k as f32 / 4.0), egui::FontId::proportional(10.0), Color32::GRAY);
     }
-    let bw = plot.width() / 13.0;
+    let nch = s.channels.len().max(1) as f32;
+    let bw = plot.width() / nch;
     let mut hover = None;
-    for c in &s.channels {
-        let i = c.channel as f32 - 1.0;
+    for (ci, c) in s.channels.iter().enumerate() {
+        let i = ci as f32;
         let x0 = plot.left() + i * bw + bw * 0.15;
         let x1 = plot.left() + (i + 1.0) * bw - bw * 0.15;
         let frac = (c.busy_pct() / top).clamp(0.0, 1.0);
@@ -344,7 +393,7 @@ fn occupancy_chart(ui: &mut egui::Ui, s: &WifiStatus, current: u8) {
     }
     if let Some(c) = hover {
         resp.on_hover_text(format!(
-            "Channel {} ({} MHz)\nbusy {:.1} % of {:.1} s listened\n{} bursts: {} 802.11b, {} OFDM, {} other\n802.11b frames: {} good, {} FCS errors\nnoise {:.0} dBFS",
+            "Channel {} ({} MHz)\nbusy {:.1} % of {:.1} s listened\n{} bursts: {} 802.11b, {} OFDM, {} other\nOFDM: a/g {} · n {} · ac {} · ax {}\nframes decoded: {} good, {} checksum errors\nnoise {:.0} dBFS",
             c.channel,
             channel_freq(c.channel) / 1_000_000,
             c.busy_pct(),
@@ -353,6 +402,10 @@ fn occupancy_chart(ui: &mut egui::Ui, s: &WifiStatus, current: u8) {
             c.dsss,
             c.ofdm,
             c.other,
+            c.gens[0],
+            c.gens[1],
+            c.gens[2],
+            c.gens[3],
             c.frames_ok,
             c.fcs_bad,
             c.noise_db

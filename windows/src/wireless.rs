@@ -26,8 +26,10 @@ pub const RATE: u32 = 20_000_000;
 #[derive(Clone, Debug, PartialEq)]
 pub struct WirelessParams {
     pub mode: Mode,
-    /// Wi-Fi channel 1–13 to listen on (when not scanning)
+    /// Wi-Fi channel to listen on (when not scanning): 1–13, or 36–165 on 5 GHz
     pub wifi_channel: u8,
+    /// 5 GHz band (otherwise 2.4 GHz)
+    pub wifi_band5: bool,
     pub wifi_scan: bool,
     /// time on each channel while scanning
     pub wifi_dwell_ms: u32,
@@ -42,8 +44,16 @@ impl WirelessParams {
     /// Channel to tune to now. `step` counts dwell periods since the scan started.
     pub fn channel_at(&self, step: usize) -> u8 {
         match self.mode {
-            Mode::Wifi if self.wifi_scan => (step % 13) as u8 + 1,
-            Mode::Wifi => self.wifi_channel.clamp(1, 13),
+            Mode::Wifi => {
+                let list = wifi::band_channels(self.wifi_band5);
+                if self.wifi_scan {
+                    list[step % list.len()]
+                } else if list.contains(&self.wifi_channel) {
+                    self.wifi_channel
+                } else {
+                    list[0]
+                }
+            }
             _ if self.ble_channel == 0 => [37, 38, 39][step % 3],
             _ => self.ble_channel,
         }
@@ -102,6 +112,18 @@ pub struct WifiClient {
     pub last_s: f64,
 }
 
+/// A device sending data frames to an access point.
+#[derive(Clone, Debug, Default)]
+pub struct WifiStation {
+    pub mac: [u8; 6],
+    pub bssid: [u8; 6],
+    pub frames: u64,
+    pub rssi_db: f32,
+    pub last_s: f64,
+    /// highest data rate seen, Mbit/s
+    pub max_rate: u32,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct ChanStat {
     pub channel: u8,
@@ -114,6 +136,8 @@ pub struct ChanStat {
     pub frames_ok: u64,
     pub fcs_bad: u64,
     pub noise_db: f32,
+    /// OFDM packets by generation: 802.11a/g, n, ac, ax
+    pub gens: [u64; 4],
 }
 impl ChanStat {
     pub fn busy_pct(&self) -> f32 {
@@ -160,8 +184,14 @@ pub struct WifiStatus {
     pub now: f64,
     pub networks: Vec<WifiNetwork>,
     pub clients: Vec<WifiClient>,
-    /// channels 1–13
+    pub stations: Vec<WifiStation>,
+    /// channels of the current band
     pub channels: Vec<ChanStat>,
+    /// OFDM packets by generation (802.11a/g, n, ac, ax), all channels
+    pub gens: [u64; 4],
+    /// OFDM legacy frames with a good FCS / bad FCS or unreadable L-SIG
+    pub ofdm_ok: u64,
+    pub ofdm_bad: u64,
     pub timeline: Vec<BurstMark>,
     /// newest first
     pub frames: Vec<FrameRow>,
@@ -171,6 +201,8 @@ pub struct WifiStatus {
     pub frames_ok: u64,
     pub fcs_bad: u64,
     pub load: f32,
+    /// decoder behind: OFDM packets are only being timed, not read
+    pub reduced: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -227,6 +259,10 @@ pub struct BleStatus {
 
 // ------------------------------------------------------------------ the decoder thread
 
+fn fresh_chans() -> std::collections::BTreeMap<u8, ChanStat> {
+    wifi::CHANNELS_24.iter().chain(wifi::CHANNELS_5.iter()).map(|&c| (c, ChanStat { channel: c, noise_db: -100.0, ..Default::default() })).collect()
+}
+
 enum Msg {
     Block { samples: Vec<C32>, center: u64, rate: u32 },
     Params(WirelessParams),
@@ -244,7 +280,8 @@ pub type Shared = Arc<Mutex<crate::engine::Status>>;
 
 impl Worker {
     pub fn spawn(status: Shared, params: WirelessParams) -> Worker {
-        let (tx, rx) = bounded::<Msg>(12);
+        // 48 blocks ≈ 310 ms at 20 Msps: room for bursts of heavy decoding
+        let (tx, rx) = bounded::<Msg>(48);
         let dropped = Arc::new(Mutex::new(0u64));
         let d2 = dropped.clone();
         std::thread::Builder::new()
@@ -286,7 +323,11 @@ struct Decoder {
     // Wi-Fi tables
     networks: HashMap<[u8; 6], WifiNetwork>,
     clients: HashMap<[u8; 6], WifiClient>,
-    chans: Vec<ChanStat>,
+    stations: HashMap<[u8; 6], WifiStation>,
+    chans: std::collections::BTreeMap<u8, ChanStat>,
+    gens: [u64; 4],
+    ofdm_ok: u64,
+    ofdm_bad: u64,
     timeline: VecDeque<BurstMark>,
     frames: VecDeque<FrameRow>,
     last_burst_end: f64,
@@ -304,6 +345,8 @@ struct Decoder {
     busy_acc: f64,
     sig_acc: f64,
     load: f32,
+    /// OFDM payloads skipped because the decoder is behind
+    reduced: bool,
 }
 
 impl Decoder {
@@ -323,7 +366,11 @@ impl Decoder {
             packets: Vec::new(),
             networks: HashMap::new(),
             clients: HashMap::new(),
-            chans: (1..=13).map(|c| ChanStat { channel: c, noise_db: -100.0, ..Default::default() }).collect(),
+            stations: HashMap::new(),
+            chans: fresh_chans(),
+            gens: [0; 4],
+            ofdm_ok: 0,
+            ofdm_bad: 0,
             timeline: VecDeque::new(),
             frames: VecDeque::new(),
             last_burst_end: 0.0,
@@ -339,6 +386,7 @@ impl Decoder {
             busy_acc: 0.0,
             sig_acc: 0.0,
             load: 0.0,
+            reduced: false,
         }
     }
 
@@ -346,6 +394,16 @@ impl Decoder {
         loop {
             match rx.recv_timeout(Duration::from_millis(250)) {
                 Ok(Msg::Block { samples, center, rate }) => {
+                    // falling behind: read only packet headers until the queue has drained
+                    let backlog = rx.len();
+                    if backlog > 24 {
+                        self.reduced = true;
+                    } else if backlog < 4 {
+                        self.reduced = false;
+                    }
+                    if let Some(w) = self.wifi_rx.as_mut() {
+                        w.ofdm_payload = !self.reduced;
+                    }
                     let t0 = Instant::now();
                     self.block(&samples, center, rate);
                     self.busy_acc += t0.elapsed().as_secs_f64();
@@ -374,9 +432,11 @@ impl Decoder {
     fn reset(&mut self) {
         self.networks.clear();
         self.clients.clear();
-        for c in self.chans.iter_mut() {
-            *c = ChanStat { channel: c.channel, noise_db: -100.0, ..Default::default() };
-        }
+        self.stations.clear();
+        self.chans = fresh_chans();
+        self.gens = [0; 4];
+        self.ofdm_ok = 0;
+        self.ofdm_bad = 0;
         self.timeline.clear();
         self.frames.clear();
         self.frames_ok = 0;
@@ -418,7 +478,7 @@ impl Decoder {
 
     fn wifi_block(&mut self, x: &[C32], center: u64) {
         // channel from the centre frequency (0 = not a standard channel)
-        let ch = (1..=13u8).find(|&c| wifi::channel_freq(c) == center).unwrap_or(0);
+        let ch = wifi::channel_of(center);
         self.channel = ch;
         let thr = self.params.threshold_db;
         let rx = self.wifi_rx.get_or_insert_with(|| WifiReceiver::new(thr));
@@ -428,8 +488,7 @@ impl Decoder {
         rx.process(x, &mut self.bursts);
         let busy = (rx.busy - busy0) as f64 / wifi::FS;
         let noise = rx.noise_db();
-        if ch >= 1 {
-            let c = &mut self.chans[ch as usize - 1];
+        if let Some(c) = self.chans.get_mut(&ch) {
             c.seconds += x.len() as f64 / wifi::FS;
             c.busy_s += busy;
             c.noise_db = noise;
@@ -444,21 +503,25 @@ impl Decoder {
     }
 
     fn wifi_burst(&mut self, b: &Burst, t: f64, dur: f64, ch: u8) {
+        use crate::dsp::ofdm::{OfdmKind, OfdmResult};
         let gap_us = ((t - self.last_burst_end) * 1e6).max(0.0) as f32;
         self.last_burst_end = t + dur;
         self.burst_count_window.push_back(t);
         while self.burst_count_window.front().is_some_and(|&f| f < t - 1.0) {
             self.burst_count_window.pop_front();
         }
-        let decoded = matches!(&b.dsss, DsssResult::Frame(f) if f.fcs_ok);
+        let ofdm = match &b.ofdm {
+            Some(OfdmResult::Frame(f)) => Some(f),
+            _ => None,
+        };
+        let decoded = matches!(&b.dsss, DsssResult::Frame(f) if f.fcs_ok) || ofdm.is_some_and(|f| f.fcs_ok || f.partial);
         let kind = match (b.kind, decoded) {
-            (BurstKind::Dsss, true) => 0,
+            (_, true) => 0,
             (BurstKind::Dsss, false) => 1,
             (BurstKind::Ofdm, _) => 2,
             _ => 3,
         };
-        if ch >= 1 {
-            let c = &mut self.chans[ch as usize - 1];
+        if let Some(c) = self.chans.get_mut(&ch) {
             c.bursts += 1;
             match b.kind {
                 BurstKind::Dsss => c.dsss += 1,
@@ -475,7 +538,7 @@ impl Decoder {
             channel: ch,
             rate_kbps: 0,
             name: match b.kind {
-                BurstKind::Ofdm => "OFDM (802.11g/n)",
+                BurstKind::Ofdm => "OFDM",
                 BurstKind::Dsss => "DSSS (802.11b)",
                 BurstKind::Other => "Other",
             },
@@ -489,6 +552,7 @@ impl Decoder {
             ssid: None,
             gap_us,
         };
+        let mut good: Option<(Vec<u8>, bool, u32)> = None; // (MAC bytes, FCS included, rate kb/s)
         if let DsssResult::Frame(f) = &b.dsss {
             row.rate_kbps = f.rate_kbps;
             row.bytes = f.psdu.len();
@@ -498,27 +562,100 @@ impl Decoder {
             } else if !f.fcs_ok {
                 row.name = "802.11b (FCS error)";
                 self.fcs_bad += 1;
-                if ch >= 1 {
-                    self.chans[ch as usize - 1].fcs_bad += 1;
+                if let Some(c) = self.chans.get_mut(&ch) {
+                    c.fcs_bad += 1;
+                }
+            } else {
+                self.frames_ok += 1;
+                if let Some(c) = self.chans.get_mut(&ch) {
+                    c.frames_ok += 1;
+                }
+                good = Some((f.psdu.clone(), true, f.rate_kbps));
+            }
+        }
+        match &b.ofdm {
+            Some(OfdmResult::Frame(f)) => {
+                let g = match f.kind {
+                    OfdmKind::Legacy => 0,
+                    OfdmKind::Ht => 1,
+                    OfdmKind::Vht => 2,
+                    OfdmKind::He => 3,
+                };
+                self.gens[g] += 1;
+                if let Some(c) = self.chans.get_mut(&ch) {
+                    c.gens[g] += 1;
+                }
+                row.bytes = f.length as usize;
+                if f.kind == OfdmKind::Legacy && !f.payload_read {
+                    row.rate_kbps = f.rate_mbps as u32 * 1000;
+                    row.name = "802.11a/g (not read: busy)";
+                } else if f.kind == OfdmKind::Legacy {
+                    row.rate_kbps = f.rate_mbps as u32 * 1000;
+                    row.fcs_ok = f.fcs_ok;
+                    if f.fcs_ok || f.partial {
+                        if f.fcs_ok {
+                            self.ofdm_ok += 1;
+                            if let Some(c) = self.chans.get_mut(&ch) {
+                                c.frames_ok += 1;
+                            }
+                        }
+                        good = Some((f.psdu.clone(), f.fcs_ok, row.rate_kbps));
+                    } else {
+                        row.name = "802.11a/g (FCS error)";
+                        self.ofdm_bad += 1;
+                        if let Some(c) = self.chans.get_mut(&ch) {
+                            c.fcs_bad += 1;
+                        }
+                    }
+                } else {
+                    row.name = match f.kind {
+                        OfdmKind::Ht => "802.11n packet",
+                        OfdmKind::Vht => "802.11ac packet",
+                        _ => "802.11ax packet",
+                    };
                 }
             }
-            if f.fcs_ok {
-                self.frames_ok += 1;
-                if ch >= 1 {
-                    self.chans[ch as usize - 1].frames_ok += 1;
+            Some(_) => {
+                row.name = "OFDM (header unreadable)";
+                self.ofdm_bad += 1;
+            }
+            None => {}
+        }
+        if let Some((bytes, with_fcs, rate)) = good {
+            let m = if with_fcs { wifi::parse_mac(&bytes) } else { wifi::parse_mac_header(&bytes) };
+            if let Some(m) = m {
+                row.name = m.name;
+                row.src = m.addr2;
+                row.dst = m.addr1;
+                row.bssid = m.addr3;
+                row.ssid = m.ssid.clone();
+                // a header from a partly decoded frame has no FCS check: only use its addresses
+                if with_fcs {
+                    self.wifi_mac(&m, b.power_db, t, ch, rate);
                 }
-                if let Some(m) = wifi::parse_mac(&f.psdu) {
-                    row.name = m.name;
-                    row.src = m.addr2;
-                    row.dst = m.addr1;
-                    row.bssid = m.addr3;
-                    row.ssid = m.ssid.clone();
-                    self.wifi_mac(&m, b.power_db, t, ch, f.rate_kbps);
-                }
+                self.wifi_station(&m, b.power_db, t, rate);
             }
         }
         self.frames.push_front(row);
         self.frames.truncate(300);
+    }
+
+    /// Devices sending data to an access point (to-DS data frames: transmitter = station,
+    /// receiver = BSSID).
+    fn wifi_station(&mut self, m: &wifi::MacInfo, rssi: f32, t: f64, rate: u32) {
+        if m.ftype != 2 || !m.to_ds || m.from_ds {
+            return;
+        }
+        let (Some(sta), Some(bssid)) = (m.addr2, m.addr1) else { return };
+        if sta[0] & 1 != 0 {
+            return; // group address: not a transmitter
+        }
+        let s = self.stations.entry(sta).or_insert_with(|| WifiStation { mac: sta, bssid, rssi_db: rssi, ..Default::default() });
+        s.bssid = bssid;
+        s.frames += 1;
+        s.rssi_db = s.rssi_db * 0.8 + rssi * 0.2;
+        s.last_s = t;
+        s.max_rate = s.max_rate.max(rate / 1000);
     }
 
     fn wifi_mac(&mut self, m: &wifi::MacInfo, rssi: f32, t: f64, ch: u8, rate: u32) {
@@ -676,7 +813,14 @@ impl Decoder {
                 networks.sort_by(|a, b| b.rssi_db.total_cmp(&a.rssi_db));
                 let mut clients: Vec<_> = self.clients.values().cloned().collect();
                 clients.sort_by(|a, b| b.last_s.total_cmp(&a.last_s));
+                let mut stations: Vec<_> = self.stations.values().cloned().collect();
+                stations.sort_by(|a, b| b.frames.cmp(&a.frames));
+                let band5 = self.params.wifi_band5;
                 let st = WifiStatus {
+                    stations,
+                    gens: self.gens,
+                    ofdm_ok: self.ofdm_ok,
+                    ofdm_bad: self.ofdm_bad,
                     serial: self.serial,
                     channel: self.channel,
                     rate_ok,
@@ -684,7 +828,7 @@ impl Decoder {
                     now: self.clock,
                     networks,
                     clients,
-                    channels: self.chans.clone(),
+                    channels: wifi::band_channels(band5).iter().filter_map(|c| self.chans.get(c).cloned()).collect(),
                     timeline: self.timeline.iter().copied().collect(),
                     frames: self.frames.iter().take(200).cloned().collect(),
                     noise_db: self.wifi_rx.as_ref().map(|r| r.noise_db()).unwrap_or(-100.0),
@@ -693,6 +837,7 @@ impl Decoder {
                     frames_ok: self.frames_ok,
                     fcs_bad: self.fcs_bad,
                     load: self.load,
+                    reduced: self.reduced,
                 };
                 let mut s = self.status.lock();
                 s.wifi = Some(st);
@@ -729,7 +874,7 @@ mod tests {
     use crate::dsp::wifi::tests::{beacon_psdu, dsss_packet};
 
     fn params(mode: Mode) -> WirelessParams {
-        WirelessParams { mode, wifi_channel: 6, wifi_scan: false, wifi_dwell_ms: 400, threshold_db: 8.0, ble_channel: 37, ble_dwell_ms: 2000 }
+        WirelessParams { mode, wifi_channel: 6, wifi_band5: false, wifi_scan: false, wifi_dwell_ms: 400, threshold_db: 8.0, ble_channel: 37, ble_dwell_ms: 2000 }
     }
 
     #[test]
@@ -767,6 +912,42 @@ mod tests {
         let c6 = &w.channels[5];
         assert!(c6.busy_pct() > 1.0 && c6.busy_pct() < 10.0, "busy {}", c6.busy_pct());
         assert_eq!(c6.dsss, 6);
+    }
+
+    #[test]
+    fn five_ghz_ofdm_beacons() {
+        use crate::dsp::ofdm::tests::{channel, ofdm_packet};
+        let status: Shared = Arc::new(Mutex::new(crate::engine::Status::default()));
+        let mut p = params(Mode::Wifi);
+        p.wifi_band5 = true;
+        p.wifi_channel = 44;
+        let mut d = Decoder::new(status.clone(), p, Arc::new(Mutex::new(0)));
+        let center = crate::dsp::wifi::channel_freq(44);
+        assert_eq!(center, 5_220_000_000);
+        d.block(&vec![C32::new(0.0, 0.0); 131_072], center, RATE);
+        let mut x = Vec::new();
+        for k in 0..3 {
+            let pk = channel(&ofdm_packet(&beacon_psdu("Home-5G", [2, 5, 5, 5, 5, 5], 44), 6), 52_000.0, 22.0, k + 1);
+            x.extend_from_slice(&pk);
+            let tail = pk[..800].to_vec();
+            for i in 0..(2_048_000 - pk.len()) {
+                x.push(tail[i % 800]);
+            }
+        }
+        for blk in x.chunks(131_072) {
+            d.block(blk, center, RATE);
+        }
+        d.publish();
+        let st = status.lock();
+        let w = st.wifi.as_ref().unwrap();
+        assert_eq!(w.channel, 44);
+        assert_eq!(w.channels.len(), 24);
+        let n = w.networks.iter().find(|n| n.ssid == "Home-5G").expect("network");
+        assert_eq!(n.channel, 44);
+        assert_eq!(n.rate_kbps, 6000);
+        assert_eq!(n.beacons, 3);
+        assert_eq!(w.ofdm_ok, 3);
+        assert_eq!(w.gens[0], 3);
     }
 
     #[test]
@@ -842,7 +1023,34 @@ mod recorded {
                 }
             }
         }
-        for b in out.iter().filter(|b| b.kind == BurstKind::Dsss).take(40) {
+        // OFDM summary
+        let mut ok = HashMap::new();
+        for b in &out {
+            if let Some(r) = &b.ofdm {
+                let k = match r {
+                    crate::dsp::ofdm::OfdmResult::Frame(f) if f.kind == crate::dsp::ofdm::OfdmKind::Legacy => format!("OFDM legacy {} Mb/s fcs {} partial {} {:?}", f.rate_mbps, f.fcs_ok, f.partial, if f.fcs_ok || f.partial { wifi::parse_mac_header(&f.psdu).map(|m| m.name) } else { None }),
+                    crate::dsp::ofdm::OfdmResult::Frame(f) => format!("OFDM {:?}", f.kind),
+                    r => format!("{r:?}"),
+                };
+                *ok.entry(k).or_insert(0) += 1;
+            }
+        }
+        if std::env::var("RFA_LIST").is_ok() {
+            for b in &out {
+                if let Some(crate::dsp::ofdm::OfdmResult::Frame(f)) = &b.ofdm {
+                    if f.kind == crate::dsp::ofdm::OfdmKind::Legacy && f.rate_mbps == 6 {
+                        let m = if f.fcs_ok || f.partial { wifi::parse_mac(&f.psdu).map(|m| format!("{} {:?} {:?}", m.name, m.ssid, m.addr2.map(|a| wifi::fmt_mac(&a)))) } else { None };
+                        eprintln!("  t {:8.4} {:6.0} µs {:6.1} dB len {:4} fcs {} snr {:.0} {:?}", b.start as f64 / 20e6, b.len as f64 / 20.0, b.power_db, f.length, f.fcs_ok, f.snr_db, m);
+                    }
+                }
+            }
+        }
+        let mut v: Vec<_> = ok.into_iter().collect();
+        v.sort();
+        for (k, n) in v {
+            eprintln!("{n:6}  {k}");
+        }
+        for b in out.iter().filter(|b| b.kind == BurstKind::Dsss).take(0) {
             let desc = match &b.dsss {
                 DsssResult::Frame(f) => format!("{}k len {} fcs {} {:?}", f.rate_kbps, f.psdu.len(), f.fcs_ok, wifi::parse_mac(&f.psdu).map(|m| (m.name, m.ssid))),
                 r => format!("{r:?}"),
@@ -865,5 +1073,54 @@ mod recorded {
             let a = ble::parse_adv(p);
             eprintln!("t {:8.4} ok {} {:16} len {:2} rssi {:6.1} cfo {:7.0} {:?} {:?}", p.t as f64 / 20e6, p.crc_ok, ble::pdu_name(p.pdu_type()), p.payload.len(), p.rssi_db, p.cfo_hz, a.adv_addr.map(|a| ble::fmt_addr(&a)), a.name);
         }
+    }
+}
+
+#[cfg(test)]
+mod profile {
+    use super::*;
+    /// RFA_WIFI=... cargo test --release profile_wifi -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn profile_wifi() {
+        let Some(p) = std::env::var("RFA_WIFI").ok() else { return };
+        let b = std::fs::read(p).unwrap();
+        let x: Vec<C32> = b.chunks_exact(2).map(|c| C32::new(c[0] as i8 as f32 / 128.0, c[1] as i8 as f32 / 128.0)).collect();
+        // detector only
+        let mut rx = WifiReceiver::new(8.0);
+        let t = Instant::now();
+        let mut n = 0;
+        // classify off: hack by timing classify separately below
+        let mut out = Vec::new();
+        for blk in x.chunks(131_072) {
+            rx.process(blk, &mut out);
+        }
+        let total = t.elapsed();
+        n += out.len();
+        // time each stage on the collected bursts again
+        let bursts;
+        {
+            // re-run detection capturing raw bursts via a tiny copy of the detector state machine
+            let mut r2 = WifiReceiver::new(8.0);
+            r2.capture = true;
+            let mut o2 = Vec::new();
+            for blk in x.chunks(131_072) {
+                r2.process(blk, &mut o2);
+            }
+            bursts = std::mem::take(&mut r2.captured);
+        }
+        let t1 = Instant::now();
+        for b in &bursts { std::hint::black_box(wifi::dsss_demod(b)); }
+        let td = t1.elapsed();
+        let t2 = Instant::now();
+        for b in &bursts { std::hint::black_box(wifi::ofdm_stf_score(b)); }
+        let ts = t2.elapsed();
+        let t3 = Instant::now();
+        for b in &bursts { if wifi::ofdm_stf_score(b) > 0.7 { std::hint::black_box(crate::dsp::ofdm::ofdm_demod_opts(b, true)); } }
+        let to = t3.elapsed();
+        let t4 = Instant::now();
+        for b in &bursts { if wifi::ofdm_stf_score(b) > 0.7 { std::hint::black_box(crate::dsp::ofdm::ofdm_demod_opts(b, false)); } }
+        let tl = t4.elapsed();
+        eprintln!("{n} bursts; total {total:?}; dsss {td:?}; stf {ts:?}; ofdm full {to:?}; ofdm L-SIG only {tl:?}");
     }
 }
