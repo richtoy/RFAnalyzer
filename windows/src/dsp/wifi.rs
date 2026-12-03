@@ -50,6 +50,8 @@ pub struct Burst {
     pub power_db: f32,
     pub kind: BurstKind,
     pub dsss: DsssResult,
+    /// OFDM decode (OFDM bursts only)
+    pub ofdm: Option<super::ofdm::OfdmResult>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -232,13 +234,16 @@ impl WifiReceiver {
         }
         self.busy += core_len as u64;
         let p: f32 = self.burst[lead..core_end].iter().map(|c| c.norm_sqr()).sum::<f32>() / core_len as f32;
-        let (kind, dsss) = classify(&self.burst[..core_end.min(total)]);
+        let x = &self.burst[..core_end.min(total)];
+        let (kind, dsss) = classify(x);
+        let ofdm = (kind == BurstKind::Ofdm).then(|| super::ofdm::ofdm_demod(x));
         out.push(Burst {
             start,
             len: core_len,
             power_db: 10.0 * p.max(1e-20).log10(),
             kind,
             dsss,
+            ofdm,
         });
     }
 }
@@ -606,7 +611,14 @@ pub fn parse_mac(psdu: &[u8]) -> Option<MacInfo> {
     if psdu.len() < 14 {
         return None;
     }
-    let b = &psdu[..psdu.len() - 4];
+    parse_mac_header(&psdu[..psdu.len() - 4])
+}
+
+/// Parses MAC bytes without an FCS at the end (also the start of a longer frame).
+pub fn parse_mac_header(b: &[u8]) -> Option<MacInfo> {
+    if b.len() < 10 {
+        return None;
+    }
     let fc0 = b[0];
     let fc1 = b[1];
     let ftype = (fc0 >> 2) & 3;
@@ -700,12 +712,29 @@ pub fn fmt_mac(a: &[u8; 6]) -> String {
     format!("{:02X}:{:02X}:{:02X}:{:02X}:{:02X}:{:02X}", a[0], a[1], a[2], a[3], a[4], a[5])
 }
 
-/// 2.4 GHz channel centre (1–13; 14 is Japan's 2484 MHz).
+/// Channel centre: 2.4 GHz channels 1–13 (14 is Japan's 2484 MHz), 5 GHz channels 32–177.
 pub fn channel_freq(ch: u8) -> u64 {
     match ch {
         14 => 2_484_000_000,
-        c => 2_407_000_000 + 5_000_000 * c.clamp(1, 13) as u64,
+        1..=13 => 2_407_000_000 + 5_000_000 * ch as u64,
+        c => 5_000_000_000 + 5_000_000 * c.max(32) as u64,
     }
+}
+
+/// 2.4 GHz channels.
+pub const CHANNELS_24: [u8; 13] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13];
+/// 5 GHz 20 MHz channels allowed in Europe: U-NII-1/2 (36–64, indoor; 52–64 with radar
+/// detection), U-NII-2C (100–140, radar detection) and 149–165 (short-range devices, 25 mW in
+/// many countries).
+pub const CHANNELS_5: [u8; 24] = [36, 40, 44, 48, 52, 56, 60, 64, 100, 104, 108, 112, 116, 120, 124, 128, 132, 136, 140, 149, 153, 157, 161, 165];
+
+pub fn band_channels(band5: bool) -> &'static [u8] {
+    if band5 { &CHANNELS_5 } else { &CHANNELS_24 }
+}
+
+/// Channel number whose centre is `f` (0 if none).
+pub fn channel_of(f: u64) -> u8 {
+    CHANNELS_24.iter().chain(CHANNELS_5.iter()).copied().find(|&c| channel_freq(c) == f).unwrap_or(0)
 }
 
 // ------------------------------------------------------------------ tests

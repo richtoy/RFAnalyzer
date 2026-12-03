@@ -385,6 +385,9 @@ pub struct Settings {
 pub struct WirelessConfig {
     /// Wi-Fi channel 1–13
     pub wifi_channel: u8,
+    /// 5 GHz band instead of 2.4 GHz, and the channel used there (36–165)
+    pub wifi_band5: bool,
+    pub wifi_channel5: u8,
     pub wifi_scan: bool,
     pub wifi_dwell_ms: u32,
     /// burst detector threshold above the noise floor, dB
@@ -397,7 +400,7 @@ pub struct WirelessConfig {
 }
 impl Default for WirelessConfig {
     fn default() -> Self {
-        Self { wifi_channel: 6, wifi_scan: false, wifi_dwell_ms: 400, threshold_db: 8.0, ble_channel: 37, ble_dwell_ms: 2000, timing_ms: 100 }
+        Self { wifi_channel: 6, wifi_band5: false, wifi_channel5: 36, wifi_scan: false, wifi_dwell_ms: 400, threshold_db: 8.0, ble_channel: 37, ble_dwell_ms: 2000, timing_ms: 100 }
     }
 }
 
