@@ -201,6 +201,8 @@ pub struct WifiStatus {
     pub frames_ok: u64,
     pub fcs_bad: u64,
     pub load: f32,
+    /// decoder behind: OFDM packets are only being timed, not read
+    pub reduced: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -278,7 +280,8 @@ pub type Shared = Arc<Mutex<crate::engine::Status>>;
 
 impl Worker {
     pub fn spawn(status: Shared, params: WirelessParams) -> Worker {
-        let (tx, rx) = bounded::<Msg>(12);
+        // 48 blocks ≈ 310 ms at 20 Msps: room for bursts of heavy decoding
+        let (tx, rx) = bounded::<Msg>(48);
         let dropped = Arc::new(Mutex::new(0u64));
         let d2 = dropped.clone();
         std::thread::Builder::new()
@@ -342,6 +345,8 @@ struct Decoder {
     busy_acc: f64,
     sig_acc: f64,
     load: f32,
+    /// OFDM payloads skipped because the decoder is behind
+    reduced: bool,
 }
 
 impl Decoder {
@@ -381,6 +386,7 @@ impl Decoder {
             busy_acc: 0.0,
             sig_acc: 0.0,
             load: 0.0,
+            reduced: false,
         }
     }
 
@@ -388,6 +394,16 @@ impl Decoder {
         loop {
             match rx.recv_timeout(Duration::from_millis(250)) {
                 Ok(Msg::Block { samples, center, rate }) => {
+                    // falling behind: read only packet headers until the queue has drained
+                    let backlog = rx.len();
+                    if backlog > 24 {
+                        self.reduced = true;
+                    } else if backlog < 4 {
+                        self.reduced = false;
+                    }
+                    if let Some(w) = self.wifi_rx.as_mut() {
+                        w.ofdm_payload = !self.reduced;
+                    }
                     let t0 = Instant::now();
                     self.block(&samples, center, rate);
                     self.busy_acc += t0.elapsed().as_secs_f64();
@@ -818,6 +834,7 @@ impl Decoder {
                     frames_ok: self.frames_ok,
                     fcs_bad: self.fcs_bad,
                     load: self.load,
+                    reduced: self.reduced,
                 };
                 let mut s = self.status.lock();
                 s.wifi = Some(st);

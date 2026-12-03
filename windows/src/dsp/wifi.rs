@@ -81,6 +81,8 @@ pub struct DsssFrame {
 pub struct WifiReceiver {
     /// a burst starts when the 1 µs power rises this far above the noise floor
     pub threshold_db: f32,
+    /// decode OFDM payloads (off = L-SIG and generation only, for when the decoder is behind)
+    pub ofdm_payload: bool,
     dc: C32,
     ring: [f32; AVG],
     ring_i: usize,
@@ -108,6 +110,7 @@ impl WifiReceiver {
     pub fn new(threshold_db: f32) -> Self {
         Self {
             threshold_db,
+            ofdm_payload: true,
             dc: C32::new(0.0, 0.0),
             ring: [0.0; AVG],
             ring_i: 0,
@@ -236,7 +239,8 @@ impl WifiReceiver {
         let p: f32 = self.burst[lead..core_end].iter().map(|c| c.norm_sqr()).sum::<f32>() / core_len as f32;
         let x = &self.burst[..core_end.min(total)];
         let (kind, dsss) = classify(x);
-        let ofdm = (kind == BurstKind::Ofdm).then(|| super::ofdm::ofdm_demod(x));
+        let payload = self.ofdm_payload;
+        let ofdm = (kind == BurstKind::Ofdm).then(|| super::ofdm::ofdm_demod_opts(x, payload));
         out.push(Burst {
             start,
             len: core_len,

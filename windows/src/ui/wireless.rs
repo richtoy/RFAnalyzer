@@ -84,6 +84,9 @@ impl RfaApp {
             ui.label(RichText::new(format!("OFDM packets by generation: 802.11a/g {} · 802.11n {} · 802.11ac {} · 802.11ax {}", g[0], g[1], g[2], g[3])).weak());
         }
         self.wireless_warnings(ui, s.rate_ok, s.dropped_blocks, s.load);
+        if s.reduced {
+            ui.label(RichText::new("Busy channel: reading packet headers only until the decoder catches up").color(WARN));
+        }
         ui.separator();
 
         // ---- controls

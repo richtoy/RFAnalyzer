@@ -310,20 +310,26 @@ struct Sync {
 }
 
 /// Burst `x` at 20 MS/s, starting about 2 µs before the packet.
+#[cfg(test)]
 pub fn ofdm_demod(x: &[C32]) -> OfdmResult {
-    let r = demod_inner(x);
+    ofdm_demod_opts(x, true)
+}
+
+/// As [`ofdm_demod`]; with `payload` false only the L-SIG and generation are read.
+pub fn ofdm_demod_opts(x: &[C32], payload: bool) -> OfdmResult {
+    let r = demod_inner(x, payload);
     if matches!(r, OfdmResult::Frame(_)) {
         return r;
     }
     // receivers with I and Q swapped see the spectrum mirrored: try once more conjugated
     let xc: Vec<C32> = x.iter().map(|v| v.conj()).collect();
-    match demod_inner(&xc) {
+    match demod_inner(&xc, payload) {
         f @ OfdmResult::Frame(_) => f,
         _ => r,
     }
 }
 
-fn demod_inner(x: &[C32]) -> OfdmResult {
+fn demod_inner(x: &[C32], payload: bool) -> OfdmResult {
     let Some((mut y, sync)) = synchronise(x) else { return OfdmResult::NoSync };
     let pp = pilot_polarity();
     // ---- L-SIG
@@ -375,7 +381,7 @@ fn demod_inner(x: &[C32]) -> OfdmResult {
         }
     }
     let mut frame = OfdmFrame { kind, rate_mbps: rate.mbps, length, psdu: Vec::new(), fcs_ok: false, partial: false, cfo_hz: sync.cfo_hz, snr_db: sync.snr_db };
-    if kind != OfdmKind::Legacy {
+    if kind != OfdmKind::Legacy || !payload {
         return OfdmResult::Frame(frame);
     }
     // ---- DATA (legacy)
