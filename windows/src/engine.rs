@@ -72,6 +72,10 @@ pub enum Cmd {
     Lab(LabParams),
     /// Clear LAB counters and decoded frames.
     LabReset,
+    /// WIFI / BT mode settings (channel, scan, threshold).
+    Wireless(crate::wireless::WirelessParams),
+    /// Clear the WIFI / BT tables.
+    WirelessReset,
 }
 
 /// One FFT line for the spectrum/waterfall. The UI drains these from `Status::frames`.
@@ -145,6 +149,9 @@ pub struct Status {
     pub mpx_spectrum: Vec<f32>,
     /// LAB mode analysis, refreshed about 10 times a second while LAB is on.
     pub lab: Option<LabStatus>,
+    /// WIFI / BT mode tables, refreshed 4 times a second by the wireless thread.
+    pub wifi: Option<crate::wireless::WifiStatus>,
+    pub ble: Option<crate::wireless::BleStatus>,
     /// Snapshot of the RDS station state; None until a PI has been decoded.
     pub rds: Option<RdsStation>,
     pub rds_stats: RdsStats,
@@ -214,6 +221,12 @@ struct Worker {
     lab: Option<LabAnalyzer>,
     lab_params: Option<LabParams>,
     lab_published: Instant,
+    /// WIFI / BT decoder thread (created on entering those modes), its settings, and the
+    /// channel scan: dwell periods so far and when the current one began
+    wireless: Option<crate::wireless::Worker>,
+    wl_params: Option<crate::wireless::WirelessParams>,
+    wl_step: usize,
+    wl_since: Instant,
     chan_key: (u32, Mode),
     /// Created lazily in WFM when RDS is on; dropped (= reset) on station change.
     rds: Option<RdsDecoder>,
@@ -266,6 +279,10 @@ impl Worker {
             lab: None,
             lab_params: None,
             lab_published: Instant::now(),
+            wireless: None,
+            wl_params: None,
+            wl_step: 0,
+            wl_since: Instant::now(),
             chan_key: (0, Mode::Off),
             rds: None,
             dab: DabReceiver::new(),
@@ -459,6 +476,22 @@ impl Worker {
                     l.reset_stats();
                 }
             }
+            Cmd::Wireless(p) => {
+                let restart_scan = self.wl_params.as_ref().map(|o| (o.mode, o.scanning(), o.wifi_channel, o.ble_channel)) != Some((p.mode, p.scanning(), p.wifi_channel, p.ble_channel));
+                if restart_scan {
+                    self.wl_step = 0;
+                    self.wl_since = Instant::now();
+                }
+                if let Some(w) = &self.wireless {
+                    w.params(p.clone());
+                }
+                self.wl_params = Some(p);
+            }
+            Cmd::WirelessReset => {
+                if let Some(w) = &self.wireless {
+                    w.reset();
+                }
+            }
         }
     }
 
@@ -488,7 +521,7 @@ impl Worker {
     }
 
     /// Processes one block of IQ: spectrum, recording, demodulation, statistics.
-    fn process(&mut self, blk: IqBlock) {
+    fn process(&mut self, mut blk: IqBlock) {
         let t0 = Instant::now();
         let rate = blk.rate as f64;
         let n = blk.samples.len();
@@ -557,8 +590,37 @@ impl Worker {
         // clone the small params struct so `self` can be borrowed mutably below
         let p = self.demod_params.clone();
         self.audio_buf.clear();
+        if !matches!(p.mode, Mode::Wifi | Mode::Bt) && self.wireless.is_some() {
+            self.wireless = None;
+            let mut st = self.status.lock();
+            st.wifi = None;
+            st.ble = None;
+        }
         match p.mode {
             Mode::Off => {}
+            Mode::Wifi | Mode::Bt => {
+                if let Some(wp) = self.wl_params.clone().filter(|w| w.mode == p.mode) {
+                    // channel scan: the engine owns the source, so it retunes
+                    if wp.scanning() && self.wl_since.elapsed() >= wp.dwell() {
+                        self.wl_step += 1;
+                        self.wl_since = Instant::now();
+                    }
+                    let want = wp.tune_freq(wp.channel_at(self.wl_step));
+                    if self.cfg.frequency != want && self.source.as_ref().is_some_and(|s| s.fixed_tuning().is_none()) {
+                        let mut cfg = self.cfg.clone();
+                        cfg.frequency = want;
+                        if let Some(src) = self.source.as_mut() {
+                            if let Err(e) = src.apply(&cfg) {
+                                self.status.lock().error = Some(e);
+                            }
+                        }
+                        self.cfg = cfg;
+                    }
+                    let status = self.status.clone();
+                    let w = self.wireless.get_or_insert_with(|| crate::wireless::Worker::spawn(status, wp.clone()));
+                    w.block(std::mem::take(&mut blk.samples), center as u64, blk.rate);
+                }
+            }
             Mode::Dab => {
                 // a DAB ensemble is 1.536 MHz wide: all of it (±768 kHz) must be in the band
                 let offset = p.channel_freq as f64 - center;

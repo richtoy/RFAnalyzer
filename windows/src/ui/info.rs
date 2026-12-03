@@ -48,6 +48,8 @@ impl RfaApp {
             Mode::Wfm => self.rds_panel(ui),
             Mode::Dab => self.dab_panel(ui),
             Mode::Lab => self.lab_panel(ui),
+            Mode::Wifi => self.wifi_panel(ui),
+            Mode::Bt => self.ble_panel(ui),
             _ => {}
             }
         });

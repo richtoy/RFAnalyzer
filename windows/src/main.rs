@@ -24,6 +24,7 @@ mod rds;
 mod settings;
 mod source;
 mod ui;
+mod wireless;
 
 // libusb (built from source by libusb1-sys) for the built-in RTL-SDR and HackRF drivers
 #[cfg(feature = "static-sdr")]

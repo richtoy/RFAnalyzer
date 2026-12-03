@@ -5,3 +5,4 @@ pub mod lab;
 pub mod side;
 pub mod spectrum;
 pub mod stations;
+pub mod wireless;

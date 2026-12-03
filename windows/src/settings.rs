@@ -21,10 +21,14 @@ pub enum Mode {
     Dab,
     /// Test-signal analysis: FSK/OOK/ASK/Morse decoder, frequency trace, eye diagram
     Lab,
+    /// 2.4 GHz Wi-Fi: 802.11b beacons/probes, OFDM bursts, channel occupancy (HackRF, 20 MS/s)
+    Wifi,
+    /// Bluetooth Low Energy advertising on channels 37/38/39 (HackRF, 20 MS/s)
+    Bt,
 }
 
 impl Mode {
-    pub const ALL: [Mode; 9] = [Mode::Off, Mode::Am, Mode::Nfm, Mode::Wfm, Mode::Lsb, Mode::Usb, Mode::Cw, Mode::Dab, Mode::Lab];
+    pub const ALL: [Mode; 11] = [Mode::Off, Mode::Am, Mode::Nfm, Mode::Wfm, Mode::Lsb, Mode::Usb, Mode::Cw, Mode::Dab, Mode::Lab, Mode::Wifi, Mode::Bt];
     pub fn name(self) -> &'static str {
         match self {
             Mode::Off => "OFF",
@@ -36,6 +40,8 @@ impl Mode {
             Mode::Cw => "CW",
             Mode::Dab => "DAB+",
             Mode::Lab => "LAB",
+            Mode::Wifi => "WIFI",
+            Mode::Bt => "BT",
         }
     }
     pub fn description(self) -> &'static str {
@@ -49,6 +55,8 @@ impl Mode {
             Mode::Cw => "Continuous wave: Morse code",
             Mode::Dab => "DAB/DAB+ digital radio (Band III)",
             Mode::Lab => "Test signals: FSK/OOK/ASK/Morse decoder, frequency trace, eye diagram",
+            Mode::Wifi => "Wi-Fi 2.4 GHz: networks, phones probing, channel occupancy, packet timing (HackRF)",
+            Mode::Bt => "Bluetooth LE advertising: devices, names, manufacturers, intervals (HackRF)",
         }
     }
     /// Demodulator input rate.
@@ -60,6 +68,7 @@ impl Mode {
             Mode::Cw => 48_000,
             Mode::Dab => 2_048_000,
             Mode::Lab => 192_000,
+            Mode::Wifi | Mode::Bt => 20_000_000,
         }
     }
     pub fn width_range(self) -> (u32, u32) {
@@ -72,6 +81,8 @@ impl Mode {
             Mode::Cw => (100, 600),
             Mode::Dab => (768_000, 768_000),
             Mode::Lab => (1_000, 90_000),
+            Mode::Wifi => (10_000_000, 10_000_000),
+            Mode::Bt => (1_000_000, 1_000_000),
         }
     }
     pub fn default_width(self) -> u32 {
@@ -84,6 +95,8 @@ impl Mode {
             Mode::Cw => 200,
             Mode::Dab => 768_000,
             Mode::Lab => 40_000,
+            Mode::Wifi => 10_000_000,
+            Mode::Bt => 1_000_000,
         }
     }
     pub fn tune_steps(self) -> &'static [u32] {
@@ -96,6 +109,8 @@ impl Mode {
             Mode::Cw => &[10, 20, 50, 100, 500],
             Mode::Dab => &[1_000, 8_000, 16_000],
             Mode::Lab => &[100, 1_000, 5_000, 12_500, 25_000, 100_000],
+            Mode::Wifi => &[5_000_000],
+            Mode::Bt => &[24_000_000],
         }
     }
     pub fn default_step(self) -> u32 {
@@ -108,6 +123,8 @@ impl Mode {
             Mode::Cw => 50,
             Mode::Dab => 16_000,
             Mode::Lab => 1_000,
+            Mode::Wifi => 5_000_000,
+            Mode::Bt => 24_000_000,
         }
     }
     /// The channel's extent relative to the channel frequency, for the spectrum overlay
@@ -116,7 +133,7 @@ impl Mode {
         let w = width as f64;
         match self {
             Mode::Off => (0.0, 0.0),
-            Mode::Am | Mode::Nfm | Mode::Wfm | Mode::Dab | Mode::Lab => (-w, w),
+            Mode::Am | Mode::Nfm | Mode::Wfm | Mode::Dab | Mode::Lab | Mode::Wifi | Mode::Bt => (-w, w),
             Mode::Lsb => (-w, 0.0),
             Mode::Usb => (0.0, w),
             Mode::Cw => (-w / 2.0, w / 2.0),
@@ -358,6 +375,30 @@ pub struct Settings {
     pub show_info_panel: bool,
     /// LAB mode (test-signal analysis) and the ADF Lab link
     pub lab: LabConfig,
+    /// WIFI and BT modes
+    pub wireless: WirelessConfig,
+}
+
+/// Settings for the WIFI and BT modes.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WirelessConfig {
+    /// Wi-Fi channel 1–13
+    pub wifi_channel: u8,
+    pub wifi_scan: bool,
+    pub wifi_dwell_ms: u32,
+    /// burst detector threshold above the noise floor, dB
+    pub threshold_db: f32,
+    /// BLE advertising channel 37/38/39, 0 = cycle through all three
+    pub ble_channel: u8,
+    pub ble_dwell_ms: u32,
+    /// width of the Wi-Fi packet timing strip, ms
+    pub timing_ms: u32,
+}
+impl Default for WirelessConfig {
+    fn default() -> Self {
+        Self { wifi_channel: 6, wifi_scan: false, wifi_dwell_ms: 400, threshold_db: 8.0, ble_channel: 37, ble_dwell_ms: 2000, timing_ms: 100 }
+    }
 }
 
 /// Settings for LAB mode and the link to an ADF Lab transmitter.
@@ -412,6 +453,7 @@ impl Default for Settings {
             show_side_panel: true,
             show_info_panel: true,
             lab: LabConfig::default(),
+            wireless: WirelessConfig::default(),
         }
     }
 }
