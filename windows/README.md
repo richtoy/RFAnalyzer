@@ -6,8 +6,8 @@ playback, FM stereo + RDS (with a full details window), and DAB/DAB+ with scanni
 and technical screens (services, ensemble/CU map, signal/constellation, now playing).
 
 Windows-only additions for RF teaching (see below): a **LAB** mode that decodes test signals, a
-**Measure** tab, and a link to the [ADF Lab](https://github.com/richtoy/esp32-adf4351-lab)
-transmitter (ESP32 + ADF4351).
+**Measure** tab, a link to the [ADF Lab](https://github.com/richtoy/esp32-adf4351-lab)
+transmitter (ESP32 + ADF4351), and **WIFI** and **BT** modes for the 2.4 GHz band (HackRF).
 
 ## Running
 
@@ -49,8 +49,52 @@ peak-frequency history that finds hop channels, spacing, dwell and hop rate (tim
 spectrum frame). A step-by-step guide with the transmitter is in the
 [ADF Lab user manual](https://github.com/richtoy/esp32-adf4351-lab/blob/main/docs/USER_MANUAL.md).
 
+### WIFI mode (HackRF)
+![WIFI mode scanning channels 1-13](docs/rfa-wifi-scan.jpg)
+
+Listens to one 2.4 GHz Wi-Fi channel at 20 Msps (set automatically), or scans channels 1–13.
+- **Networks** from beacons and probe responses sent at 1 or 2 Mbit/s (802.11b DSSS, which most
+  routers still use for beacons in 2.4 GHz): name, BSSID, channel, security (Open / WEP / WPA /
+  WPA2 / WPA3), signal, beacon interval announced and measured.
+- **Devices looking for networks**: phones and laptops sending probe requests, with the names they
+  ask for.
+- **Channel occupancy**: share of time each channel carries packets, with burst counts split into
+  802.11b and OFDM (802.11g/n/ax, recognised from its preamble but not decoded).
+- **Packet timing**: every burst over the last 20 ms, 100 ms or 1 s, and the latest packets with
+  type, rate, addresses, length, duration and the gap before each one.
+
+Decoding: power-detected bursts → OFDM short-training-field check → Barker despreading (resampled to
+22 Msps) → DBPSK/DQPSK → descrambler → PLCP header (CRC-16) → PSDU → FCS (CRC-32) → MAC header and
+information elements. 5.5/11 Mbit/s CCK frames are recognised from their header only.
+
+Tested live (HackRF, antenna, LNA 16 dB, VGA 30 dB): the home router's beacons decode with name,
+channel, WPA2 and a measured 100 ms interval; about 80–85 % of beacons on a busy channel pass the
+FCS, the rest overlap other transmissions. Keep the VGA gain up (about 30 dB): at very low gain the
+signal sinks into the HackRF's 8-bit quantisation and fewer packets decode.
+
+### BT mode (HackRF)
+![BT mode on advertising channel 37](docs/rfa-ble.jpg)
+
+Bluetooth Low Energy advertising on channel 37, 38 or 39, or cycling through them. The HackRF is
+tuned 5 MHz below the channel to keep its DC spike off the signal. Shows each device's address
+(public or random), name, manufacturer, services, signal, packet count per channel, measured
+advertising interval and frequency error, a 10-second timeline of packets per channel, and the
+latest packets (ADV_IND, SCAN_REQ, SCAN_RSP, CONNECT_IND...).
+
+Decoding: fs/4 mix → low-pass and decimate to 4 Msps → FM discriminator → preamble + access address
+0x8E89BED6 search on four sample phases → frequency-offset correction from the 40 known bits →
+dewhitening → PDU → CRC-24.
+
+Tested live: 11 devices on channel 37 within a minute (phones, laptops, Apple and Microsoft
+devices), about 30 packets a second, advertising intervals from 100 ms to about 2 s; about 75–80 %
+of synchronised packets pass the CRC (the rest are weak, clipped or colliding).
+
+Both modes play IQ recordings too: record at 20 Msps in WIFI or BT mode, then open the file.
+Developers: `RFA_WIFI=file.cs8 cargo test --release wifi_recording -- --ignored --nocapture`
+(or `RFA_BLE=` / `ble_recording`) prints what the decoders find in a recording.
+
 ### Command line
-`rfanalyzer.exe [file] [--file F] [--mode am|nfm|wfm|lsb|usb|cw|dab|lab] [--freq 97.3M] [--dab-channel 12C] [--start]`
+`rfanalyzer.exe [file] [--file F] [--mode am|nfm|wfm|lsb|usb|cw|dab|lab|wifi|bt] [--freq 97.3M] [--dab-channel 12C] [--start]`
 
 Testing helpers: `--fm-scan` (scan the FM band into the presets, log in `%APPDATA%\RFAnalyzer\fm_scan_log.txt`), `--scan N [--scan-lna-step D]` (DAB scans, log in `dab_scan_log.txt`), `--quit-after-scan`.
 

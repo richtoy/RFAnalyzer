@@ -1,0 +1,921 @@
+//! 802.11 receiver for one 2.4 GHz Wi-Fi channel, sampled at 20 MS/s (HackRF).
+//!
+//! What happens to the IQ stream:
+//! 1. the DC offset is removed (the HackRF's centre spike sits in the middle of the channel);
+//! 2. bursts (packets) are found with a power detector against a tracked noise floor;
+//! 3. each burst is classified: OFDM (802.11g/n, recognised by the 0.8 µs periodicity of its
+//!    short training field), DSSS (802.11b, recognised by Barker-code correlation) or unknown;
+//! 4. DSSS bursts are demodulated at 1 and 2 Mbit/s: Barker despreading, DBPSK/DQPSK,
+//!    descrambling, PLCP header (CRC-16 checked), PSDU and frame check sequence (CRC-32).
+//!    5.5 and 11 Mbit/s (CCK) frames are recognised from their header but not decoded.
+//!
+//! [`parse_mac`] reads the MAC header and, for beacons and probes, the network name, channel
+//! and security. Beacons and probe requests are normally sent at 1 Mbit/s, which is what
+//! makes networks and phones visible here.
+
+use super::C32;
+
+pub const FS: f64 = 20e6;
+/// Samples kept from before the detected start of a burst (2 µs).
+const PRE: usize = 40;
+/// Power averaging window (1 µs).
+const AVG: usize = 20;
+/// Bursts shorter than 10 µs are ignored (spikes, interference).
+const MIN_BURST: usize = 200;
+/// A burst is cut after 25 ms (longest 802.11b frame at 1 Mbit/s is about 19 ms).
+const MAX_BURST: usize = 25 * 20_000;
+/// Lowest noise floor used: 8-bit quantisation noise, 2·(1/128)²/12 ≈ -50 dBFS.
+const NOISE_MIN: f32 = 1.0e-5;
+/// 802.11 Barker sequence, first chip first.
+const BARKER: [f32; 11] = [1., -1., 1., 1., -1., 1., 1., 1., -1., -1., -1.];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BurstKind {
+    /// 802.11b: Barker/CCK direct sequence
+    Dsss,
+    /// 802.11g/n/ax: OFDM
+    Ofdm,
+    /// energy that is neither (Bluetooth, microwave oven, a partial packet...)
+    Other,
+}
+
+/// One packet's worth of energy on the channel.
+#[derive(Clone, Debug)]
+pub struct Burst {
+    /// sample index (20 MS/s) of the start, counted from the receiver's creation
+    pub start: u64,
+    /// length in samples
+    pub len: usize,
+    /// mean power over the burst, dBFS
+    pub power_db: f32,
+    pub kind: BurstKind,
+    pub dsss: DsssResult,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum DsssResult {
+    /// not a DSSS burst (or too short to tell)
+    None,
+    /// Barker correlation found, but no start-of-frame delimiter
+    NoSfd,
+    /// header CRC failed
+    BadHeader,
+    Frame(DsssFrame),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct DsssFrame {
+    /// 1000, 2000, 5500 or 11000
+    pub rate_kbps: u32,
+    pub short_preamble: bool,
+    /// PLCP LENGTH field: microseconds of PSDU
+    pub length_us: u16,
+    /// PSDU bytes including the 4-byte FCS (empty for CCK rates, which are not decoded)
+    pub psdu: Vec<u8>,
+    pub fcs_ok: bool,
+}
+
+/// Streaming receiver: feed it consecutive blocks with [`WifiReceiver::process`].
+pub struct WifiReceiver {
+    /// a burst starts when the 1 µs power rises this far above the noise floor
+    pub threshold_db: f32,
+    dc: C32,
+    ring: [f32; AVG],
+    ring_i: usize,
+    psum: f32,
+    pre: [C32; PRE],
+    pre_i: usize,
+    pre_n: usize,
+    noise: f32,
+    filled: usize,
+    above: usize,
+    below: usize,
+    active: bool,
+    burst: Vec<C32>,
+    burst_noise: f32,
+    /// 1 µs power every 20 samples during a burst (for the interference floor)
+    levels: Vec<f32>,
+    /// samples processed so far
+    pub t: u64,
+    /// samples spent inside bursts (for channel occupancy)
+    pub busy: u64,
+    since_resum: usize,
+}
+
+impl WifiReceiver {
+    pub fn new(threshold_db: f32) -> Self {
+        Self {
+            threshold_db,
+            dc: C32::new(0.0, 0.0),
+            ring: [0.0; AVG],
+            ring_i: 0,
+            psum: 0.0,
+            pre: [C32::new(0.0, 0.0); PRE],
+            pre_i: 0,
+            pre_n: 0,
+            noise: 1e-6,
+            filled: 0,
+            above: 0,
+            below: 0,
+            active: false,
+            burst: Vec::with_capacity(1 << 16),
+            burst_noise: 1e-6,
+            levels: Vec::with_capacity(32_000),
+            t: 0,
+            busy: 0,
+            since_resum: 0,
+        }
+    }
+
+    /// Noise floor in dBFS.
+    pub fn noise_db(&self) -> f32 {
+        10.0 * self.noise.max(1e-20).log10()
+    }
+
+    /// Processes one block; completed bursts are appended to `out`.
+    pub fn process(&mut self, x: &[C32], out: &mut Vec<Burst>) {
+        let on = 10f32.powf(self.threshold_db / 10.0);
+        let off = 10f32.powf((self.threshold_db - 3.0) / 10.0);
+        for &s in x {
+            // DC removal, time constant 2.5 ms
+            self.dc += (s - self.dc) * 2e-5;
+            let y = s - self.dc;
+            let p = y.norm_sqr();
+            self.psum += p - self.ring[self.ring_i];
+            self.ring[self.ring_i] = p;
+            self.ring_i = (self.ring_i + 1) % AVG;
+            self.since_resum += 1;
+            if self.since_resum >= 1 << 20 {
+                // the running sum drifts with float rounding; recompute it now and then
+                self.psum = self.ring.iter().sum();
+                self.since_resum = 0;
+            }
+            let pavg = (self.psum / AVG as f32).max(0.0);
+            if self.filled < AVG {
+                self.filled += 1;
+                self.noise = pavg.max(1e-12);
+                self.t += 1;
+                continue;
+            }
+            if !self.active {
+                // noise floor: follows quickly downwards, slowly upwards, ignores bursts
+                if pavg < self.noise {
+                    self.noise += (pavg - self.noise) * 1e-3;
+                } else if pavg < self.noise * 3.0 {
+                    self.noise += (pavg - self.noise) * 2e-5;
+                }
+                // never below the quantisation noise of an 8-bit SDR (LSB 1/128: about
+                // -50 dBFS); with low gain the true noise is smaller than one step, and
+                // quantisation flicker would otherwise count as packets
+                self.noise = self.noise.max(NOISE_MIN);
+                self.pre[self.pre_i] = y;
+                self.pre_i = (self.pre_i + 1) % PRE;
+                self.pre_n = (self.pre_n + 1).min(PRE);
+                if pavg > self.noise * on {
+                    self.above += 1;
+                    if self.above >= 10 {
+                        self.active = true;
+                        self.below = 0;
+                        self.burst.clear();
+                        // oldest first
+                        for k in 0..self.pre_n {
+                            let idx = (self.pre_i + PRE - self.pre_n + k) % PRE;
+                            self.burst.push(self.pre[idx]);
+                        }
+                        self.burst_noise = self.noise;
+                        self.levels.clear();
+                    }
+                } else {
+                    self.above = 0;
+                }
+            } else {
+                self.burst.push(y);
+                if self.burst.len() % 20 == 0 {
+                    self.levels.push(pavg);
+                }
+                if pavg < self.burst_noise * off {
+                    self.below += 1;
+                } else {
+                    self.below = 0;
+                }
+                if self.below >= 60 || self.burst.len() >= MAX_BURST {
+                    self.finish(out);
+                }
+            }
+            self.t += 1;
+        }
+    }
+
+    fn finish(&mut self, out: &mut Vec<Burst>) {
+        self.active = false;
+        self.above = 0;
+        self.pre_n = 0;
+        let total = self.burst.len();
+        if total >= MAX_BURST && !self.levels.is_empty() {
+            // no Wi-Fi frame lasts 25 ms: this is continuous interference (a video link, a
+            // microwave oven, another system). Judge packets against its level from now on,
+            // so the ones that rise above it are still found; the floor falls back quickly
+            // when it stops.
+            let mid = self.levels.len() / 2;
+            let (_, med, _) = self.levels.select_nth_unstable_by(mid, |a, b| a.total_cmp(b));
+            self.noise = self.noise.max(*med);
+        }
+        // the start is where the power crossed the threshold (PRE samples of history before it,
+        // minus the 10 samples it took to confirm); the end is where it fell below
+        let lead = PRE.min(total);
+        let core_end = total.saturating_sub(self.below + AVG / 2);
+        let core_len = core_end.saturating_sub(lead);
+        let start = self.t + 1 - total as u64 + lead as u64;
+        self.below = 0;
+        if core_len < MIN_BURST {
+            return;
+        }
+        self.busy += core_len as u64;
+        let p: f32 = self.burst[lead..core_end].iter().map(|c| c.norm_sqr()).sum::<f32>() / core_len as f32;
+        let (kind, dsss) = classify(&self.burst[..core_end.min(total)]);
+        out.push(Burst {
+            start,
+            len: core_len,
+            power_db: 10.0 * p.max(1e-20).log10(),
+            kind,
+            dsss,
+        });
+    }
+}
+
+/// OFDM or DSSS? `x` starts PRE samples before the detected start.
+pub fn classify(x: &[C32]) -> (BurstKind, DsssResult) {
+    // Barker first: when a beacon collides with an OFDM packet that started just before it,
+    // the OFDM preamble can still be visible at the start while the beacon dominates
+    match dsss_demod(x) {
+        DsssResult::None => {}
+        r => return (BurstKind::Dsss, r),
+    }
+    if ofdm_stf_score(x) > 0.7 {
+        (BurstKind::Ofdm, DsssResult::None)
+    } else {
+        (BurstKind::Other, DsssResult::None)
+    }
+}
+
+/// Normalised autocorrelation at 16 samples (0.8 µs, the short training field's period) over
+/// the first few microseconds: about 1 for an OFDM preamble, low for DSSS and noise.
+pub fn ofdm_stf_score(x: &[C32]) -> f32 {
+    let a = PRE;
+    let n = 112;
+    if x.len() < a + n + 16 {
+        return 0.0;
+    }
+    let mut c = C32::new(0.0, 0.0);
+    let (mut e0, mut e1) = (0f32, 0f32);
+    for i in a..a + n {
+        c += x[i] * x[i + 16].conj();
+        e0 += x[i].norm_sqr();
+        e1 += x[i + 16].norm_sqr();
+    }
+    c.norm() / (e0 * e1).sqrt().max(1e-20)
+}
+
+// ------------------------------------------------------------------ DSSS demodulator
+
+/// Descrambler for the 802.11b scrambler (x^7 + x^4 + 1, self-synchronising).
+#[derive(Clone, Copy, Default)]
+struct Descrambler(u8);
+impl Descrambler {
+    fn bit(&mut self, b: u8) -> u8 {
+        let out = b ^ ((self.0 >> 3) & 1) ^ ((self.0 >> 6) & 1);
+        self.0 = ((self.0 << 1) | b) & 0x7F;
+        out
+    }
+}
+
+/// Reads bits from despread symbols (differential: each symbol against the previous one).
+struct BitSrc<'a> {
+    syms: &'a [C32],
+    pos: usize,
+    ds: Descrambler,
+    mirror: bool,
+}
+impl BitSrc<'_> {
+    fn dbpsk(&mut self) -> Option<u8> {
+        if self.pos >= self.syms.len() || self.pos == 0 {
+            return None;
+        }
+        let d = self.syms[self.pos] * self.syms[self.pos - 1].conj();
+        self.pos += 1;
+        Some(self.ds.bit((d.re < 0.0) as u8))
+    }
+    /// DQPSK: phase change 0, +90, 180, -90 degrees → dibits 00, 01, 11, 10 (first bit first)
+    fn dqpsk(&mut self) -> Option<(u8, u8)> {
+        if self.pos >= self.syms.len() || self.pos == 0 {
+            return None;
+        }
+        let d = self.syms[self.pos] * self.syms[self.pos - 1].conj();
+        self.pos += 1;
+        let a = d.im.atan2(d.re);
+        let mut k = (((a + std::f32::consts::FRAC_PI_4).rem_euclid(std::f32::consts::TAU)) / std::f32::consts::FRAC_PI_2) as u8 % 4;
+        if self.mirror {
+            k = (4 - k) % 4;
+        }
+        let (b0, b1) = match k {
+            0 => (0, 0),
+            1 => (0, 1),
+            2 => (1, 1),
+            _ => (1, 0),
+        };
+        Some((self.ds.bit(b0), self.ds.bit(b1)))
+    }
+    fn byte(&mut self, two_bits_per_symbol: bool) -> Option<u8> {
+        let mut v = 0u8;
+        if two_bits_per_symbol {
+            for k in 0..4 {
+                let (a, b) = self.dqpsk()?;
+                v |= a << (2 * k);
+                v |= b << (2 * k + 1);
+            }
+        } else {
+            for k in 0..8 {
+                v |= self.dbpsk()? << k;
+            }
+        }
+        Some(v)
+    }
+}
+
+/// CRC-16 of the PLCP header (CCITT, preset ones, complemented, sent x^15 first).
+fn header_crc_ok(bits: &[u8]) -> bool {
+    let mut reg: u16 = 0xFFFF;
+    for &b in &bits[..32] {
+        let fb = ((reg >> 15) as u8 & 1) ^ b;
+        reg <<= 1;
+        if fb != 0 {
+            reg ^= 0x1021;
+        }
+    }
+    let crc = !reg;
+    (0..16).all(|i| ((crc >> (15 - i)) & 1) as u8 == bits[32 + i])
+}
+
+/// IEEE CRC-32 (the 802.11 FCS).
+pub fn crc32(data: &[u8]) -> u32 {
+    let mut c = 0xFFFF_FFFFu32;
+    for &b in data {
+        c ^= b as u32;
+        for _ in 0..8 {
+            c = if c & 1 != 0 { (c >> 1) ^ 0xEDB8_8320 } else { c >> 1 };
+        }
+    }
+    !c
+}
+
+fn fcs_ok(psdu: &[u8]) -> bool {
+    if psdu.len() < 5 {
+        return false;
+    }
+    let n = psdu.len() - 4;
+    crc32(&psdu[..n]) == u32::from_le_bytes([psdu[n], psdu[n + 1], psdu[n + 2], psdu[n + 3]])
+}
+
+/// 20 → 22 MS/s (2 samples per chip) by linear interpolation.
+fn resample_22(x: &[C32]) -> Vec<C32> {
+    let n_out = ((x.len().saturating_sub(1)) as f64 * 1.1) as usize;
+    let mut y = Vec::with_capacity(n_out);
+    for m in 0..n_out {
+        let t = m as f64 / 1.1;
+        let i = t as usize;
+        let f = (t - i as f64) as f32;
+        y.push(x[i] * (1.0 - f) + x[i + 1] * f);
+    }
+    y
+}
+
+/// Barker correlation at sample `m` of the chip sums `c` (two samples per chip).
+fn barker_corr(c: &[C32], m: usize) -> C32 {
+    let mut s = C32::new(0.0, 0.0);
+    for (k, &b) in BARKER.iter().enumerate() {
+        s += c[m + 2 * k] * b;
+    }
+    s
+}
+
+/// Finds the symbol timing (sample phase 0..22) from 44 symbols starting 4 µs in, or None if
+/// the Barker correlation shows no clear peak (not DSSS).
+fn acquire(y: &[C32]) -> Option<usize> {
+    let c: Vec<C32> = y.windows(2).map(|w| w[0] + w[1]).collect();
+    let a0 = 88;
+    if a0 + 22 * 45 + 22 >= c.len().saturating_sub(22) {
+        return None;
+    }
+    let mut acc = [0f32; 22];
+    for i in 0..44 {
+        for (ph, a) in acc.iter_mut().enumerate() {
+            *a += barker_corr(&c, a0 + ph + 22 * i).norm();
+        }
+    }
+    let (ph, &peak) = acc.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).unwrap();
+    let mean = acc.iter().sum::<f32>() / 22.0;
+    (peak >= 2.0 * mean).then_some(ph)
+}
+
+/// Despreads a burst and decodes the PLCP and (at 1/2 Mbit/s) the PSDU.
+/// `x` is the burst at 20 MS/s, starting about 2 µs before the packet.
+pub fn dsss_demod(x: &[C32]) -> DsssResult {
+    if x.len() < 1200 {
+        return DsssResult::None;
+    }
+    // acquisition on the first ~75 µs only, so long bursts that are not DSSS cost little
+    let head = &x[..x.len().min(1500)];
+    let Some(ph) = acquire(&resample_22(head)) else { return DsssResult::None };
+    // a DSSS burst: resample the whole of it
+    let y = resample_22(x);
+    let c: Vec<C32> = y.windows(2).map(|w| w[0] + w[1]).collect();
+    let corr = |m: usize| barker_corr(&c, m);
+    let last = c.len().saturating_sub(22);
+    let a0 = 88;
+    // symbols, with slow early/late timing tracking
+    let mut syms = Vec::with_capacity((last - a0) / 22 + 1);
+    let mut m = a0 + ph;
+    let mut track = [0f32; 3];
+    let mut cnt = 0;
+    while m + 1 < last {
+        let (e, o, l) = (corr(m.max(1) - 1), corr(m), corr(m + 1));
+        syms.push(o);
+        track[0] += e.norm();
+        track[1] += o.norm();
+        track[2] += l.norm();
+        cnt += 1;
+        if cnt == 16 {
+            if track[0] > track[1] * 1.05 && track[0] > track[2] {
+                m -= 1;
+            } else if track[2] > track[1] * 1.05 && track[2] > track[0] {
+                m += 1;
+            }
+            track = [0.0; 3];
+            cnt = 0;
+        }
+        m += 22;
+    }
+    // start-of-frame delimiter: long (after 1s) or short (after 0s), both sent at 1 Mbit/s
+    let mut src = BitSrc { syms: &syms, pos: 1, ds: Descrambler::default(), mirror: false };
+    let mut w: u16 = 0;
+    let mut hist: u64 = 0;
+    let mut n = 0;
+    let mut found: Option<(usize, Descrambler, bool)> = None;
+    while let Some(d) = src.dbpsk() {
+        w = (w >> 1) | ((d as u16) << 15);
+        hist = (hist << 1) | d as u64;
+        n += 1;
+        if n >= 32 {
+            let before = (hist >> 16) & 0xFFFF;
+            if w == 0xF3A0 && before == 0xFFFF {
+                found = Some((src.pos, src.ds, false));
+                break;
+            }
+            if w == 0x05CF && before == 0 {
+                found = Some((src.pos, src.ds, true));
+                break;
+            }
+        }
+    }
+    let Some((pos, ds, short)) = found else { return DsssResult::NoSfd };
+    let first = after_sfd(&syms, pos, ds, short, false);
+    let retry = match &first {
+        DsssResult::Frame(f) => !f.fcs_ok && (short || f.rate_kbps == 2000),
+        DsssResult::BadHeader => short,
+        _ => false,
+    };
+    if retry {
+        // DQPSK with the opposite sense of rotation (I/Q swapped somewhere in the chain)
+        let second = after_sfd(&syms, pos, ds, short, true);
+        if matches!(&second, DsssResult::Frame(f) if f.fcs_ok) {
+            return second;
+        }
+    }
+    first
+}
+
+fn after_sfd(syms: &[C32], pos: usize, ds: Descrambler, short: bool, mirror: bool) -> DsssResult {
+    let mut src = BitSrc { syms, pos, ds, mirror };
+    let mut bits = [0u8; 48];
+    if short {
+        for k in 0..24 {
+            let Some((a, b)) = src.dqpsk() else { return DsssResult::BadHeader };
+            bits[2 * k] = a;
+            bits[2 * k + 1] = b;
+        }
+    } else {
+        for b in bits.iter_mut() {
+            let Some(v) = src.dbpsk() else { return DsssResult::BadHeader };
+            *b = v;
+        }
+    }
+    if !header_crc_ok(&bits) {
+        return DsssResult::BadHeader;
+    }
+    let field = |a: usize, n: usize| (0..n).fold(0u32, |v, k| v | ((bits[a + k] as u32) << k));
+    let signal = field(0, 8);
+    let service = field(8, 8);
+    let length_us = field(16, 16);
+    let (rate_kbps, nbytes) = match signal {
+        0x0A => (1000, length_us / 8),
+        0x14 => (2000, length_us / 4),
+        0x37 => (5500, length_us * 11 / 16),
+        0x6E => (11000, (length_us * 11 / 8).saturating_sub((service >> 7) & 1)),
+        _ => return DsssResult::BadHeader,
+    };
+    if !(10..=2400).contains(&nbytes) {
+        return DsssResult::BadHeader;
+    }
+    let mut psdu = Vec::new();
+    if rate_kbps <= 2000 {
+        psdu.reserve(nbytes as usize);
+        for _ in 0..nbytes {
+            match src.byte(rate_kbps == 2000) {
+                Some(b) => psdu.push(b),
+                None => break,
+            }
+        }
+    }
+    let fcs = psdu.len() == nbytes as usize && fcs_ok(&psdu);
+    DsssResult::Frame(DsssFrame { rate_kbps, short_preamble: short, length_us: length_us as u16, psdu, fcs_ok: fcs })
+}
+
+// ------------------------------------------------------------------ MAC layer
+
+/// What the MAC header (and for management frames, the body) says.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct MacInfo {
+    pub ftype: u8,
+    pub subtype: u8,
+    pub name: &'static str,
+    pub to_ds: bool,
+    pub from_ds: bool,
+    pub retry: bool,
+    pub protected: bool,
+    /// receiver, transmitter, third address (BSSID for management frames)
+    pub addr1: Option<[u8; 6]>,
+    pub addr2: Option<[u8; 6]>,
+    pub addr3: Option<[u8; 6]>,
+    /// network name; Some("") = hidden network or wildcard probe
+    pub ssid: Option<String>,
+    /// channel from the DS Parameter Set element
+    pub channel: Option<u8>,
+    /// beacon interval, time units of 1024 µs
+    pub interval_tu: Option<u16>,
+    pub security: Option<&'static str>,
+}
+
+fn frame_name(t: u8, s: u8) -> &'static str {
+    match (t, s) {
+        (0, 0) => "Assoc request",
+        (0, 1) => "Assoc response",
+        (0, 2) => "Reassoc request",
+        (0, 3) => "Reassoc response",
+        (0, 4) => "Probe request",
+        (0, 5) => "Probe response",
+        (0, 8) => "Beacon",
+        (0, 9) => "ATIM",
+        (0, 10) => "Disassociation",
+        (0, 11) => "Authentication",
+        (0, 12) => "Deauthentication",
+        (0, 13) => "Action",
+        (0, _) => "Management",
+        (1, 8) => "Block Ack request",
+        (1, 9) => "Block Ack",
+        (1, 10) => "PS-Poll",
+        (1, 11) => "RTS",
+        (1, 12) => "CTS",
+        (1, 13) => "ACK",
+        (1, 14) => "CF-End",
+        (1, _) => "Control",
+        (2, 0) => "Data",
+        (2, 4) => "Null",
+        (2, 8) => "QoS Data",
+        (2, 12) => "QoS Null",
+        (2, _) => "Data",
+        _ => "Unknown",
+    }
+}
+
+fn addr(b: &[u8], at: usize) -> Option<[u8; 6]> {
+    b.get(at..at + 6).map(|s| s.try_into().unwrap())
+}
+
+/// Parses a PSDU (FCS included).
+pub fn parse_mac(psdu: &[u8]) -> Option<MacInfo> {
+    if psdu.len() < 14 {
+        return None;
+    }
+    let b = &psdu[..psdu.len() - 4];
+    let fc0 = b[0];
+    let fc1 = b[1];
+    let ftype = (fc0 >> 2) & 3;
+    let subtype = fc0 >> 4;
+    if fc0 & 3 != 0 {
+        return None; // protocol version must be 0
+    }
+    let mut m = MacInfo {
+        ftype,
+        subtype,
+        name: frame_name(ftype, subtype),
+        to_ds: fc1 & 1 != 0,
+        from_ds: fc1 & 2 != 0,
+        retry: fc1 & 8 != 0,
+        protected: fc1 & 0x40 != 0,
+        ..Default::default()
+    };
+    m.addr1 = addr(b, 4);
+    let short_control = ftype == 1 && matches!(subtype, 12 | 13);
+    if !short_control {
+        m.addr2 = addr(b, 10);
+        if ftype != 1 {
+            m.addr3 = addr(b, 16);
+        }
+    }
+    if ftype == 0 && (subtype == 8 || subtype == 5 || subtype == 4) && !m.protected {
+        let (ies_at, fixed) = if subtype == 4 { (24, false) } else { (36, true) };
+        let mut privacy = false;
+        if fixed && b.len() >= 36 {
+            m.interval_tu = Some(u16::from_le_bytes([b[32], b[33]]));
+            privacy = u16::from_le_bytes([b[34], b[35]]) & 0x0010 != 0;
+        }
+        let mut rsn: Option<&'static str> = None;
+        let mut wpa = false;
+        let mut i = ies_at;
+        while i + 2 <= b.len() {
+            let id = b[i];
+            let len = b[i + 1] as usize;
+            let Some(v) = b.get(i + 2..i + 2 + len) else { break };
+            match id {
+                0 => {
+                    let name = if v.iter().all(|&c| c == 0) { String::new() } else { String::from_utf8_lossy(v).into_owned() };
+                    m.ssid = Some(name);
+                }
+                3 if len == 1 => m.channel = Some(v[0]),
+                48 => rsn = Some(rsn_kind(v)),
+                221 if len >= 4 && v[..4] == [0x00, 0x50, 0xF2, 0x01] => wpa = true,
+                _ => {}
+            }
+            i += 2 + len;
+        }
+        if fixed {
+            m.security = Some(match (rsn, wpa, privacy) {
+                (Some(k), _, _) => k,
+                (None, true, _) => "WPA",
+                (None, false, true) => "WEP",
+                _ => "Open",
+            });
+        }
+    }
+    Some(m)
+}
+
+/// WPA2 / WPA3 / mixed, from the RSN element's key-management suites.
+fn rsn_kind(v: &[u8]) -> &'static str {
+    // version(2) group(4) pairwise count(2) + 4n, AKM count(2) + 4m
+    let get = |i: usize| v.get(i..i + 2).map(|s| u16::from_le_bytes([s[0], s[1]]) as usize);
+    let Some(np) = get(6) else { return "WPA2" };
+    let akm_at = 8 + 4 * np;
+    let Some(na) = get(akm_at) else { return "WPA2" };
+    let (mut psk, mut sae) = (false, false);
+    for k in 0..na {
+        let a = akm_at + 2 + 4 * k;
+        if let Some(s) = v.get(a..a + 4) {
+            if s[..3] == [0x00, 0x0F, 0xAC] {
+                match s[3] {
+                    8 | 9 | 24 | 25 => sae = true,
+                    _ => psk = true,
+                }
+            }
+        }
+    }
+    match (psk, sae) {
+        (true, true) => "WPA2/WPA3",
+        (false, true) => "WPA3",
+        _ => "WPA2",
+    }
+}
+
+pub fn fmt_mac(a: &[u8; 6]) -> String {
+    format!("{:02X}:{:02X}:{:02X}:{:02X}:{:02X}:{:02X}", a[0], a[1], a[2], a[3], a[4], a[5])
+}
+
+/// 2.4 GHz channel centre (1–13; 14 is Japan's 2484 MHz).
+pub fn channel_freq(ch: u8) -> u64 {
+    match ch {
+        14 => 2_484_000_000,
+        c => 2_407_000_000 + 5_000_000 * c.clamp(1, 13) as u64,
+    }
+}
+
+// ------------------------------------------------------------------ tests
+
+#[cfg(test)]
+pub mod tests {
+    use super::*;
+
+    /// Scrambler matching [`Descrambler`].
+    struct Scrambler(u8);
+    impl Scrambler {
+        fn bit(&mut self, b: u8) -> u8 {
+            let out = b ^ ((self.0 >> 3) & 1) ^ ((self.0 >> 6) & 1);
+            self.0 = ((self.0 << 1) | out) & 0x7F;
+            out
+        }
+    }
+
+    pub fn beacon_psdu(ssid: &str, bssid: [u8; 6], channel: u8) -> Vec<u8> {
+        let mut f = vec![0x80, 0x00, 0x00, 0x00];
+        f.extend_from_slice(&[0xFF; 6]);
+        f.extend_from_slice(&bssid);
+        f.extend_from_slice(&bssid);
+        f.extend_from_slice(&[0x10, 0x00]); // sequence
+        f.extend_from_slice(&[0; 8]); // timestamp
+        f.extend_from_slice(&100u16.to_le_bytes());
+        f.extend_from_slice(&0x0411u16.to_le_bytes()); // ESS + privacy
+        f.push(0);
+        f.push(ssid.len() as u8);
+        f.extend_from_slice(ssid.as_bytes());
+        f.extend_from_slice(&[1, 4, 0x82, 0x84, 0x8B, 0x96]);
+        f.extend_from_slice(&[3, 1, channel]);
+        // RSN: WPA2-PSK
+        f.extend_from_slice(&[48, 20, 1, 0, 0x00, 0x0F, 0xAC, 4, 1, 0, 0x00, 0x0F, 0xAC, 4, 1, 0, 0x00, 0x0F, 0xAC, 2, 0, 0]);
+        let crc = crc32(&f);
+        f.extend_from_slice(&crc.to_le_bytes());
+        f
+    }
+
+    fn header_bits(signal: u8, service: u8, length: u16) -> Vec<u8> {
+        let mut b: Vec<u8> = (0..8).map(|k| (signal >> k) & 1).collect();
+        b.extend((0..8).map(|k| (service >> k) & 1));
+        b.extend((0..16).map(|k| ((length >> k) & 1) as u8));
+        let mut reg: u16 = 0xFFFF;
+        for &x in &b {
+            let fb = ((reg >> 15) as u8 & 1) ^ x;
+            reg <<= 1;
+            if fb != 0 {
+                reg ^= 0x1021;
+            }
+        }
+        let crc = !reg;
+        b.extend((0..16).map(|i| ((crc >> (15 - i)) & 1) as u8));
+        b
+    }
+
+    /// A 1 or 2 Mbit/s long-preamble DSSS packet at 20 MS/s, with carrier offset `cfo_hz`,
+    /// a fractional start delay, noise at `snr_db` (per sample, over 20 MHz) and silence around.
+    pub fn dsss_packet(psdu: &[u8], rate2: bool, cfo_hz: f64, snr_db: f64, delay: f64, seed: u64) -> Vec<C32> {
+        let mut bits: Vec<u8> = vec![1; 128];
+        bits.extend((0..16).map(|k| ((0xF3A0u16 >> k) & 1) as u8));
+        let signal = if rate2 { 0x14 } else { 0x0A };
+        let len_us = if rate2 { psdu.len() * 4 } else { psdu.len() * 8 } as u16;
+        bits.extend(header_bits(signal, 0, len_us));
+        let hdr_end = bits.len();
+        for &byte in psdu {
+            bits.extend((0..8).map(|k| (byte >> k) & 1));
+        }
+        let mut s = Scrambler(0x6C);
+        let sb: Vec<u8> = bits.iter().map(|&b| s.bit(b)).collect();
+        // symbols: DBPSK for preamble+header, then DBPSK or DQPSK
+        let mut phase = 0.0f64;
+        let mut sym_phase = Vec::new();
+        let mut i = 0;
+        while i < sb.len() {
+            if i >= hdr_end && rate2 {
+                let (a, b) = (sb[i], sb[i + 1]);
+                phase += match (a, b) {
+                    (0, 0) => 0.0,
+                    (0, 1) => std::f64::consts::FRAC_PI_2,
+                    (1, 1) => std::f64::consts::PI,
+                    _ => -std::f64::consts::FRAC_PI_2,
+                };
+                i += 2;
+            } else {
+                if sb[i] == 1 {
+                    phase += std::f64::consts::PI;
+                }
+                i += 1;
+            }
+            sym_phase.push(phase);
+        }
+        let mut rng = seed;
+        let mut noise = || {
+            // Box-Muller from a small LCG
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let u1 = ((rng >> 11) as f64 / (1u64 << 53) as f64).max(1e-12);
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let u2 = (rng >> 11) as f64 / (1u64 << 53) as f64;
+            let r = (-2.0 * u1.ln()).sqrt();
+            (r * (std::f64::consts::TAU * u2).cos(), r * (std::f64::consts::TAU * u2).sin())
+        };
+        let amp = 0.3;
+        let sigma = amp * 10f64.powf(-snr_db / 20.0) / std::f64::consts::SQRT_2;
+        let lead = 2000;
+        let dur = sym_phase.len() as f64 * 1e-6;
+        let total = lead + (dur * FS) as usize + 2000;
+        let mut out = Vec::with_capacity(total);
+        for n in 0..total {
+            let t = (n as f64 - lead as f64 - delay) / FS;
+            let mut v = C32::new(0.0, 0.0);
+            if t >= 0.0 && t < dur {
+                let sym = (t * 1e6) as usize;
+                let chip = ((t * 11e6) as usize) % 11;
+                let ph = sym_phase[sym] + std::f64::consts::TAU * cfo_hz * t;
+                let a = amp * BARKER[chip] as f64;
+                v = C32::new((a * ph.cos()) as f32, (a * ph.sin()) as f32);
+            }
+            let (nr, ni) = noise();
+            out.push(v + C32::new((nr * sigma) as f32, (ni * sigma) as f32));
+        }
+        out
+    }
+
+    fn run(x: &[C32]) -> Vec<Burst> {
+        let mut rx = WifiReceiver::new(8.0);
+        let mut out = Vec::new();
+        for blk in x.chunks(131_072) {
+            rx.process(blk, &mut out);
+        }
+        out
+    }
+
+    #[test]
+    fn crc32_check_value() {
+        assert_eq!(crc32(b"123456789"), 0xCBF4_3926);
+    }
+
+    #[test]
+    fn decodes_1mbps_beacon() {
+        let psdu = beacon_psdu("ADF-LAB-TEST", [0x02, 0x11, 0x22, 0x33, 0x44, 0x55], 6);
+        let x = dsss_packet(&psdu, false, 30_000.0, 15.0, 0.37, 1);
+        let b = run(&x);
+        assert_eq!(b.len(), 1, "{b:?}");
+        assert_eq!(b[0].kind, BurstKind::Dsss);
+        let DsssResult::Frame(f) = &b[0].dsss else { panic!("{:?}", b[0].dsss) };
+        assert!(f.fcs_ok);
+        assert_eq!(f.rate_kbps, 1000);
+        assert_eq!(f.psdu, psdu);
+        let m = parse_mac(&f.psdu).unwrap();
+        assert_eq!(m.name, "Beacon");
+        assert_eq!(m.ssid.as_deref(), Some("ADF-LAB-TEST"));
+        assert_eq!(m.channel, Some(6));
+        assert_eq!(m.security, Some("WPA2"));
+        assert_eq!(m.interval_tu, Some(100));
+        assert_eq!(m.addr2, Some([0x02, 0x11, 0x22, 0x33, 0x44, 0x55]));
+        // timing: starts at the 2000-sample lead, lasts (192 µs + 8 µs/byte)
+        assert!((b[0].start as i64 - 2000).abs() < 30, "start {}", b[0].start);
+        let want = (192 + 8 * psdu.len()) as f64 * 20.0;
+        assert!((b[0].len as f64 - want).abs() < 60.0, "len {} want {want}", b[0].len);
+    }
+
+    #[test]
+    fn decodes_2mbps_frame() {
+        let psdu = beacon_psdu("two-meg", [0x0A, 1, 2, 3, 4, 5], 11);
+        let x = dsss_packet(&psdu, true, -45_000.0, 18.0, 0.81, 7);
+        let b = run(&x);
+        assert_eq!(b.len(), 1);
+        let DsssResult::Frame(f) = &b[0].dsss else { panic!("{:?}", b[0].dsss) };
+        assert_eq!(f.rate_kbps, 2000);
+        assert!(f.fcs_ok);
+        assert_eq!(parse_mac(&f.psdu).unwrap().ssid.as_deref(), Some("two-meg"));
+    }
+
+    #[test]
+    fn several_packets_and_noise_floor() {
+        let mut x = Vec::new();
+        for k in 0..5 {
+            let psdu = beacon_psdu(&format!("net{k}"), [2, 0, 0, 0, 0, k as u8], 1);
+            x.extend(dsss_packet(&psdu, false, 10_000.0 * k as f64, 12.0, 0.2 * k as f64, 100 + k as u64));
+        }
+        let b = run(&x);
+        let ok = b.iter().filter(|b| matches!(&b.dsss, DsssResult::Frame(f) if f.fcs_ok)).count();
+        assert_eq!(ok, 5, "{:?}", b.iter().map(|b| &b.dsss).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn ofdm_preamble_is_recognised() {
+        // a 0.8 µs periodic preamble (as the short training field) followed by noise-like data
+        let mut x = vec![C32::new(0.0, 0.0); 2000];
+        let stf: Vec<C32> = (0..16).map(|k| C32::from_polar(0.3, k as f32 * 1.3 + (k * k) as f32 * 0.7)).collect();
+        for n in 0..160 {
+            x.push(stf[n % 16]);
+        }
+        let mut s = 12345u32;
+        for _ in 0..4000 {
+            s = s.wrapping_mul(1103515245).wrapping_add(12345);
+            let a = (s >> 8) as f32 / (1 << 24) as f32 * 6.283;
+            x.push(C32::from_polar(0.3, a));
+        }
+        x.extend(vec![C32::new(0.0, 0.0); 2000]);
+        // a little noise everywhere so the floor is defined
+        let mut t = 99u32;
+        for v in x.iter_mut() {
+            t = t.wrapping_mul(1103515245).wrapping_add(12345);
+            let a = (t >> 8) as f32 / (1 << 24) as f32 * 6.283;
+            *v += C32::from_polar(0.003, a);
+        }
+        let b = run(&x);
+        assert_eq!(b.len(), 1);
+        assert_eq!(b[0].kind, BurstKind::Ofdm);
+    }
+}

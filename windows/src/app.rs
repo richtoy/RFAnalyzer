@@ -124,6 +124,12 @@ pub struct RfaApp {
     pub audio_devices: Vec<String>,
     /// Sample rate to restore when leaving DAB (which forces 2.048 Msps).
     pub rate_before_dab: Option<u32>,
+    /// Sample rate and frequency to restore when leaving WIFI/BT (which force 20 Msps).
+    pub before_wireless: Option<(u32, u64)>,
+    /// WIFI / BT snapshots from the engine
+    pub wifi: Option<crate::wireless::WifiStatus>,
+    pub ble: Option<crate::wireless::BleStatus>,
+    last_wireless: Option<crate::wireless::WirelessParams>,
     pub start_time: std::time::Instant,
     pub toast: Option<(String, f64)>,
     pub pty_rbds: bool,
@@ -252,6 +258,10 @@ impl RfaApp {
             rtl_devices: crate::source::rtlsdr::list_devices(),
             audio_devices: crate::audio::output_device_names(),
             rate_before_dab: None,
+            before_wireless: None,
+            wifi: None,
+            ble: None,
+            last_wireless: None,
             start_time: std::time::Instant::now(),
             toast: None,
             pty_rbds: false,
@@ -434,11 +444,54 @@ impl RfaApp {
 
     /// The channel frequency the demodulator uses.
     pub fn channel_freq(&self) -> u64 {
-        if self.s.mode == Mode::Dab {
-            model::channel_by_name(&self.s.dab_channel).map(|c| c.freq).unwrap_or(227_360_000)
-        } else {
-            self.s.channel_freq
+        match self.s.mode {
+            Mode::Dab => model::channel_by_name(&self.s.dab_channel).map(|c| c.freq).unwrap_or(227_360_000),
+            Mode::Wifi => crate::dsp::wifi::channel_freq(self.wifi_channel_now()),
+            Mode::Bt => crate::dsp::ble::adv_freq(self.ble_channel_now()),
+            _ => self.s.channel_freq,
         }
+    }
+
+    /// Wi-Fi channel being received (the scan's current one while scanning).
+    pub fn wifi_channel_now(&self) -> u8 {
+        match &self.wifi {
+            Some(w) if self.s.wireless.wifi_scan && w.channel > 0 => w.channel,
+            _ => self.s.wireless.wifi_channel.clamp(1, 13),
+        }
+    }
+    /// BLE advertising channel being received.
+    pub fn ble_channel_now(&self) -> u8 {
+        match (&self.ble, self.s.wireless.ble_channel) {
+            (Some(b), 0) if b.channel > 0 => b.channel,
+            (_, 0) => 37,
+            (_, c) => c,
+        }
+    }
+
+    pub fn wireless_params(&self) -> crate::wireless::WirelessParams {
+        let w = &self.s.wireless;
+        crate::wireless::WirelessParams {
+            mode: self.s.mode,
+            wifi_channel: w.wifi_channel.clamp(1, 13),
+            wifi_scan: w.wifi_scan,
+            wifi_dwell_ms: w.wifi_dwell_ms.clamp(100, 5000),
+            threshold_db: w.threshold_db,
+            ble_channel: w.ble_channel,
+            ble_dwell_ms: w.ble_dwell_ms.clamp(200, 20_000),
+        }
+    }
+
+    /// WIFI/BT need 20 Msps, centred on the channel (BT: 5 MHz below it).
+    fn prepare_wireless_tuning(&mut self) {
+        if self.s.source.kind == SourceKind::File {
+            return;
+        }
+        if self.before_wireless.is_none() {
+            self.before_wireless = Some((self.s.source.sample_rate, self.s.source.frequency));
+        }
+        self.s.source.sample_rate = crate::wireless::RATE;
+        let p = self.wireless_params();
+        self.s.source.frequency = p.tune_freq(p.channel_at(0));
     }
 
     /// Sends the engine whatever changed in the settings since the last call (or everything
@@ -482,6 +535,17 @@ impl RfaApp {
             self.engine.send(Cmd::Lab(lp.clone()));
             self.last_lab = Some(lp);
         }
+        if matches!(self.s.mode, Mode::Wifi | Mode::Bt) {
+            let wp = self.wireless_params();
+            if force || self.last_wireless.as_ref() != Some(&wp) {
+                // a fixed channel: keep the source settings on it (the engine retunes while scanning)
+                if !wp.scanning() && self.s.source.kind != SourceKind::File {
+                    self.s.source.frequency = wp.tune_freq(wp.channel_at(0));
+                }
+                self.engine.send(Cmd::Wireless(wp.clone()));
+                self.last_wireless = Some(wp);
+            }
+        }
         self.link.configure(self.s.lab.link, &self.s.lab.link_host);
         self.link_status = self.link.status();
         self.audio.set_volume(self.s.volume);
@@ -505,6 +569,9 @@ impl RfaApp {
         }
         if self.s.mode == Mode::Dab {
             self.prepare_dab_tuning();
+        } else if matches!(self.s.mode, Mode::Wifi | Mode::Bt) {
+            self.prepare_wireless_tuning();
+            self.last_wireless = None;
         } else {
             self.ensure_channel_in_band();
         }
@@ -599,6 +666,14 @@ impl RfaApp {
             (Some(n), Some(o)) if n.serial == o.serial => {}
             _ => self.lab = st.lab.clone(),
         }
+        match (&st.wifi, &self.wifi) {
+            (Some(n), Some(o)) if n.serial == o.serial => {}
+            _ => self.wifi = st.wifi.clone(),
+        }
+        match (&st.ble, &self.ble) {
+            (Some(n), Some(o)) if n.serial == o.serial => {}
+            _ => self.ble = st.ble.clone(),
+        }
         self.dab_error = st.dab_error.clone();
         self.overflows = st.overflow_blocks;
         if !st.dab_remembered.is_empty() && st.dab_remembered != self.s.dab_last_service {
@@ -651,8 +726,21 @@ impl RfaApp {
 
     /// Sets the channel and retunes the source if the channel would leave the received band.
     pub fn set_channel(&mut self, f: u64) {
-        if self.s.mode == Mode::Dab {
-            return;
+        match self.s.mode {
+            Mode::Dab => return,
+            Mode::Wifi => {
+                // nearest Wi-Fi channel
+                let ch = (1..=13u8).min_by_key(|&c| crate::dsp::wifi::channel_freq(c).abs_diff(f)).unwrap_or(6);
+                self.s.wireless.wifi_channel = ch;
+                self.s.wireless.wifi_scan = false;
+                return;
+            }
+            Mode::Bt => {
+                let ch = [37u8, 38, 39].into_iter().min_by_key(|&c| crate::dsp::ble::adv_freq(c).abs_diff(f)).unwrap_or(37);
+                self.s.wireless.ble_channel = ch;
+                return;
+            }
+            _ => {}
         }
         self.s.channel_freq = f;
         if self.s.mode == Mode::Off {
@@ -665,7 +753,7 @@ impl RfaApp {
     }
 
     pub fn ensure_channel_in_band(&mut self) {
-        if self.s.source.kind == SourceKind::File || self.s.mode == Mode::Off {
+        if self.s.source.kind == SourceKind::File || matches!(self.s.mode, Mode::Off | Mode::Wifi | Mode::Bt) {
             return;
         }
         let rate = self.s.source.sample_rate as f64;
@@ -681,6 +769,21 @@ impl RfaApp {
     }
 
     pub fn step_channel(&mut self, n: i32) {
+        match self.s.mode {
+            Mode::Wifi => {
+                let w = &mut self.s.wireless;
+                w.wifi_channel = (w.wifi_channel as i32 + n).clamp(1, 13) as u8;
+                w.wifi_scan = false;
+                return;
+            }
+            Mode::Bt => {
+                let w = &mut self.s.wireless;
+                let i = [37u8, 38, 39].iter().position(|&c| c == w.ble_channel).unwrap_or(0) as i32;
+                w.ble_channel = [37u8, 38, 39][(i + n).rem_euclid(3) as usize];
+                return;
+            }
+            _ => {}
+        }
         if self.s.mode == Mode::Dab {
             // channel by channel through Band III
             let list = &model::BAND_III;
@@ -700,7 +803,31 @@ impl RfaApp {
             return;
         }
         let was_dab = self.s.mode == Mode::Dab;
+        let was_wireless = matches!(self.s.mode, Mode::Wifi | Mode::Bt);
         self.s.mode = m;
+        if matches!(m, Mode::Wifi | Mode::Bt) {
+            if was_dab {
+                if let Some(r) = self.rate_before_dab.take() {
+                    self.s.source.sample_rate = r;
+                }
+            }
+            self.wifi = None;
+            self.ble = None;
+            self.last_wireless = None;
+            self.prepare_wireless_tuning();
+            self.view.reset_zoom();
+            return;
+        }
+        if was_wireless {
+            if let Some((r, f)) = self.before_wireless.take() {
+                self.s.source.sample_rate = r;
+                self.s.source.frequency = f;
+            } else if self.s.source.kind != SourceKind::File && self.s.source.sample_rate == crate::wireless::RATE {
+                // started in WIFI/BT (nothing saved to go back to): 20 Msps would overload the
+                // other modes
+                self.s.source.sample_rate = 2_048_000;
+            }
+        }
         if m == Mode::Dab {
             self.prepare_dab_tuning();
         } else {
@@ -1049,20 +1176,16 @@ impl RfaApp {
                 let row = ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 3.0;
                     ui.spacing_mut().button_padding = egui::vec2(5.0, 2.0);
+                    // WIFI and BT need 20 Msps at 2.4 GHz: the HackRF (or a recording made with one)
+                    let wideband = matches!(self.s.source.kind, SourceKind::HackRf | SourceKind::File);
                     for m in Mode::ALL {
                         let sel = self.s.mode == m;
                         let b = egui::Button::selectable(sel, RichText::new(m.name()).size(12.5).strong()).min_size(egui::vec2(0.0, 22.0));
-                        if ui.add(b).on_hover_text(m.description()).clicked() {
+                        let ok = wideband || !matches!(m, Mode::Wifi | Mode::Bt) || sel;
+                        let r = ui.add_enabled(ok, b).on_hover_text(m.description()).on_disabled_hover_text(format!("{}. Needs the HackRF (2.4 GHz at 20 Msps): choose it on the Source tab.", m.description()));
+                        if r.clicked() {
                             self.set_mode(m);
                         }
-                    }
-                    // next phase: Wi-Fi and Bluetooth analysis (2.4 GHz, needs the HackRF)
-                    for (name, tip) in [
-                        ("WIFI", "Wi-Fi (2.4 GHz): channel occupancy, beacons and packet timing. Planned for the next phase; needs the HackRF."),
-                        ("BT", "Bluetooth / BLE (2.4 GHz): advertising channels and frequency hopping. Planned for the next phase; needs the HackRF."),
-                    ] {
-                        ui.add_enabled(false, egui::Button::new(RichText::new(name).size(12.5).strong()).min_size(egui::vec2(0.0, 22.0)))
-                            .on_disabled_hover_text(tip);
                     }
                 });
                 ui.set_max_width(row.response.rect.width());
@@ -1291,10 +1414,15 @@ impl eframe::App for RfaApp {
         if self.s.show_side_panel {
             egui::Panel::left("side").default_size(340.0).min_size(260.0).show(ui, |ui| self.side_panel(ui));
         }
-        let info_wanted = self.s.show_info_panel && matches!(self.s.mode, Mode::Wfm | Mode::Dab | Mode::Lab);
+        let info_wanted = self.s.show_info_panel && matches!(self.s.mode, Mode::Wfm | Mode::Dab | Mode::Lab | Mode::Wifi | Mode::Bt);
         self.lab_follow();
         if info_wanted {
-            egui::Panel::right("info").default_size(400.0).min_size(300.0).show(ui, |ui| self.info_panel(ui));
+            if matches!(self.s.mode, Mode::Wifi | Mode::Bt) {
+                // wider tables: a panel of its own (egui remembers each panel's width by id)
+                egui::Panel::right("info-wireless").default_size(640.0).min_size(420.0).show(ui, |ui| self.info_panel(ui));
+            } else {
+                egui::Panel::right("info").default_size(400.0).min_size(300.0).show(ui, |ui| self.info_panel(ui));
+            }
         }
         egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| self.spectrum_area(ui));
 
