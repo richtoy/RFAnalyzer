@@ -70,7 +70,7 @@ impl RfaApp {
             ui.label(RichText::new(format!("noise {:.0} dBFS · {:.0} bursts/s · load {:.0} %", s.noise_db, s.bursts_per_s, s.load * 100.0)).weak());
         });
         ui.label(RichText::new(format!(
-            "Decoded: {} 802.11b + {} OFDM frames, {} checksum errors · {} networks · {} devices",
+            "Decoded: {} 802.11b + {} OFDM frames, {} failed · {} networks · {} devices",
             s.frames_ok,
             s.ofdm_ok,
             s.fcs_bad + s.ofdm_bad,
@@ -78,7 +78,7 @@ impl RfaApp {
             s.stations.len() + s.clients.len()
         ))
         .weak())
-        .on_hover_text("OFDM frames longer than 800 bytes (data) are decoded only as far as their addresses, without a checksum");
+        .on_hover_text("Failed: checksum errors plus packets whose header could not be read (weak, colliding or partly outside the channel). OFDM frames longer than 800 bytes (data) are decoded only as far as their addresses, without a checksum.");
         let g = s.gens;
         if g.iter().sum::<u64>() > 0 {
             ui.label(RichText::new(format!("OFDM packets by generation: 802.11a/g {} · 802.11n {} · 802.11ac {} · 802.11ax {}", g[0], g[1], g[2], g[3])).weak());
@@ -115,7 +115,7 @@ impl RfaApp {
                 }
                 ui.separator();
                 ui.label("Threshold");
-                ui.add(egui::DragValue::new(&mut w.threshold_db).range(3.0..=30.0).speed(0.2).suffix(" dB")).on_hover_text("How far above the noise floor a burst must rise to count as a packet");
+                ui.add(egui::DragValue::new(&mut w.threshold_db).range(3.0..=30.0).speed(0.2).suffix(" dB")).on_hover_text("How far above the noise floor a burst must rise to count as a packet. Lower (5 dB) finds weak 5 GHz networks; higher ignores noise on a busy, strong channel.");
                 if ui.small_button("Reset").on_hover_text("Clear the tables and counters").clicked() {
                     reset = true;
                 }

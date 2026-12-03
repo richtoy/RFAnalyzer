@@ -1035,6 +1035,16 @@ mod recorded {
                 *ok.entry(k).or_insert(0) += 1;
             }
         }
+        if std::env::var("RFA_LIST").is_ok() {
+            for b in &out {
+                if let Some(crate::dsp::ofdm::OfdmResult::Frame(f)) = &b.ofdm {
+                    if f.kind == crate::dsp::ofdm::OfdmKind::Legacy && f.rate_mbps == 6 {
+                        let m = if f.fcs_ok || f.partial { wifi::parse_mac(&f.psdu).map(|m| format!("{} {:?} {:?}", m.name, m.ssid, m.addr2.map(|a| wifi::fmt_mac(&a)))) } else { None };
+                        eprintln!("  t {:8.4} {:6.0} µs {:6.1} dB len {:4} fcs {} snr {:.0} {:?}", b.start as f64 / 20e6, b.len as f64 / 20.0, b.power_db, f.length, f.fcs_ok, f.snr_db, m);
+                    }
+                }
+            }
+        }
         let mut v: Vec<_> = ok.into_iter().collect();
         v.sort();
         for (k, n) in v {
@@ -1088,7 +1098,7 @@ mod profile {
         let total = t.elapsed();
         n += out.len();
         // time each stage on the collected bursts again
-        let mut bursts = Vec::new();
+        let bursts;
         {
             // re-run detection capturing raw bursts via a tiny copy of the detector state machine
             let mut r2 = WifiReceiver::new(8.0);

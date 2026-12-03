@@ -55,7 +55,7 @@ impl Mode {
             Mode::Cw => "Continuous wave: Morse code",
             Mode::Dab => "DAB/DAB+ digital radio (Band III)",
             Mode::Lab => "Test signals: FSK/OOK/ASK/Morse decoder, frequency trace, eye diagram",
-            Mode::Wifi => "Wi-Fi 2.4 GHz: networks, phones probing, channel occupancy, packet timing (HackRF)",
+            Mode::Wifi => "Wi-Fi 2.4 and 5 GHz: networks, devices, channel occupancy, packet timing (HackRF)",
             Mode::Bt => "Bluetooth LE advertising: devices, names, manufacturers, intervals (HackRF)",
         }
     }
@@ -400,7 +400,7 @@ pub struct WirelessConfig {
 }
 impl Default for WirelessConfig {
     fn default() -> Self {
-        Self { wifi_channel: 6, wifi_band5: false, wifi_channel5: 36, wifi_scan: false, wifi_dwell_ms: 400, threshold_db: 8.0, ble_channel: 37, ble_dwell_ms: 2000, timing_ms: 100 }
+        Self { wifi_channel: 6, wifi_band5: false, wifi_channel5: 36, wifi_scan: false, wifi_dwell_ms: 400, threshold_db: 6.0, ble_channel: 37, ble_dwell_ms: 2000, timing_ms: 100 }
     }
 }
 

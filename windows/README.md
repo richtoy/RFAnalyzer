@@ -50,27 +50,45 @@ spectrum frame). A step-by-step guide with the transmitter is in the
 [ADF Lab user manual](https://github.com/richtoy/esp32-adf4351-lab/blob/main/docs/USER_MANUAL.md).
 
 ### WIFI mode (HackRF)
-![WIFI mode scanning channels 1-13](docs/rfa-wifi-scan.jpg)
+![WIFI mode scanning 2.4 GHz channels 1-13](docs/rfa-wifi-scan.jpg)
 
-Listens to one 2.4 GHz Wi-Fi channel at 20 Msps (set automatically), or scans channels 1–13.
-- **Networks** from beacons and probe responses sent at 1 or 2 Mbit/s (802.11b DSSS, which most
-  routers still use for beacons in 2.4 GHz): name, BSSID, channel, security (Open / WEP / WPA /
-  WPA2 / WPA3), signal, beacon interval announced and measured.
-- **Devices looking for networks**: phones and laptops sending probe requests, with the names they
-  ask for.
-- **Channel occupancy**: share of time each channel carries packets, with burst counts split into
-  802.11b and OFDM (802.11g/n/ax, recognised from its preamble but not decoded).
+Listens to one Wi-Fi channel at 20 Msps (set automatically) in the **2.4 GHz** band (channels 1–13)
+or the **5 GHz** band (36–64, 100–140, 149–165), or scans the whole band.
+- **Networks** from beacons and probe responses, both the old 802.11b kind (1/2 Mbit/s) and OFDM
+  (6 Mbit/s and up, the only kind on 5 GHz): name, BSSID, channel, security (Open / WEP / WPA /
+  WPA2 / WPA3), signal, beacon interval announced and measured, beacon rate.
+- **Devices sending data** (addresses from data frames to an access point, their network and
+  highest rate) and **devices looking for networks** (probe requests, with the names they ask for).
+- **OFDM packets by generation**: 802.11a/g, 802.11n, 802.11ac, 802.11ax.
+- **Channel occupancy**: share of time each channel carries packets.
 - **Packet timing**: every burst over the last 20 ms, 100 ms or 1 s, and the latest packets with
   type, rate, addresses, length, duration and the gap before each one.
 
-Decoding: power-detected bursts → OFDM short-training-field check → Barker despreading (resampled to
-22 Msps) → DBPSK/DQPSK → descrambler → PLCP header (CRC-16) → PSDU → FCS (CRC-32) → MAC header and
-information elements. 5.5/11 Mbit/s CCK frames are recognised from their header only.
+Decoding, 802.11b: power-detected bursts → Barker despreading (resampled to 22 Msps) →
+DBPSK/DQPSK → descrambler → PLCP header (CRC-16) → PSDU → FCS (CRC-32). 5.5/11 Mbit/s CCK frames
+are recognised from their header only.
 
-Tested live (HackRF, antenna, LNA 16 dB, VGA 30 dB): the home router's beacons decode with name,
-channel, WPA2 and a measured 100 ms interval; about 80–85 % of beacons on a busy channel pass the
-FCS, the rest overlap other transmissions. Keep the VGA gain up (about 30 dB): at very low gain the
-signal sinks into the HackRF's 8-bit quantisation and fewer packets decode.
+Decoding, OFDM: frequency offset from the short and long training fields → LTF timing → channel
+estimate → per symbol: 64-point FFT, equaliser, pilot phase tracking, soft demapping (BPSK to
+64-QAM) → de-interleaver → de-puncturing → Viterbi (K = 7) → descrambler → FCS. Legacy (802.11a/g)
+packets are decoded in full up to 800 bytes, longer ones as far as their MAC header; 802.11n/ac/ax
+packets give their length from the L-SIG and their generation from the next symbols.
+
+![WIFI mode on 5 GHz channel 100](docs/rfa-wifi-5ghz.jpg)
+
+Tested live (network names and addresses blurred above):
+- 2.4 GHz, original antenna, LNA 16 dB, VGA 30 dB: the home router's 802.11b beacons with WPA2 and a
+  measured 100 ms interval (80–85 % pass the FCS on a busy channel); OFDM decoding added a
+  neighbour's network that beacons only at 6 Mbit/s, about 190 OFDM frames a second, and the
+  devices sending data at up to 54 Mbit/s.
+- 5 GHz, channel 100, RF amplifier on, LNA 32 dB, VGA 30 dB, threshold 5 dB: two access points of
+  the home network, about 8 of every 10 beacons decoded with a 5 GHz antenna; RTS, CTS and Block
+  Acks decode with good FCS, and 802.11ac data is recognised.
+
+Tips: keep the VGA gain around 30 dB (at very low gain the signal sinks into the HackRF's 8-bit
+quantisation); on 5 GHz switch the RF amplifier on and use an antenna made for 5 GHz. A 2.4 GHz
+antenna was about 13 dB weaker there, and the 5 GHz antenna about 14 dB weaker at 2.4 GHz. Lower the
+threshold to 5 dB for weak networks.
 
 ### BT mode (HackRF)
 ![BT mode on advertising channel 37](docs/rfa-ble.jpg)
