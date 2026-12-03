@@ -356,6 +356,9 @@ impl Decoder {
                         self.wifi_rx = None;
                         self.ble_rx = None;
                     }
+                    if p.mode != self.params.mode {
+                        *self.dropped.lock() = 0;
+                    }
                     self.params = p;
                 }
                 Ok(Msg::Reset) => self.reset(),
@@ -793,5 +796,67 @@ mod tests {
         assert!(dev.random);
         assert!(dev.count >= 3);
         assert!((dev.interval_ms - 100.0).abs() < 2.0, "interval {}", dev.interval_ms);
+    }
+}
+
+#[cfg(test)]
+mod recorded {
+    use super::*;
+    fn load(env: &str) -> Option<Vec<C32>> {
+        let p = std::env::var(env).ok()?;
+        let b = std::fs::read(p).ok()?;
+        Some(b.chunks_exact(2).map(|c| C32::new(c[0] as i8 as f32 / 128.0, c[1] as i8 as f32 / 128.0)).collect())
+    }
+    /// RFA_WIFI=path.cs8 cargo test --release recorded -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn wifi_recording() {
+        let Some(x) = load("RFA_WIFI") else { return };
+        let mut rx = WifiReceiver::new(8.0);
+        let mut out = Vec::new();
+        let t = Instant::now();
+        for b in x.chunks(131_072) {
+            rx.process(b, &mut out);
+        }
+        eprintln!("{} s of signal in {:?}, noise {:.1} dBFS, busy {:.1} %", x.len() as f64 / 20e6, t.elapsed(), rx.noise_db(), 100.0 * rx.busy as f64 / x.len() as f64);
+        let mut kinds = HashMap::new();
+        for b in &out {
+            let k = match &b.dsss {
+                DsssResult::Frame(f) if f.fcs_ok => format!("DSSS ok {}k", f.rate_kbps),
+                DsssResult::Frame(f) => format!("DSSS FCS bad {}k short={}", f.rate_kbps, f.short_preamble),
+                DsssResult::NoSfd => "DSSS no SFD".into(),
+                DsssResult::BadHeader => "DSSS bad header".into(),
+                DsssResult::None => format!("{:?}", b.kind),
+            };
+            *kinds.entry(k).or_insert(0) += 1;
+        }
+        let mut v: Vec<_> = kinds.into_iter().collect();
+        v.sort();
+        for (k, n) in v {
+            eprintln!("{n:6}  {k}");
+        }
+        for b in out.iter().filter(|b| b.kind == BurstKind::Dsss).take(40) {
+            let desc = match &b.dsss {
+                DsssResult::Frame(f) => format!("{}k len {} fcs {} {:?}", f.rate_kbps, f.psdu.len(), f.fcs_ok, wifi::parse_mac(&f.psdu).map(|m| (m.name, m.ssid))),
+                r => format!("{r:?}"),
+            };
+            eprintln!("t {:8.4}  {:6.0} µs  {:6.1} dB  {desc}", b.start as f64 / 20e6, b.len as f64 / 20.0, b.power_db);
+        }
+    }
+    #[test]
+    #[ignore]
+    fn ble_recording() {
+        let Some(x) = load("RFA_BLE") else { return };
+        let mut rx = BleReceiver::new(37);
+        let mut out = Vec::new();
+        for b in x.chunks(131_072) {
+            rx.process(b, &mut out);
+        }
+        let good = out.iter().filter(|p| p.crc_ok).count();
+        eprintln!("packets {} good {} bad {}", out.len(), good, out.len() - good);
+        for p in out.iter().take(60) {
+            let a = ble::parse_adv(p);
+            eprintln!("t {:8.4} ok {} {:16} len {:2} rssi {:6.1} cfo {:7.0} {:?} {:?}", p.t as f64 / 20e6, p.crc_ok, ble::pdu_name(p.pdu_type()), p.payload.len(), p.rssi_db, p.cfo_hz, a.adv_addr.map(|a| ble::fmt_addr(&a)), a.name);
+        }
     }
 }

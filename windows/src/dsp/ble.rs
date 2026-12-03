@@ -159,18 +159,38 @@ impl BleReceiver {
             let aa_err = ((r >> 8) as u32 ^ ACCESS_ADDRESS).count_ones();
             let pre_err = ((r & 0xFF) as u8 ^ 0xAA).count_ones();
             if aa_err <= 1 && pre_err <= 2 {
-                if let Some(pkt) = self.decode(n) {
+                // the same packet also lines up at the neighbouring sample phases: try the
+                // clearest eye first, the others only if its CRC fails, and report it once
+                let mut cands: Vec<(usize, f32, f32)> = (0..SPS).filter_map(|j| {
+                    let m = n + j;
+                    self.fit(m).map(|(a, c)| (m, a, c))
+                }).filter(|&(m, _, _)| m >= n.saturating_sub(1)).collect();
+                if n >= 1 {
+                    if let Some((a, c)) = self.fit(n - 1) {
+                        cands.push((n - 1, a, c));
+                    }
+                }
+                cands.sort_by(|x, y| y.1.total_cmp(&x.1));
+                let mut first: Option<BlePacket> = None;
+                let mut good: Option<BlePacket> = None;
+                for &(m, a, c) in cands.iter().take(3) {
+                    if let Some(pkt) = self.decode(m, a, c) {
+                        if pkt.crc_ok {
+                            good = Some(pkt);
+                            break;
+                        }
+                        first.get_or_insert(pkt);
+                    }
+                }
+                if let Some(pkt) = good.or(first) {
                     let end = n + (2 + pkt.payload.len() + 3) * 8 * SPS;
                     if !pkt.crc_ok {
                         self.crc_errors += 1;
                     }
-                    let good = pkt.crc_ok;
                     out.push(pkt);
-                    if good {
-                        self.next = end;
-                        self.regs = [0; SPS];
-                        continue;
-                    }
+                    self.next = end;
+                    self.regs = [0; SPS];
+                    continue;
                 }
             }
             self.next += 1;
@@ -185,13 +205,13 @@ impl BleReceiver {
         }
     }
 
-    /// `n` is the index of the last sample of the access address's last bit.
-    fn decode(&self, n: usize) -> Option<BlePacket> {
-        let sym = |end: usize| self.d[end - 3] + self.d[end - 2] + self.d[end - 1] + self.d[end];
-        // least-squares fit of the 40 known bits: v = a·b + c (c = frequency offset)
-        if n < 39 * SPS + 3 {
+    /// Least-squares fit of the 40 known sync bits ending at sample `n`: v = a·b + c, where
+    /// `a` is the eye opening and `c` the frequency offset. None if there is no eye.
+    fn fit(&self, n: usize) -> Option<(f32, f32)> {
+        if n < 39 * SPS + 3 || n + MAX_TAIL >= self.d.len() + 8 {
             return None;
         }
+        let sym = |end: usize| self.d[end - 3] + self.d[end - 2] + self.d[end - 1] + self.d[end];
         let (mut sb, mut sv, mut svb) = (0f32, 0f32, 0f32);
         for j in 0..40 {
             let b = if (SYNC_BITS >> j) & 1 == 1 { 1.0 } else { -1.0 };
@@ -203,7 +223,13 @@ impl BleReceiver {
         let nn = 40.0;
         let a = (svb - sb * sv / nn) / (nn - sb * sb / nn);
         let c = (sv - a * sb) / nn;
-        if a <= 0.05 {
+        (a > 0.05).then_some((a, c))
+    }
+
+    /// `n` is the index of the last sample of the access address's last bit.
+    fn decode(&self, n: usize, _a: f32, c: f32) -> Option<BlePacket> {
+        let sym = |end: usize| self.d[end - 3] + self.d[end - 2] + self.d[end - 1] + self.d[end];
+        if n + MAX_TAIL > self.d.len() + 4 {
             return None;
         }
         let bit = |q: usize| -> u8 { (sym(n + SPS * (q + 1)) - c > 0.0) as u8 };

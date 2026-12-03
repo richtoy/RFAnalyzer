@@ -24,6 +24,8 @@ const AVG: usize = 20;
 const MIN_BURST: usize = 200;
 /// A burst is cut after 25 ms (longest 802.11b frame at 1 Mbit/s is about 19 ms).
 const MAX_BURST: usize = 25 * 20_000;
+/// Lowest noise floor used: 8-bit quantisation noise, 2·(1/128)²/12 ≈ -50 dBFS.
+const NOISE_MIN: f32 = 1.0e-5;
 /// 802.11 Barker sequence, first chip first.
 const BARKER: [f32; 11] = [1., -1., 1., 1., -1., 1., 1., 1., -1., -1., -1.];
 
@@ -91,6 +93,8 @@ pub struct WifiReceiver {
     active: bool,
     burst: Vec<C32>,
     burst_noise: f32,
+    /// 1 µs power every 20 samples during a burst (for the interference floor)
+    levels: Vec<f32>,
     /// samples processed so far
     pub t: u64,
     /// samples spent inside bursts (for channel occupancy)
@@ -116,6 +120,7 @@ impl WifiReceiver {
             active: false,
             burst: Vec::with_capacity(1 << 16),
             burst_noise: 1e-6,
+            levels: Vec::with_capacity(32_000),
             t: 0,
             busy: 0,
             since_resum: 0,
@@ -159,7 +164,10 @@ impl WifiReceiver {
                 } else if pavg < self.noise * 3.0 {
                     self.noise += (pavg - self.noise) * 2e-5;
                 }
-                self.noise = self.noise.max(1e-12);
+                // never below the quantisation noise of an 8-bit SDR (LSB 1/128: about
+                // -50 dBFS); with low gain the true noise is smaller than one step, and
+                // quantisation flicker would otherwise count as packets
+                self.noise = self.noise.max(NOISE_MIN);
                 self.pre[self.pre_i] = y;
                 self.pre_i = (self.pre_i + 1) % PRE;
                 self.pre_n = (self.pre_n + 1).min(PRE);
@@ -175,12 +183,16 @@ impl WifiReceiver {
                             self.burst.push(self.pre[idx]);
                         }
                         self.burst_noise = self.noise;
+                        self.levels.clear();
                     }
                 } else {
                     self.above = 0;
                 }
             } else {
                 self.burst.push(y);
+                if self.burst.len() % 20 == 0 {
+                    self.levels.push(pavg);
+                }
                 if pavg < self.burst_noise * off {
                     self.below += 1;
                 } else {
@@ -199,6 +211,15 @@ impl WifiReceiver {
         self.above = 0;
         self.pre_n = 0;
         let total = self.burst.len();
+        if total >= MAX_BURST && !self.levels.is_empty() {
+            // no Wi-Fi frame lasts 25 ms: this is continuous interference (a video link, a
+            // microwave oven, another system). Judge packets against its level from now on,
+            // so the ones that rise above it are still found; the floor falls back quickly
+            // when it stops.
+            let mid = self.levels.len() / 2;
+            let (_, med, _) = self.levels.select_nth_unstable_by(mid, |a, b| a.total_cmp(b));
+            self.noise = self.noise.max(*med);
+        }
         // the start is where the power crossed the threshold (PRE samples of history before it,
         // minus the 10 samples it took to confirm); the end is where it fell below
         let lead = PRE.min(total);
@@ -351,14 +372,9 @@ fn fcs_ok(psdu: &[u8]) -> bool {
     crc32(&psdu[..n]) == u32::from_le_bytes([psdu[n], psdu[n + 1], psdu[n + 2], psdu[n + 3]])
 }
 
-/// Despreads a burst and decodes the PLCP and (at 1/2 Mbit/s) the PSDU.
-/// `x` is the burst at 20 MS/s, starting about 2 µs before the packet.
-pub fn dsss_demod(x: &[C32]) -> DsssResult {
-    // resample 20 → 22 MS/s (2 samples per chip) by linear interpolation
-    if x.len() < 1200 {
-        return DsssResult::None;
-    }
-    let n_out = ((x.len() - 1) as f64 * 1.1) as usize;
+/// 20 → 22 MS/s (2 samples per chip) by linear interpolation.
+fn resample_22(x: &[C32]) -> Vec<C32> {
+    let n_out = ((x.len().saturating_sub(1)) as f64 * 1.1) as usize;
     let mut y = Vec::with_capacity(n_out);
     for m in 0..n_out {
         let t = m as f64 / 1.1;
@@ -366,32 +382,52 @@ pub fn dsss_demod(x: &[C32]) -> DsssResult {
         let f = (t - i as f64) as f32;
         y.push(x[i] * (1.0 - f) + x[i + 1] * f);
     }
-    // chip sums (two samples per chip), then the Barker correlation at any sample offset
+    y
+}
+
+/// Barker correlation at sample `m` of the chip sums `c` (two samples per chip).
+fn barker_corr(c: &[C32], m: usize) -> C32 {
+    let mut s = C32::new(0.0, 0.0);
+    for (k, &b) in BARKER.iter().enumerate() {
+        s += c[m + 2 * k] * b;
+    }
+    s
+}
+
+/// Finds the symbol timing (sample phase 0..22) from 44 symbols starting 4 µs in, or None if
+/// the Barker correlation shows no clear peak (not DSSS).
+fn acquire(y: &[C32]) -> Option<usize> {
     let c: Vec<C32> = y.windows(2).map(|w| w[0] + w[1]).collect();
-    let corr = |m: usize| -> C32 {
-        let mut s = C32::new(0.0, 0.0);
-        for (k, &b) in BARKER.iter().enumerate() {
-            s += c[m + 2 * k] * b;
-        }
-        s
-    };
-    let last = c.len().saturating_sub(22);
-    // acquisition: 44 symbols from 4 µs in, energy per sample phase
     let a0 = 88;
-    if a0 + 22 * 45 + 22 >= last {
-        return DsssResult::None;
+    if a0 + 22 * 45 + 22 >= c.len().saturating_sub(22) {
+        return None;
     }
     let mut acc = [0f32; 22];
     for i in 0..44 {
         for (ph, a) in acc.iter_mut().enumerate() {
-            *a += corr(a0 + ph + 22 * i).norm();
+            *a += barker_corr(&c, a0 + ph + 22 * i).norm();
         }
     }
     let (ph, &peak) = acc.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).unwrap();
     let mean = acc.iter().sum::<f32>() / 22.0;
-    if peak < 2.0 * mean {
+    (peak >= 2.0 * mean).then_some(ph)
+}
+
+/// Despreads a burst and decodes the PLCP and (at 1/2 Mbit/s) the PSDU.
+/// `x` is the burst at 20 MS/s, starting about 2 µs before the packet.
+pub fn dsss_demod(x: &[C32]) -> DsssResult {
+    if x.len() < 1200 {
         return DsssResult::None;
     }
+    // acquisition on the first ~75 µs only, so long bursts that are not DSSS cost little
+    let head = &x[..x.len().min(1500)];
+    let Some(ph) = acquire(&resample_22(head)) else { return DsssResult::None };
+    // a DSSS burst: resample the whole of it
+    let y = resample_22(x);
+    let c: Vec<C32> = y.windows(2).map(|w| w[0] + w[1]).collect();
+    let corr = |m: usize| barker_corr(&c, m);
+    let last = c.len().saturating_sub(22);
+    let a0 = 88;
     // symbols, with slow early/late timing tracking
     let mut syms = Vec::with_capacity((last - a0) / 22 + 1);
     let mut m = a0 + ph;
