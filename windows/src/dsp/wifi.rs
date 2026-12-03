@@ -20,6 +20,10 @@ pub const FS: f64 = 20e6;
 const PRE: usize = 40;
 /// Power averaging window (1 µs).
 const AVG: usize = 20;
+/// Detector step: groups of 4 samples (0.2 µs).
+const G: usize = 4;
+/// Groups in the averaging window.
+const NG: usize = AVG / G;
 /// Bursts shorter than 10 µs are ignored (spikes, interference).
 const MIN_BURST: usize = 200;
 /// A burst is cut after 25 ms (longest 802.11b frame at 1 Mbit/s is about 19 ms).
@@ -84,7 +88,7 @@ pub struct WifiReceiver {
     /// decode OFDM payloads (off = L-SIG and generation only, for when the decoder is behind)
     pub ofdm_payload: bool,
     dc: C32,
-    ring: [f32; AVG],
+    ring: [f32; NG],
     ring_i: usize,
     psum: f32,
     pre: [C32; PRE],
@@ -101,6 +105,11 @@ pub struct WifiReceiver {
     levels: Vec<f32>,
     /// samples processed so far
     pub t: u64,
+    /// (profiling) keep a copy of every burst's samples
+    #[cfg(test)]
+    pub capture: bool,
+    #[cfg(test)]
+    pub captured: Vec<Vec<C32>>,
     /// samples spent inside bursts (for channel occupancy)
     pub busy: u64,
     since_resum: usize,
@@ -112,7 +121,7 @@ impl WifiReceiver {
             threshold_db,
             ofdm_payload: true,
             dc: C32::new(0.0, 0.0),
-            ring: [0.0; AVG],
+            ring: [0.0; NG],
             ring_i: 0,
             psum: 0.0,
             pre: [C32::new(0.0, 0.0); PRE],
@@ -127,6 +136,10 @@ impl WifiReceiver {
             burst_noise: 1e-6,
             levels: Vec::with_capacity(32_000),
             t: 0,
+            #[cfg(test)]
+            capture: false,
+            #[cfg(test)]
+            captured: Vec::new(),
             busy: 0,
             since_resum: 0,
         }
@@ -141,74 +154,124 @@ impl WifiReceiver {
     pub fn process(&mut self, x: &[C32], out: &mut Vec<Burst>) {
         let on = 10f32.powf(self.threshold_db / 10.0);
         let off = 10f32.powf((self.threshold_db - 3.0) / 10.0);
-        for &s in x {
-            // DC removal, time constant 2.5 ms
-            self.dc += (s - self.dc) * 2e-5;
-            let y = s - self.dc;
-            let p = y.norm_sqr();
-            self.psum += p - self.ring[self.ring_i];
-            self.ring[self.ring_i] = p;
-            self.ring_i = (self.ring_i + 1) % AVG;
-            self.since_resum += 1;
-            if self.since_resum >= 1 << 20 {
-                // the running sum drifts with float rounding; recompute it now and then
-                self.psum = self.ring.iter().sum();
-                self.since_resum = 0;
+        if x.is_empty() {
+            return;
+        }
+        // DC removal: the HackRF's offset drifts slowly, so one value per block (smoothed over
+        // blocks) is enough, and the power can then be computed for the whole block at once
+        let mean = x.iter().fold(C32::new(0.0, 0.0), |a, &v| a + v) / x.len() as f32;
+        if self.t == 0 {
+            self.dc = mean;
+        } else {
+            self.dc += (mean - self.dc) * 0.3;
+        }
+        let dc = self.dc;
+        // the detector runs on groups of G samples (0.2 µs): 1 µs averages from the last
+        // AVG/G group sums. Starting and ending a burst to within 0.2 µs is plenty (PRE
+        // samples of history are kept), and the noise tracking runs a quarter as often.
+        let n = x.len();
+        let ng = n / G;
+        let gs: Vec<f32> = (0..ng).map(|j| x[j * G..j * G + G].iter().map(|&v| (v - dc).norm_sqr()).sum()).collect();
+        let mut psum = self.psum;
+        let mut ring_i = self.ring_i;
+        let mut noise = self.noise;
+        let mut above = self.above;
+        let mut below = self.below;
+        let mut active = self.active;
+        let mut since = self.since_resum;
+        for j in 0..ng {
+            let p = gs[j];
+            psum += p - self.ring[ring_i];
+            self.ring[ring_i] = p;
+            ring_i += 1;
+            if ring_i == NG {
+                ring_i = 0;
             }
-            let pavg = (self.psum / AVG as f32).max(0.0);
-            if self.filled < AVG {
+            since += 1;
+            if since >= 1 << 18 {
+                // the running sum drifts with float rounding; recompute it now and then
+                psum = self.ring.iter().sum();
+                since = 0;
+            }
+            let pavg = (psum * (1.0 / AVG as f32)).max(0.0);
+            let i = j * G; // first sample of this group
+            if self.filled < NG {
                 self.filled += 1;
-                self.noise = pavg.max(1e-12);
-                self.t += 1;
+                noise = pavg.max(1e-12);
                 continue;
             }
-            if !self.active {
-                // noise floor: follows quickly downwards, slowly upwards, ignores bursts
-                if pavg < self.noise {
-                    self.noise += (pavg - self.noise) * 1e-3;
-                } else if pavg < self.noise * 3.0 {
-                    self.noise += (pavg - self.noise) * 2e-5;
-                }
+            if !active {
+                // noise floor: follows quickly downwards, slowly upwards, ignores bursts;
                 // never below the quantisation noise of an 8-bit SDR (LSB 1/128: about
-                // -50 dBFS); with low gain the true noise is smaller than one step, and
+                // -50 dBFS): with low gain the true noise is smaller than one step, and
                 // quantisation flicker would otherwise count as packets
-                self.noise = self.noise.max(NOISE_MIN);
-                self.pre[self.pre_i] = y;
-                self.pre_i = (self.pre_i + 1) % PRE;
-                self.pre_n = (self.pre_n + 1).min(PRE);
-                if pavg > self.noise * on {
-                    self.above += 1;
-                    if self.above >= 10 {
-                        self.active = true;
-                        self.below = 0;
+                if pavg < noise {
+                    noise += (pavg - noise) * (1e-3 * G as f32);
+                } else if pavg < noise * 3.0 {
+                    noise += (pavg - noise) * (2e-5 * G as f32);
+                }
+                if noise < NOISE_MIN {
+                    noise = NOISE_MIN;
+                }
+                if pavg > noise * on {
+                    above += 1;
+                    if above >= 3 {
+                        active = true;
+                        below = 0;
                         self.burst.clear();
-                        // oldest first
-                        for k in 0..self.pre_n {
-                            let idx = (self.pre_i + PRE - self.pre_n + k) % PRE;
-                            self.burst.push(self.pre[idx]);
+                        // PRE samples before the end of this group, oldest first: from this
+                        // block, or the end of the previous one
+                        let e = i + G; // one past this group
+                        for k in (1..=PRE).rev() {
+                            let v = if e >= k { x[e - k] - dc } else { self.pre[(self.pre_i + PRE - (k - e)) % PRE] };
+                            self.burst.push(v);
                         }
-                        self.burst_noise = self.noise;
+                        self.burst_noise = noise;
                         self.levels.clear();
                     }
                 } else {
-                    self.above = 0;
+                    above = 0;
                 }
             } else {
-                self.burst.push(y);
-                if self.burst.len() % 20 == 0 {
+                for &v in &x[i..i + G] {
+                    self.burst.push(v - dc);
+                }
+                if self.burst.len() % 20 < G {
                     self.levels.push(pavg);
                 }
                 if pavg < self.burst_noise * off {
-                    self.below += 1;
+                    below += 1;
                 } else {
-                    self.below = 0;
+                    below = 0;
                 }
-                if self.below >= 60 || self.burst.len() >= MAX_BURST {
+                if below >= 15 || self.burst.len() >= MAX_BURST {
+                    self.t += (i + G - 1) as u64; // finish() needs the current sample index
+                    self.below = below * G;
+                    self.noise = noise;
                     self.finish(out);
+                    self.t -= (i + G - 1) as u64;
+                    noise = self.noise;
+                    active = false;
+                    above = 0;
+                    below = 0;
                 }
             }
-            self.t += 1;
         }
+        // remember the last PRE samples for a burst that starts early in the next block
+        let used = ng * G;
+        for k in 0..PRE.min(used) {
+            self.pre[self.pre_i] = x[used - PRE.min(used) + k] - dc;
+            self.pre_i = (self.pre_i + 1) % PRE;
+        }
+        // (blocks are multiples of G in practice; a remainder is simply skipped)
+        self.t += n as u64;
+        self.psum = psum;
+        self.ring_i = ring_i;
+        self.noise = noise;
+        self.above = above;
+        self.below = below;
+        self.active = active;
+        self.since_resum = since;
     }
 
     fn finish(&mut self, out: &mut Vec<Burst>) {
@@ -238,6 +301,10 @@ impl WifiReceiver {
         self.busy += core_len as u64;
         let p: f32 = self.burst[lead..core_end].iter().map(|c| c.norm_sqr()).sum::<f32>() / core_len as f32;
         let x = &self.burst[..core_end.min(total)];
+        #[cfg(test)]
+        if self.capture {
+            self.captured.push(x.to_vec());
+        }
         let (kind, dsss) = classify(x);
         let payload = self.ofdm_payload;
         let ofdm = (kind == BurstKind::Ofdm).then(|| super::ofdm::ofdm_demod_opts(x, payload));
@@ -950,5 +1017,31 @@ pub mod tests {
         let b = run(&x);
         assert_eq!(b.len(), 1);
         assert_eq!(b[0].kind, BurstKind::Ofdm);
+    }
+}
+
+#[cfg(test)]
+mod micro {
+    use super::*;
+    #[test]
+    #[ignore]
+    fn detector_parts() {
+        let mut s = 1u32;
+        let x: Vec<C32> = (0..20_000_000).map(|_| { s = s.wrapping_mul(1103515245).wrapping_add(12345); C32::new(((s >> 9) & 0xFF) as f32 / 1280.0 - 0.1, ((s >> 17) & 0xFF) as f32 / 1280.0 - 0.1) }).collect();
+        let t = std::time::Instant::now();
+        let mut acc = 0f32;
+        for blk in x.chunks(131_072) {
+            let pw: Vec<f32> = blk.iter().map(|v| v.norm_sqr()).collect();
+            acc += pw[7];
+        }
+        eprintln!("power only: {:?} {acc}", t.elapsed());
+        let t = std::time::Instant::now();
+        let mut rx = WifiReceiver::new(8.0);
+        let mut out = Vec::new();
+        for blk in x.chunks(131_072) { rx.process(blk, &mut out); }
+        eprintln!("receiver: {:?}, {} bursts", t.elapsed(), out.len());
+        let t = std::time::Instant::now();
+        let v: Vec<C32> = x.iter().map(|c| *c).collect();
+        eprintln!("copy: {:?} {}", t.elapsed(), v.len());
     }
 }

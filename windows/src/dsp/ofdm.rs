@@ -54,6 +54,8 @@ pub struct OfdmFrame {
     pub fcs_ok: bool,
     /// only the start was decoded (long packet): the MAC header is there, the FCS is not checked
     pub partial: bool,
+    /// the payload was decoded at all (false when skipped because the decoder is behind)
+    pub payload_read: bool,
     /// frequency error, Hz
     pub cfo_hz: f32,
     /// SNR estimated from the two LTF symbols, dB
@@ -166,41 +168,58 @@ pub fn conv_encode(bits: &[u8]) -> Vec<u8> {
     out
 }
 
-/// Soft Viterbi decoder for [`conv_encode`]. `llr`: positive = 1, pairs (A, B) per bit.
+/// Branch signs for every next state: for predecessor 0 and 1, the expected A and B outputs
+/// as ±1.
+struct Trellis {
+    s0a: [f32; 64],
+    s0b: [f32; 64],
+    s1a: [f32; 64],
+    s1b: [f32; 64],
+}
+
+fn trellis() -> &'static Trellis {
+    static T: std::sync::OnceLock<Trellis> = std::sync::OnceLock::new();
+    T.get_or_init(|| {
+        let sign = |r: usize, g: u32| if (r as u32 & g).count_ones() & 1 == 1 { 1.0 } else { -1.0 };
+        let mut t = Trellis { s0a: [0.0; 64], s0b: [0.0; 64], s1a: [0.0; 64], s1b: [0.0; 64] };
+        for ns in 0..64 {
+            let r0 = ((ns >> 1) << 1) | (ns & 1);
+            let r1 = (((ns >> 1) | 32) << 1) | (ns & 1);
+            t.s0a[ns] = sign(r0, 0o155);
+            t.s0b[ns] = sign(r0, 0o117);
+            t.s1a[ns] = sign(r1, 0o155);
+            t.s1b[ns] = sign(r1, 0o117);
+        }
+        t
+    })
+}
+
+/// Soft Viterbi decoder for the K = 7, 133/171 code (newest bit at bit 0 of the register).
+/// `llr`: positive = 1, pairs (A, B) per bit.
 pub fn viterbi(llr: &[f32], nbits: usize) -> Vec<u8> {
     const NS: usize = 64;
-    let mut out0 = [0u8; 128];
-    let mut out1 = [0u8; 128];
-    for r in 0..128u32 {
-        out0[r as usize] = ((r & 0o155).count_ones() & 1) as u8;
-        out1[r as usize] = ((r & 0o117).count_ones() & 1) as u8;
-    }
-    let mut pm = [f32::NEG_INFINITY; NS];
+    let tr = trellis();
+    let mut pm = [-1e30f32; NS];
     pm[0] = 0.0;
-    let mut dec = vec![0u64; nbits]; // bit s set = predecessor had the extra high bit
+    let mut np = [0f32; NS];
+    let mut dec = vec![0u64; nbits]; // bit ns set: the survivor came from predecessor 1
     for t in 0..nbits {
         let a = llr.get(2 * t).copied().unwrap_or(0.0);
         let b = llr.get(2 * t + 1).copied().unwrap_or(0.0);
-        let mut np = [f32::NEG_INFINITY; NS];
         let mut d = 0u64;
         for ns in 0..NS {
-            // next state ns = reg & 0x3f, reg = (prev << 1 | bit); bit = ns & 1
-            // prev = (ns >> 1) | (hi << 5), hi ∈ {0, 1}
-            let mut best = f32::NEG_INFINITY;
-            let mut bh = 0u64;
-            for hi in 0..2usize {
-                let prev = (ns >> 1) | (hi << 5);
-                let reg = (prev << 1) | (ns & 1);
-                let m = pm[prev] + if out0[reg] == 1 { a } else { -a } + if out1[reg] == 1 { b } else { -b };
-                if m > best {
-                    best = m;
-                    bh = hi as u64;
-                }
-            }
-            np[ns] = best;
-            d |= bh << ns;
+            let p0 = ns >> 1;
+            let m0 = pm[p0] + tr.s0a[ns] * a + tr.s0b[ns] * b;
+            let m1 = pm[p0 | 32] + tr.s1a[ns] * a + tr.s1b[ns] * b;
+            let take1 = m1 > m0;
+            np[ns] = if take1 { m1 } else { m0 };
+            d |= (take1 as u64) << ns;
         }
-        pm = np;
+        // keep the metrics small
+        let top = np[0];
+        for ns in 0..NS {
+            pm[ns] = np[ns] - top;
+        }
         dec[t] = d;
     }
     let mut s = (0..NS).max_by(|&x, &y| pm[x].total_cmp(&pm[y])).unwrap();
@@ -317,16 +336,35 @@ pub fn ofdm_demod(x: &[C32]) -> OfdmResult {
 
 /// As [`ofdm_demod`]; with `payload` false only the L-SIG and generation are read.
 pub fn ofdm_demod_opts(x: &[C32], payload: bool) -> OfdmResult {
-    let r = demod_inner(x, payload);
+    // receivers with I and Q swapped see the spectrum mirrored. Use whichever orientation
+    // worked last; try the other only now and then, so failures (collisions, weak packets)
+    // do not cost a second decode every time.
+    thread_local! {
+        static MIRROR: std::cell::Cell<(bool, u32)> = const { std::cell::Cell::new((false, 0)) };
+    }
+    let (mirror, fails) = MIRROR.with(|m| m.get());
+    let run = |m: bool| {
+        if m {
+            let xc: Vec<C32> = x.iter().map(|v| v.conj()).collect();
+            demod_inner(&xc, payload)
+        } else {
+            demod_inner(x, payload)
+        }
+    };
+    let r = run(mirror);
     if matches!(r, OfdmResult::Frame(_)) {
+        MIRROR.with(|m| m.set((mirror, 0)));
         return r;
     }
-    // receivers with I and Q swapped see the spectrum mirrored: try once more conjugated
-    let xc: Vec<C32> = x.iter().map(|v| v.conj()).collect();
-    match demod_inner(&xc, payload) {
-        f @ OfdmResult::Frame(_) => f,
-        _ => r,
+    if matches!(r, OfdmResult::BadSignal) && (fails % 16 == 0) {
+        let r2 = run(!mirror);
+        if matches!(r2, OfdmResult::Frame(_)) {
+            MIRROR.with(|m| m.set((!mirror, 0)));
+            return r2;
+        }
     }
+    MIRROR.with(|m| m.set((mirror, fails.wrapping_add(1))));
+    r
 }
 
 fn demod_inner(x: &[C32], payload: bool) -> OfdmResult {
@@ -380,7 +418,7 @@ fn demod_inner(x: &[C32], payload: bool) -> OfdmResult {
             }
         }
     }
-    let mut frame = OfdmFrame { kind, rate_mbps: rate.mbps, length, psdu: Vec::new(), fcs_ok: false, partial: false, cfo_hz: sync.cfo_hz, snr_db: sync.snr_db };
+    let mut frame = OfdmFrame { kind, rate_mbps: rate.mbps, length, psdu: Vec::new(), fcs_ok: false, partial: false, payload_read: false, cfo_hz: sync.cfo_hz, snr_db: sync.snr_db };
     if kind != OfdmKind::Legacy || !payload {
         return OfdmResult::Frame(frame);
     }
@@ -422,6 +460,7 @@ fn demod_inner(x: &[C32], payload: bool) -> OfdmResult {
         psdu.push((0..8).fold(0u8, |v, k| v | (bits[16 + 8 * i + k] << k)));
     }
     frame.partial = partial;
+    frame.payload_read = true;
     frame.fcs_ok = !partial && psdu.len() >= 5 && {
         let n = psdu.len() - 4;
         super::wifi::crc32(&psdu[..n]) == u32::from_le_bytes([psdu[n], psdu[n + 1], psdu[n + 2], psdu[n + 3]])
@@ -471,8 +510,10 @@ fn synchronise(x: &[C32]) -> Option<(Vec<C32>, Sync)> {
         }
         s.norm()
     };
-    let lo = PRE.saturating_sub(30) + 120;
-    let hi = (PRE + 330).min(y.len().saturating_sub(200));
+    // the LTF starts 160 samples after the STF; the detector fires 0–2 µs into the packet,
+    // so search 100–230 samples after the detected start
+    let lo = PRE + 100;
+    let hi = (PRE + 230).min(y.len().saturating_sub(200));
     if hi <= lo {
         return None;
     }

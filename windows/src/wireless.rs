@@ -586,7 +586,10 @@ impl Decoder {
                     c.gens[g] += 1;
                 }
                 row.bytes = f.length as usize;
-                if f.kind == OfdmKind::Legacy {
+                if f.kind == OfdmKind::Legacy && !f.payload_read {
+                    row.rate_kbps = f.rate_mbps as u32 * 1000;
+                    row.name = "802.11a/g (not read: busy)";
+                } else if f.kind == OfdmKind::Legacy {
                     row.rate_kbps = f.rate_mbps as u32 * 1000;
                     row.fcs_ok = f.fcs_ok;
                     if f.fcs_ok || f.partial {
@@ -1060,5 +1063,54 @@ mod recorded {
             let a = ble::parse_adv(p);
             eprintln!("t {:8.4} ok {} {:16} len {:2} rssi {:6.1} cfo {:7.0} {:?} {:?}", p.t as f64 / 20e6, p.crc_ok, ble::pdu_name(p.pdu_type()), p.payload.len(), p.rssi_db, p.cfo_hz, a.adv_addr.map(|a| ble::fmt_addr(&a)), a.name);
         }
+    }
+}
+
+#[cfg(test)]
+mod profile {
+    use super::*;
+    /// RFA_WIFI=... cargo test --release profile_wifi -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn profile_wifi() {
+        let Some(p) = std::env::var("RFA_WIFI").ok() else { return };
+        let b = std::fs::read(p).unwrap();
+        let x: Vec<C32> = b.chunks_exact(2).map(|c| C32::new(c[0] as i8 as f32 / 128.0, c[1] as i8 as f32 / 128.0)).collect();
+        // detector only
+        let mut rx = WifiReceiver::new(8.0);
+        let t = Instant::now();
+        let mut n = 0;
+        // classify off: hack by timing classify separately below
+        let mut out = Vec::new();
+        for blk in x.chunks(131_072) {
+            rx.process(blk, &mut out);
+        }
+        let total = t.elapsed();
+        n += out.len();
+        // time each stage on the collected bursts again
+        let mut bursts = Vec::new();
+        {
+            // re-run detection capturing raw bursts via a tiny copy of the detector state machine
+            let mut r2 = WifiReceiver::new(8.0);
+            r2.capture = true;
+            let mut o2 = Vec::new();
+            for blk in x.chunks(131_072) {
+                r2.process(blk, &mut o2);
+            }
+            bursts = std::mem::take(&mut r2.captured);
+        }
+        let t1 = Instant::now();
+        for b in &bursts { std::hint::black_box(wifi::dsss_demod(b)); }
+        let td = t1.elapsed();
+        let t2 = Instant::now();
+        for b in &bursts { std::hint::black_box(wifi::ofdm_stf_score(b)); }
+        let ts = t2.elapsed();
+        let t3 = Instant::now();
+        for b in &bursts { if wifi::ofdm_stf_score(b) > 0.7 { std::hint::black_box(crate::dsp::ofdm::ofdm_demod_opts(b, true)); } }
+        let to = t3.elapsed();
+        let t4 = Instant::now();
+        for b in &bursts { if wifi::ofdm_stf_score(b) > 0.7 { std::hint::black_box(crate::dsp::ofdm::ofdm_demod_opts(b, false)); } }
+        let tl = t4.elapsed();
+        eprintln!("{n} bursts; total {total:?}; dsss {td:?}; stf {ts:?}; ofdm full {to:?}; ofdm L-SIG only {tl:?}");
     }
 }
