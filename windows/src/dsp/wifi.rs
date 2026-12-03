@@ -245,12 +245,16 @@ impl WifiReceiver {
 
 /// OFDM or DSSS? `x` starts PRE samples before the detected start.
 pub fn classify(x: &[C32]) -> (BurstKind, DsssResult) {
-    if ofdm_stf_score(x) > 0.7 {
-        return (BurstKind::Ofdm, DsssResult::None);
-    }
+    // Barker first: when a beacon collides with an OFDM packet that started just before it,
+    // the OFDM preamble can still be visible at the start while the beacon dominates
     match dsss_demod(x) {
-        DsssResult::None => (BurstKind::Other, DsssResult::None),
-        r => (BurstKind::Dsss, r),
+        DsssResult::None => {}
+        r => return (BurstKind::Dsss, r),
+    }
+    if ofdm_stf_score(x) > 0.7 {
+        (BurstKind::Ofdm, DsssResult::None)
+    } else {
+        (BurstKind::Other, DsssResult::None)
     }
 }
 

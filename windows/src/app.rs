@@ -822,6 +822,10 @@ impl RfaApp {
             if let Some((r, f)) = self.before_wireless.take() {
                 self.s.source.sample_rate = r;
                 self.s.source.frequency = f;
+            } else if self.s.source.kind != SourceKind::File && self.s.source.sample_rate == crate::wireless::RATE {
+                // started in WIFI/BT (nothing saved to go back to): 20 Msps would overload the
+                // other modes
+                self.s.source.sample_rate = 2_048_000;
             }
         }
         if m == Mode::Dab {

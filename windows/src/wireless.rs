@@ -835,6 +835,13 @@ mod recorded {
         for (k, n) in v {
             eprintln!("{n:6}  {k}");
         }
+        if let Ok(w) = std::env::var("RFA_AROUND") {
+            for t0 in w.split(',').map(|v| v.parse::<f64>().unwrap()) {
+                for b in out.iter().filter(|b| (b.start as f64 / 20e6 - t0).abs() < 0.004) {
+                    eprintln!("  near {t0}: t {:8.5} {:6.0} µs {:6.1} dB {:?} stf {:.2}", b.start as f64 / 20e6, b.len as f64 / 20.0, b.power_db, b.kind, 0.0);
+                }
+            }
+        }
         for b in out.iter().filter(|b| b.kind == BurstKind::Dsss).take(40) {
             let desc = match &b.dsss {
                 DsssResult::Frame(f) => format!("{}k len {} fcs {} {:?}", f.rate_kbps, f.psdu.len(), f.fcs_ok, wifi::parse_mac(&f.psdu).map(|m| (m.name, m.ssid))),
