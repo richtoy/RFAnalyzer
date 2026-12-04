@@ -532,7 +532,7 @@ impl Analyzer {
                 let bin = self.rate / n as f64;
                 let i0 = n as isize / 2 + (*shift / bin).round() as isize - k as isize / 2;
                 let scale = 1.0 / *acc_n as f32;
-                let mut seg_db: Vec<f32> = (0..k as isize)
+                let seg_db: Vec<f32> = (0..k as isize)
                     .map(|j| (i0 + j).clamp(0, n as isize - 1))
                     .map(|i| to_db(acc[i as usize] * scale))
                     .collect();
