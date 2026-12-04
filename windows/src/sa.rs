@@ -20,6 +20,7 @@
 //! gain (a tone reads its power; noise reads N0 · ENBW, ENBW = 2.004 bins).
 
 use crate::dsp::C32;
+use crate::dsp::filters::{DecimFirC, design_lowpass};
 use crate::dsp::resampler::Channelizer;
 use rustfft::{Fft, FftPlanner};
 use std::sync::Arc;
@@ -193,6 +194,8 @@ enum State {
     },
     Zero {
         chan: Option<Channelizer>,
+        rbw_filter: Option<DecimFirC>,
+        filt: Vec<C32>,
         out_rate: f64,
         #[allow(dead_code)]
         lo_off: f64,
@@ -231,6 +234,8 @@ impl Analyzer {
             settle: SETTLE_BLOCKS,
             state: State::Zero {
                 chan: None,
+                rbw_filter: None,
+                filt: Vec::new(),
                 out_rate: 1.0,
                 lo_off: 0.0,
                 spp: 1,
@@ -278,12 +283,21 @@ impl Analyzer {
             // zero span: RBW filter, then power per sample
             let rbw = p.rbw.clamp(100.0, rate / 3.0);
             let lo_off = (rate / 4.0 / 1000.0).round() * 1000.0;
-            let (chan, out_rate) = if rbw * 2.0 < rate / 2.0 {
-                let out = (rbw * 2.0).max(2_000.0);
-                (Some(Channelizer::new(rate, out, rbw / 2.0)), out)
+            // the output rate must give ZS_POINTS points in the trace time (at least 2 samples
+            // each) as well as cover the RBW; the channelizer only guarantees its passband, so a
+            // separate low-pass then narrows the band to the RBW
+            let need = 2.0 * ZS_POINTS as f64 / p.zs_time.max(1e-4);
+            let out = (rbw * 2.0).max(need).max(2_000.0);
+            let (chan, out_rate) = if out < rate / 2.0 {
+                (
+                    Some(Channelizer::new(rate, out, (rbw / 2.0).min(out * 0.45))),
+                    out,
+                )
             } else {
                 (None, rate)
             };
+            let rbw_filter = (rbw * 2.5 < out_rate)
+                .then(|| DecimFirC::new(design_lowpass(out_rate, rbw * 0.3, rbw * 0.4, 2047), 1));
             let spp = ((out_rate * p.zs_time.max(1e-4)) / ZS_POINTS as f64)
                 .round()
                 .max(1.0) as usize;
@@ -299,6 +313,8 @@ impl Analyzer {
             };
             self.state = State::Zero {
                 chan,
+                rbw_filter,
+                filt: Vec::new(),
                 out_rate,
                 lo_off,
                 spp,
@@ -534,6 +550,8 @@ impl Analyzer {
             }
             State::Zero {
                 chan,
+                rbw_filter,
+                filt,
                 out_rate,
                 spp,
                 cur,
@@ -543,7 +561,7 @@ impl Analyzer {
                 t_start,
                 ..
             } => {
-                let bb: &[C32] = if let Some(ch) = chan.as_mut() {
+                let mut bb: &[C32] = if let Some(ch) = chan.as_mut() {
                     ch.set_offset(p.center - blk_center);
                     self.bb.clear();
                     ch.process(samples, &mut self.bb);
@@ -551,6 +569,11 @@ impl Analyzer {
                 } else {
                     samples
                 };
+                if let Some(f) = rbw_filter.as_mut() {
+                    filt.clear();
+                    f.process(bb, filt);
+                    bb = filt;
+                }
                 for s in bb {
                     let pw = s.norm_sqr();
                     if cur.1 == 0 || pw > cur.0 {
@@ -881,5 +904,34 @@ mod tests {
         assert_eq!(t.db.len(), ZS_POINTS);
         let late = t.db[ZS_POINTS / 2];
         assert!((late + 20.0).abs() < 1.5, "level {late}");
+        // 1000 points in the 10 ms asked for, even with a narrow RBW
+        assert!(
+            (t.dt * ZS_POINTS as f64 - 0.01).abs() < 0.001,
+            "trace {} s",
+            t.dt * ZS_POINTS as f64
+        );
+    }
+
+    #[test]
+    fn zero_span_rbw_is_selective() {
+        let rate = 2_048_000.0;
+        let mut p = params(100e6, 0.0, 1_000.0);
+        p.zs_time = 0.02;
+        // a tone 5 kHz away is outside a 1 kHz RBW
+        let mut a = Analyzer::new(p.clone(), rate, 30);
+        run(&mut a, rate, 100e6 + 5_000.0, 0.1, 20);
+        let off = a
+            .time_trace
+            .as_ref()
+            .expect("trace")
+            .db
+            .iter()
+            .copied()
+            .fold(f32::MIN, f32::max);
+        let mut b = Analyzer::new(p, rate, 30);
+        run(&mut b, rate, 100e6 + 100.0, 0.1, 20);
+        let on = b.time_trace.as_ref().expect("trace").db[ZS_POINTS / 2];
+        assert!((on + 20.0).abs() < 1.5, "on {on}");
+        assert!(off < on - 30.0, "off {off} on {on}");
     }
 }

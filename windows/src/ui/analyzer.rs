@@ -30,7 +30,7 @@ fn freq_field(ui: &mut egui::Ui, id: &str, value: u64, width: f32) -> Option<u64
     let mut buf: String = ui
         .data_mut(|d| d.get_temp::<String>(id))
         .unwrap_or_else(|| fmt_freq(value as f64));
-    let r = ui.add(egui::TextEdit::singleline(&mut buf).desired_width(width));
+    let r = ui.add_sized([width, 20.0], egui::TextEdit::singleline(&mut buf));
     let mut out = None;
     if r.lost_focus() {
         if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
@@ -528,7 +528,8 @@ impl RfaApp {
                             self.s.sa.cal_on = true;
                             self.s.sa.cal_gain = gain.clone();
                             let d = self.s.sa.cal_db - if was_on { old } else { 0.0 };
-                            self.s.sa.ref_db += d;
+                            let div = self.s.sa.db_div;
+                            self.s.sa.ref_db = ((self.s.sa.ref_db + d) / div).round() * div;
                             self.s.sa.limit_db += d;
                             self.s.sa.zs_trig_db += d;
                             self.view.clear_traces();

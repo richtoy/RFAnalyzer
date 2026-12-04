@@ -260,8 +260,15 @@ impl SpectrumView {
             self.cmap_kind = Some(cmap);
         }
         if (rate - self.rate).abs() > 1.0 {
-            // a new sample rate: the zoom no longer applies
+            // a new sample rate (or SA span): the zoom no longer applies, and the old waterfall
+            // rows would be drawn at the wrong scale
             self.reset_zoom();
+            if let Some(t) = self.tex.as_mut() {
+                t.set(
+                    egui::ColorImage::filled([self.wf_w, WF_ROWS], Color32::BLACK),
+                    TextureOptions::LINEAR,
+                );
+            }
         }
         self.rate = rate;
         self.has_frame = true;
