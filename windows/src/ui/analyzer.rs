@@ -466,6 +466,11 @@ impl RfaApp {
                         self.s.sa.span = (self.s.sa.span / 2).max(100);
                     }
                 });
+                ui.horizontal(|ui| {
+                    ui.checkbox(&mut self.s.sa.auto_rate, "Auto sample rate")
+                        .on_hover_text("Lowest sample rate that holds the span (less CPU, fewer clock spurs); the fastest for swept spans");
+                    ui.label(RichText::new(format!("{:.3} Msps", self.s.source.sample_rate as f64 / 1e6)).weak());
+                });
             });
 
         // ---- bandwidth

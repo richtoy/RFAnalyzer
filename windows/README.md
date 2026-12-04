@@ -60,7 +60,7 @@ analyser picks how to measure it.
 | Span | How it is measured |
 |---|---|
 | ≤ 75 % of the sample rate | One tuning. Narrow spans are shifted to 0 Hz and decimated first (**zoom FFT**), so the resolution follows the span: a 10 kHz span gets about 6 Hz RBW instead of 500 Hz. When there is room, the radio is tuned beside the span so the DC spike is outside it (LO offset). |
-| wider | **Swept**: the span is cut into segments of 75 % of the sample rate; for each one the radio retunes, discards the first two blocks (PLL settling), averages and copies the middle bins into the sweep. The trace updates as the sweep goes; the waterfall gets one row per sweep. In SA mode the RTL-SDR uses short USB transfers (~8 ms) so each retune shows up quickly. |
+| wider | **Swept**: the span is cut into segments; for each one the radio retunes, discards the first two blocks (PLL settling), averages and copies its bins into the sweep. With *Hide the DC spike* on (the default) each segment is tuned so the DC spike falls just beside it (segments of about 36 % of the sample rate); off, segments are 75 % wide with DC in the middle. The trace updates as the sweep goes; the waterfall gets one row per sweep. In SA mode the RTL-SDR uses short USB transfers (~8 ms) so each retune shows up quickly. |
 | 0 (zero span) | Power against time at the centre frequency through an RBW-wide filter: trace time 0.1 ms – 10 s, optional video trigger (rising through a level). |
 
 Controls (right panel):
@@ -68,6 +68,9 @@ Controls (right panel):
   Enter); span buttons (one tuning, 100 MHz … 1 kHz, zero span, the SDR's full range, ×2, ÷2).
   On the spectrum: Ctrl+wheel changes the span around the pointer, drag moves the centre, the
   wheel steps the centre by a tenth of the span.
+- **Auto sample rate** (on by default): the lowest rate whose usable band holds the span, the
+  fastest for sweeps (RTL-SDR at most 2.4 Msps). Narrow spans then cost little CPU: a 20 kHz span
+  on the HackRF runs at 2 Msps instead of 20.
 - **Bandwidth**: RBW automatic (about span/600) or chosen; the real RBW, bin width, FFT size and
   sweep time are shown at the top. VBW as RBW/1…/300 = averaging that many spectra (in power).
   Detector (peak, sample, average, negative peak) decides how the points under one pixel column
@@ -86,7 +89,10 @@ Controls (right panel):
 Measured with an RTL-SDR (R828D, gain 15.7 dB) and ADF Lab at 350 MHz through 20 dB: the noise
 floor drops from −80 dBFS (full band) to −100 dBFS in a 10 kHz span (5.8 Hz RBW); a 100 MHz sweep
 takes 3.1 s (56 segments); after calibration the carrier reads −24.2 dBm on a marker and −24.3 dBm
-as channel power in 25 kHz.
+as channel power in 25 kHz. With the HackRF (amp off, LNA 32, VGA 30; offset +17.8 dB) a 100 MHz
+sweep takes 0.32 s (14 segments at 20 Msps) and zero span reads −24 dBm. The HackRF shows its own
+clock spurs, strongest at 20 Msps (e.g. 320 MHz = 16 × 20 MHz at −17 dBm); the automatic rate keeps
+narrow spans at lower rates where they are weaker.
 
 What an SDR can't do like a real analyser: there is no input attenuator (only the SDR's gains),
 and the RTL-SDR's 8-bit converter limits how far below a strong signal a weak one can be seen. At
