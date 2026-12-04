@@ -320,6 +320,9 @@ impl Source for RtlSdrSource {
                     // Low latency (SA sweeps): ~100 per second, so a retune shows up within ~10 ms
                     let per_s = if low_latency { 100 } else { 20 };
                     let len = ((r as usize * 2 / per_s) / 16384).clamp(1, 32) * 16384;
+                    // more transfers in flight give the short ones the same slack (~0.3 s);
+                    // latency depends only on the transfer length
+                    let bufs = if low_latency { 32 } else { 12 };
                     let ctx = RxCtx {
                         tx,
                         freq,
@@ -334,7 +337,7 @@ impl Source for RtlSdrSource {
                             dev.0,
                             rx_callback,
                             &ctx as *const RxCtx as *mut c_void,
-                            12,
+                            bufs,
                             len as u32,
                         );
                     }

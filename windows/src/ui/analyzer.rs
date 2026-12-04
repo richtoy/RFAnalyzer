@@ -205,10 +205,26 @@ impl RfaApp {
 
     /// Called every frame in SA mode, before drawing: keeps tracking markers on the peak.
     pub fn sa_update(&mut self) {
+        let (c, sp) = (self.s.sa.center as f64, self.s.sa.span as f64);
+        // markers only make sense on the data that is shown: wait until frames for the
+        // current span arrive (a span change takes a moment), then bring stray markers back
+        let data_ok = (self.view.rate - sp).abs() < sp * 0.05 + 1.0
+            && (self.view.center - c).abs() < sp * 0.05 + 1.0;
         for k in 0..4 {
             let m = &self.s.sa.markers[k];
-            if m.on && m.track && self.s.sa.span > 0 {
+            if !m.on || sp <= 0.0 || !data_ok {
+                continue;
+            }
+            if m.track {
                 self.marker_to_peak(k);
+            } else if (m.freq - c).abs() > sp / 2.0 {
+                // left outside by a span/centre change: noise markers to a quarter span below
+                // the centre, the others to the peak
+                if m.kind == MarkerKind::Noise {
+                    self.s.sa.markers[k].freq = c - sp / 4.0;
+                } else {
+                    self.marker_to_peak(k);
+                }
             }
         }
     }
