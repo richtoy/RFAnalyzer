@@ -5,6 +5,11 @@ hardware such as HackRF and RTL-SDR. It displays live **FFT and waterfall
 plots** of the radio frequency (RF) spectrum and supports **demodulation**,
 **recording**, and more.
 
+> **This fork** also has a Windows port in [`windows/`](windows/README.md) (Rust, egui), with
+> extra modes for RF teaching: LAB (test-signal decoding with the
+> [ADF Lab](https://github.com/richtoy/esp32-adf4351-lab) transmitter), SA (spectrum
+> analyser), and WIFI and BT (2.4 and 5 GHz Wi-Fi and Bluetooth LE, HackRF).
+
 Whether you're a radio hobbyist, ham operator, or just curious about what's
 flying through the airwaves, RF Analyzer makes exploring the RF world from your
 phone both practical and fun.

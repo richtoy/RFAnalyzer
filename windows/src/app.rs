@@ -1653,12 +1653,13 @@ impl RfaApp {
                 bands.push((a, z, col));
             }
         }
+        let limit_line = self.sa_limit().map(|l| l.0).unwrap_or_default();
         let c = &self.s.sa;
         crate::ui::spectrum::SaView {
             detector: c.detector,
             markers,
             active_marker: c.active_marker,
-            limit: c.limit_on.then_some(c.limit_db),
+            limit: limit_line,
             db_div: c.db_div,
             unit: self.sa_unit(),
             bands,

@@ -58,6 +58,15 @@ pub fn fmt_freq(f: f64) -> String {
     }
 }
 
+/// A counted frequency: MHz with Hz resolution and one more digit.
+fn fmt_count(f: f64) -> String {
+    if f.abs() >= 1e6 {
+        format!("{:.7} MHz", f / 1e6)
+    } else {
+        format!("{:.1} Hz", f)
+    }
+}
+
 fn fmt_bw(f: f64) -> String {
     if f >= 1e6 {
         format!("{:.3} MHz", f / 1e6).replace(".000 ", " ")
@@ -209,6 +218,15 @@ impl RfaApp {
         let i = self.marker_bin(k)?;
         let unit = self.sa_unit();
         Some(match m.kind {
+            MarkerKind::Normal if m.count => {
+                // frequency counter: the interpolated peak of the signal under the marker
+                let fi = meas::count(d, i, 5)?;
+                let v = meas::refine(d, fi.round() as usize).1;
+                (
+                    format!("≈ {}", fmt_count(self.view.freq_of_bin(fi))),
+                    format!("{v:.2} {unit}"),
+                )
+            }
             MarkerKind::Normal => (fmt_freq(m.freq), format!("{:.2} {unit}", d[i])),
             MarkerKind::Noise => (
                 fmt_freq(m.freq),
@@ -299,15 +317,35 @@ impl RfaApp {
         Some((main, acp, bands))
     }
 
-    /// Limit test on the measured trace: Some(pass) when the limit line is on.
-    pub fn sa_limit_pass(&self) -> Option<(bool, f32)> {
+    /// Limit line or mask: (the limit as an absolute polyline for drawing, worst margin and its
+    /// frequency — negative = fail, or an error in the mask text). None when off.
+    pub fn sa_limit(&self) -> Option<(Vec<(f64, f32)>, Result<Option<(f32, f64)>, String>)> {
         let c = &self.s.sa;
-        if !c.limit_on {
+        if !c.limit_on || c.span == 0 {
             return None;
         }
         let d = self.view.measure_trace();
-        let mx = d.iter().copied().fold(f32::MIN, f32::max);
-        Some((d.is_empty() || mx <= c.limit_db, mx))
+        let (ctr, sp) = (c.center as f64, c.span as f64);
+        if !c.mask_on {
+            let line = vec![(ctr - sp / 2.0, c.limit_db), (ctr + sp / 2.0, c.limit_db)];
+            let worst = meas::peak(d).map(|i| (c.limit_db - d[i], self.view.freq_of_bin(i as f64)));
+            return Some((line, Ok(worst)));
+        }
+        match meas::parse_mask(&c.mask_text) {
+            Err(e) => Some((Vec::new(), Err(e))),
+            Ok(pts) => {
+                let off = if c.mask_dbc {
+                    meas::peak(d).map(|i| d[i]).unwrap_or(0.0)
+                } else {
+                    0.0
+                };
+                let line = pts.iter().map(|&(f, l)| (ctr + f, l + off)).collect();
+                let worst =
+                    meas::mask_margin(d, &pts, off, |i| self.view.freq_of_bin(i as f64) - ctr)
+                        .map(|(m, f)| (m, f + ctr));
+                Some((line, Ok(worst)))
+            }
+        }
     }
 
     /// Reference level so the highest point sits one division below the top.
@@ -608,6 +646,10 @@ impl RfaApp {
                                 for m in TraceMode::ALL {
                                     ui.selectable_value(&mut self.s.sa.traces[i], m, m.name());
                                 }
+                                if i == 2 {
+                                    ui.selectable_value(&mut self.s.sa.traces[i], TraceMode::Diff, TraceMode::Diff.name())
+                                        .on_hover_text("Trace 1 minus trace 2, drawn around the middle graticule line (= 0 dB). E.g. trace 2 frozen as a reference, trace 1 live: shows what changed.");
+                                }
                             });
                         if ui.small_button("Clear").clicked() {
                             let mut m = self.s.sa.traces;
@@ -698,6 +740,7 @@ impl RfaApp {
                     }
                 }
                 ui.checkbox(&mut self.s.sa.markers[k].track, "Track peak").on_hover_text("Keep this marker on the highest peak");
+                ui.checkbox(&mut self.s.sa.markers[k].count, "Count").on_hover_text("Frequency counter: the signal's frequency interpolated between bins (to a few % of a bin)");
                 if ui.button("All off").clicked() {
                     for m in self.s.sa.markers.iter_mut() {
                         m.on = false;
@@ -732,16 +775,36 @@ impl RfaApp {
                 });
             }
             ui.horizontal(|ui| {
-                ui.checkbox(&mut self.s.sa.limit_on, "Limit line");
-                ui.add(egui::DragValue::new(&mut self.s.sa.limit_db).speed(0.5).range(-200.0..=60.0).suffix(format!(" {unit}")));
-                if let Some((pass, mx)) = self.sa_limit_pass() {
-                    if pass {
-                        ui.label(RichText::new("PASS").color(GOOD).strong());
-                    } else {
-                        ui.label(RichText::new(format!("FAIL (max {mx:.1})")).color(BAD).strong());
-                    }
+                ui.checkbox(&mut self.s.sa.limit_on, "Limit");
+                ui.selectable_value(&mut self.s.sa.mask_on, false, "Line");
+                ui.selectable_value(&mut self.s.sa.mask_on, true, "Mask").on_hover_text("A spectrum mask: points relative to the centre frequency");
+                if !self.s.sa.mask_on {
+                    ui.add(egui::DragValue::new(&mut self.s.sa.limit_db).speed(0.5).range(-200.0..=60.0).suffix(format!(" {unit}")));
+                } else {
+                    ui.checkbox(&mut self.s.sa.mask_dbc, "dBc").on_hover_text("Mask levels relative to the highest peak (e.g. a transmitter mask); off: absolute levels");
                 }
             });
+            if self.s.sa.mask_on {
+                ui.add(egui::TextEdit::multiline(&mut self.s.sa.mask_text).desired_rows(2).desired_width(ui.available_width().min(420.0)))
+                    .on_hover_text("Points \"offset kHz : level dB\", separated by commas, in increasing offset. The same offset twice makes a step. Example: -50:-60, -12.5:-60, -12.5:-25, 12.5:-25, 12.5:-60, 50:-60");
+            }
+            match self.sa_limit() {
+                Some((_, Err(e))) => {
+                    ui.label(RichText::new(format!("Mask: {e}")).color(BAD));
+                }
+                Some((_, Ok(Some((m, f))))) => {
+                    let at = if self.s.sa.mask_on { format!(" at {:+.3} kHz", (f - self.s.sa.center as f64) / 1e3) } else { String::new() };
+                    if m >= 0.0 {
+                        ui.label(RichText::new(format!("PASS, margin {m:.1} dB{at}")).color(GOOD).strong());
+                    } else {
+                        ui.label(RichText::new(format!("FAIL by {:.1} dB{at}", -m)).color(BAD).strong());
+                    }
+                }
+                Some((_, Ok(None))) => {
+                    ui.label(RichText::new("The mask is outside the span").weak());
+                }
+                None => {}
+            }
         });
 
         // ---- zero span

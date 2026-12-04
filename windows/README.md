@@ -80,11 +80,18 @@ Controls (right panel):
   enter the generator level and attenuation, press *Calibrate on marker 1*. The offset is only valid
   at the gain it was measured at; the panel warns when the gain has changed.
 - **Traces**: three traces, each clear/write, max hold, min hold, average (power) or view (frozen).
+  Trace 3 can also show **T1 − T2** around the middle graticule line (= 0 dB): freeze a reference
+  in trace 2 and watch what changes in trace 1 (a filter's response, a tuning adjustment).
 - **Markers**: four markers, normal, delta (to marker 1) or noise (dB/Hz, corrected for the window's
   noise bandwidth). Peak, next peak, next peak left/right, marker → centre, marker → reference
-  level, track peak. A click on the spectrum places the active marker; markers can be dragged.
+  level, track peak, and **Count**: a frequency counter that interpolates the signal's peak between
+  bins (to a few % of a bin, e.g. ±5 Hz in a 100 kHz span). A click on the spectrum places the
+  active marker; markers can be dragged.
 - **Measurements**: channel power in a set bandwidth around the centre, with ACPR (adjacent
-  channels at a set spacing, in dBc); a limit line with PASS/FAIL.
+  channels at a set spacing, in dBc); a limit line or a **limit mask** with PASS/FAIL and the worst
+  margin. A mask is a list of points `offset kHz : dB` relative to the centre (the same offset
+  twice makes a step), in absolute units or in dBc relative to the highest peak, e.g.
+  `-50:-60, -12.5:-60, -12.5:-25, -6.25:-25, -6.25:0, 6.25:0, 6.25:-25, 12.5:-25, 12.5:-60, 50:-60`.
 
 Measured with an RTL-SDR (R828D, gain 15.7 dB) and ADF Lab at 350 MHz through 20 dB: the noise
 floor drops from −80 dBFS (full band) to −100 dBFS in a 10 kHz span (5.8 Hz RBW); a 100 MHz sweep
