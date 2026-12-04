@@ -124,6 +124,8 @@ pub struct RfaApp {
     pub audio_devices: Vec<String>,
     /// Sample rate to restore when leaving DAB (which forces 2.048 Msps).
     pub rate_before_dab: Option<u32>,
+    /// Sample rate to restore when leaving SA (whose automatic rate changes it).
+    pub rate_before_sa: Option<u32>,
     /// Sample rate and frequency to restore when leaving WIFI/BT (which force 20 Msps).
     pub before_wireless: Option<(u32, u64)>,
     /// WIFI / BT snapshots from the engine
@@ -273,6 +275,7 @@ impl RfaApp {
             rtl_devices: crate::source::rtlsdr::list_devices(),
             audio_devices: crate::audio::output_device_names(),
             rate_before_dab: None,
+            rate_before_sa: None,
             before_wireless: None,
             wifi: None,
             ble: None,
@@ -602,6 +605,14 @@ impl RfaApp {
             self.last_lab = Some(lp);
         }
         if self.s.mode == Mode::Sa {
+            if let Some(r) = self.sa_auto_rate() {
+                if r != self.s.source.sample_rate {
+                    if self.rate_before_sa.is_none() {
+                        self.rate_before_sa = Some(self.s.source.sample_rate);
+                    }
+                    self.s.source.sample_rate = r;
+                }
+            }
             let sp = self.sa_params();
             if force || self.last_sa.as_ref() != Some(&sp) {
                 self.engine.send(Cmd::Analyzer(sp.clone()));
@@ -1001,6 +1012,11 @@ impl RfaApp {
                 self.s.source.frequency = self.s.sa.center;
             }
             self.s.source.low_latency = false;
+            if let Some(r) = self.rate_before_sa.take() {
+                if self.s.source.kind != SourceKind::File {
+                    self.s.source.sample_rate = r;
+                }
+            }
             self.last_src = None;
         }
         self.set_mode_inner(m);

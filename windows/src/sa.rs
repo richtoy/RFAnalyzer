@@ -32,6 +32,8 @@ pub const USABLE: f64 = 0.75;
 const MAX_SWEEP_BINS: usize = 400_000;
 /// Blocks discarded after each retune.
 const SETTLE_BLOCKS: u32 = 2;
+/// Largest FFT used on the undecimated signal before the zoom FFT takes over.
+const DIRECT_FFT_MAX: usize = 65536;
 /// Points in a zero-span trace.
 pub const ZS_POINTS: usize = 1000;
 
@@ -328,12 +330,15 @@ impl Analyzer {
             let lo_off = self.lo_offset(p.span);
             // decimate when the span is small compared with the band: the span then fills
             // 80 % of the decimated band
-            let (chan, out_rate) = if p.span < rate * 0.3 {
-                let out = p.span / 0.8;
-                (Some(Channelizer::new(rate, out, p.span / 2.0 * 1.02)), out)
-            } else {
-                (None, rate)
-            };
+            // decimate only when a full-rate FFT can't reach the RBW: the FFT's cost depends
+            // on the frame rate, the channelizer's on the sample rate (heavy at 20 Msps)
+            let (chan, out_rate) =
+                if p.span < rate * 0.3 && fft_size_for(rate, p.rbw) > DIRECT_FFT_MAX {
+                    let out = p.span / 0.8;
+                    (Some(Channelizer::new(rate, out, p.span / 2.0 * 1.02)), out)
+                } else {
+                    (None, rate)
+                };
             let n = fft_size_for(out_rate, p.rbw);
             self.tune = (p.center - lo_off).round();
             self.info = SaInfo {
@@ -933,5 +938,46 @@ mod tests {
         let on = b.time_trace.as_ref().expect("trace").db[ZS_POINTS / 2];
         assert!((on + 20.0).abs() < 1.5, "on {on}");
         assert!(off < on - 30.0, "off {off} on {on}");
+    }
+}
+
+#[cfg(test)]
+mod bench {
+    use super::*;
+    #[test]
+    #[ignore]
+    fn bench_zoom_20msps() {
+        let rate = 20e6;
+        for span in [20_000.0, 1e6, 10e6, 200e6] {
+            let mut a = Analyzer::new(
+                SaParams {
+                    center: 350e6,
+                    span,
+                    rbw: crate::settings::auto_rbw(span) as f64,
+                    avg: 1,
+                    dc_notch: true,
+                    zs_time: 0.02,
+                    zs_trigger: None,
+                },
+                rate,
+                30,
+            );
+            let blk: Vec<C32> = (0..131072)
+                .map(|i| C32::new((i as f32 * 0.01).cos(), (i as f32 * 0.013).sin()))
+                .collect();
+            let t = std::time::Instant::now();
+            let mut n = 0usize;
+            while n < 20_000_000 {
+                let hw = a.tune;
+                a.process(&blk, hw, rate);
+                n += blk.len();
+            }
+            eprintln!(
+                "span {span}: {} ({}) {:.2} s per s of signal",
+                a.info.method,
+                a.info.fft_size,
+                t.elapsed().as_secs_f64()
+            );
+        }
     }
 }

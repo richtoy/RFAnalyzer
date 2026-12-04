@@ -550,6 +550,8 @@ pub struct SaConfig {
     pub zs_ms: f32,
     pub zs_trigger: bool,
     pub zs_trig_db: f32,
+    /// choose the sample rate from the span (low for narrow spans, the fastest for sweeps)
+    pub auto_rate: bool,
 }
 impl Default for SaConfig {
     fn default() -> Self {
@@ -579,6 +581,7 @@ impl Default for SaConfig {
             zs_ms: 20.0,
             zs_trigger: false,
             zs_trig_db: -40.0,
+            auto_rate: true,
         }
     }
 }

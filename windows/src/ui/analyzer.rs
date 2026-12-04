@@ -106,6 +106,36 @@ impl RfaApp {
         }
     }
 
+    /// Sample rate for the span when the rate is automatic: the lowest whose usable band holds
+    /// the span (less data to process, lower CPU), the fastest stable one for sweeps.
+    pub fn sa_auto_rate(&self) -> Option<u32> {
+        let kind = self.s.source.kind;
+        if !self.s.sa.auto_rate || kind == SourceKind::File {
+            return None;
+        }
+        // the RTL-SDR drops samples above 2.4 Msps on many machines
+        let rates: Vec<u32> = kind
+            .sample_rates()
+            .iter()
+            .copied()
+            .filter(|&r| kind != SourceKind::RtlSdr && kind != SourceKind::RtlTcp || r <= 2_400_000)
+            .collect();
+        let max = *rates.last()?;
+        let span = self.s.sa.span as f64;
+        let need = if span <= 0.0 {
+            3.0 * self.sa_rbw() as f64
+        } else {
+            span / crate::sa::USABLE
+        };
+        Some(
+            rates
+                .iter()
+                .copied()
+                .find(|&r| r as f64 >= need)
+                .unwrap_or(max),
+        )
+    }
+
     /// Gains the calibration depends on, as text.
     fn sa_gain_text(&self) -> String {
         let s = &self.s.source;
