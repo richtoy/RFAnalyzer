@@ -350,6 +350,11 @@ impl SpectrumView {
         let mut actions = Vec::new();
         let full = ui.available_rect_before_wrap();
         let resp = ui.allocate_rect(full, Sense::click_and_drag());
+        // too small to draw (side panels dragged over it): the plot rectangles below would come
+        // out inverted, and f32::clamp panics when min > max
+        if full.width() < AXIS_W + 60.0 || full.height() < 160.0 {
+            return actions;
+        }
         let painter = ui.painter_at(full);
         let dark = ui.visuals().dark_mode;
         let bg = if dark {
