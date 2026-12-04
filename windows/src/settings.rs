@@ -21,6 +21,8 @@ pub enum Mode {
     Dab,
     /// Test-signal analysis: FSK/OOK/ASK/Morse decoder, frequency trace, eye diagram
     Lab,
+    /// Spectrum analyser: centre/span, RBW/VBW, zoom FFT, swept spans, markers, traces
+    Sa,
     /// 2.4 GHz Wi-Fi: 802.11b beacons/probes, OFDM bursts, channel occupancy (HackRF, 20 MS/s)
     Wifi,
     /// Bluetooth Low Energy advertising on channels 37/38/39 (HackRF, 20 MS/s)
@@ -28,7 +30,20 @@ pub enum Mode {
 }
 
 impl Mode {
-    pub const ALL: [Mode; 11] = [Mode::Off, Mode::Am, Mode::Nfm, Mode::Wfm, Mode::Lsb, Mode::Usb, Mode::Cw, Mode::Dab, Mode::Lab, Mode::Wifi, Mode::Bt];
+    pub const ALL: [Mode; 12] = [
+        Mode::Off,
+        Mode::Am,
+        Mode::Nfm,
+        Mode::Wfm,
+        Mode::Lsb,
+        Mode::Usb,
+        Mode::Cw,
+        Mode::Dab,
+        Mode::Lab,
+        Mode::Sa,
+        Mode::Wifi,
+        Mode::Bt,
+    ];
     pub fn name(self) -> &'static str {
         match self {
             Mode::Off => "OFF",
@@ -40,6 +55,7 @@ impl Mode {
             Mode::Cw => "CW",
             Mode::Dab => "DAB+",
             Mode::Lab => "LAB",
+            Mode::Sa => "SA",
             Mode::Wifi => "WIFI",
             Mode::Bt => "BT",
         }
@@ -55,14 +71,21 @@ impl Mode {
             Mode::Cw => "Continuous wave: Morse code",
             Mode::Dab => "DAB/DAB+ digital radio (Band III)",
             Mode::Lab => "Test signals: FSK/OOK/ASK/Morse decoder, frequency trace, eye diagram",
-            Mode::Wifi => "Wi-Fi 2.4 and 5 GHz: networks, devices, channel occupancy, packet timing (HackRF)",
-            Mode::Bt => "Bluetooth LE advertising: devices, names, manufacturers, intervals (HackRF)",
+            Mode::Sa => {
+                "Spectrum analyser: centre/span, RBW/VBW, swept spans, markers, traces, zero span"
+            }
+            Mode::Wifi => {
+                "Wi-Fi 2.4 and 5 GHz: networks, devices, channel occupancy, packet timing (HackRF)"
+            }
+            Mode::Bt => {
+                "Bluetooth LE advertising: devices, names, manufacturers, intervals (HackRF)"
+            }
         }
     }
     /// Demodulator input rate.
     pub fn baseband_rate(self) -> u32 {
         match self {
-            Mode::Off => 48_000,
+            Mode::Off | Mode::Sa => 48_000,
             Mode::Am | Mode::Nfm | Mode::Lsb | Mode::Usb => 96_000,
             Mode::Wfm => 192_000,
             Mode::Cw => 48_000,
@@ -74,6 +97,7 @@ impl Mode {
     pub fn width_range(self) -> (u32, u32) {
         match self {
             Mode::Off => (0, 50_000),
+            Mode::Sa => (0, 0),
             Mode::Am => (3_000, 20_000),
             Mode::Nfm => (5_000, 25_000),
             Mode::Wfm => (30_000, 95_000),
@@ -87,7 +111,7 @@ impl Mode {
     }
     pub fn default_width(self) -> u32 {
         match self {
-            Mode::Off => 0,
+            Mode::Off | Mode::Sa => 0,
             Mode::Am => 10_000,
             Mode::Nfm => 12_500,
             Mode::Wfm => 95_000,
@@ -102,6 +126,7 @@ impl Mode {
     pub fn tune_steps(self) -> &'static [u32] {
         match self {
             Mode::Off => &[1_000, 10_000, 100_000],
+            Mode::Sa => &[1_000, 10_000, 100_000, 1_000_000],
             Mode::Am => &[100, 1_000, 5_000, 9_000, 10_000],
             Mode::Nfm => &[100, 250, 500, 1_000, 6_250, 12_500, 25_000],
             Mode::Wfm => &[10_000, 50_000, 100_000, 200_000],
@@ -116,6 +141,7 @@ impl Mode {
     pub fn default_step(self) -> u32 {
         match self {
             Mode::Off => 10_000,
+            Mode::Sa => 100_000,
             Mode::Am => 1_000,
             Mode::Nfm => 12_500,
             Mode::Wfm => 100_000,
@@ -132,8 +158,10 @@ impl Mode {
     pub fn passband(self, width: u32) -> (f64, f64) {
         let w = width as f64;
         match self {
-            Mode::Off => (0.0, 0.0),
-            Mode::Am | Mode::Nfm | Mode::Wfm | Mode::Dab | Mode::Lab | Mode::Wifi | Mode::Bt => (-w, w),
+            Mode::Off | Mode::Sa => (0.0, 0.0),
+            Mode::Am | Mode::Nfm | Mode::Wfm | Mode::Dab | Mode::Lab | Mode::Wifi | Mode::Bt => {
+                (-w, w)
+            }
             Mode::Lsb => (-w, 0.0),
             Mode::Usb => (0.0, w),
             Mode::Cw => (-w / 2.0, w / 2.0),
@@ -150,7 +178,12 @@ pub enum SourceKind {
 }
 
 impl SourceKind {
-    pub const ALL: [SourceKind; 4] = [SourceKind::RtlSdr, SourceKind::HackRf, SourceKind::RtlTcp, SourceKind::File];
+    pub const ALL: [SourceKind; 4] = [
+        SourceKind::RtlSdr,
+        SourceKind::HackRf,
+        SourceKind::RtlTcp,
+        SourceKind::File,
+    ];
     pub fn name(self) -> &'static str {
         match self {
             SourceKind::RtlSdr => "RTL-SDR",
@@ -161,8 +194,14 @@ impl SourceKind {
     }
     pub fn sample_rates(self) -> &'static [u32] {
         match self {
-            SourceKind::RtlSdr | SourceKind::RtlTcp => &[1_000_000, 1_024_000, 1_400_000, 1_800_000, 2_000_000, 2_048_000, 2_400_000, 2_560_000, 2_880_000, 3_200_000],
-            SourceKind::HackRf => &[2_000_000, 2_048_000, 4_000_000, 6_000_000, 8_000_000, 10_000_000, 12_500_000, 16_000_000, 20_000_000],
+            SourceKind::RtlSdr | SourceKind::RtlTcp => &[
+                1_000_000, 1_024_000, 1_400_000, 1_800_000, 2_000_000, 2_048_000, 2_400_000,
+                2_560_000, 2_880_000, 3_200_000,
+            ],
+            SourceKind::HackRf => &[
+                2_000_000, 2_048_000, 4_000_000, 6_000_000, 8_000_000, 10_000_000, 12_500_000,
+                16_000_000, 20_000_000,
+            ],
             SourceKind::File => &[],
         }
     }
@@ -183,7 +222,12 @@ pub enum FileFormat {
 }
 
 impl FileFormat {
-    pub const ALL: [FileFormat; 4] = [FileFormat::Cu8, FileFormat::Cs8, FileFormat::Cs16, FileFormat::Cf32];
+    pub const ALL: [FileFormat; 4] = [
+        FileFormat::Cu8,
+        FileFormat::Cs8,
+        FileFormat::Cs16,
+        FileFormat::Cf32,
+    ];
     pub fn name(self) -> &'static str {
         match self {
             FileFormat::Cu8 => "8-bit unsigned (RTL-SDR, .cu8)",
@@ -239,6 +283,8 @@ pub struct SourceConfig {
     pub rtl_bias_tee: bool,
     /// 0 off, 1 I, 2 Q
     pub rtl_direct_sampling: u32,
+    /// small USB transfers (8 ms instead of 50 ms) for fast retuning: SA sweeps
+    pub low_latency: bool,
     // HackRF: RF amp on/off (+14 dB), LNA 0-40 dB in 8 dB steps, VGA 0-62 dB in 2 dB steps
     pub hackrf_amp: bool,
     pub hackrf_lna: u32,
@@ -269,6 +315,7 @@ impl Default for SourceConfig {
             rtl_gain: 340,
             rtl_bias_tee: false,
             rtl_direct_sampling: 0,
+            low_latency: false,
             hackrf_amp: true,
             hackrf_lna: 24,
             hackrf_vga: 40,
@@ -377,6 +424,176 @@ pub struct Settings {
     pub lab: LabConfig,
     /// WIFI and BT modes
     pub wireless: WirelessConfig,
+    /// SA mode
+    pub sa: SaConfig,
+}
+
+/// How a trace is updated from new spectra.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TraceMode {
+    Off,
+    /// each new spectrum replaces the trace
+    Clear,
+    MaxHold,
+    MinHold,
+    /// running average (power) of the spectra since the last clear
+    Average,
+    /// frozen: kept as it is
+    View,
+}
+impl TraceMode {
+    pub const ALL: [TraceMode; 6] = [
+        TraceMode::Clear,
+        TraceMode::MaxHold,
+        TraceMode::MinHold,
+        TraceMode::Average,
+        TraceMode::View,
+        TraceMode::Off,
+    ];
+    pub fn name(self) -> &'static str {
+        match self {
+            TraceMode::Off => "Off",
+            TraceMode::Clear => "Clear/write",
+            TraceMode::MaxHold => "Max hold",
+            TraceMode::MinHold => "Min hold",
+            TraceMode::Average => "Average",
+            TraceMode::View => "View (freeze)",
+        }
+    }
+}
+
+/// How the bins under one screen column become one plotted point.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Detector {
+    Peak,
+    Sample,
+    Average,
+    NegPeak,
+}
+impl Detector {
+    pub const ALL: [Detector; 4] = [
+        Detector::Peak,
+        Detector::Sample,
+        Detector::Average,
+        Detector::NegPeak,
+    ];
+    pub fn name(self) -> &'static str {
+        match self {
+            Detector::Peak => "Peak",
+            Detector::Sample => "Sample",
+            Detector::Average => "Average (RMS)",
+            Detector::NegPeak => "Negative peak",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MarkerKind {
+    Normal,
+    /// relative to marker 1
+    Delta,
+    /// noise density, dB/Hz
+    Noise,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SaMarker {
+    pub on: bool,
+    pub freq: f64,
+    pub kind: MarkerKind,
+    /// follow the highest peak on every update
+    pub track: bool,
+}
+impl Default for SaMarker {
+    fn default() -> Self {
+        Self {
+            on: false,
+            freq: 0.0,
+            kind: MarkerKind::Normal,
+            track: false,
+        }
+    }
+}
+
+/// Settings for SA (spectrum analyser) mode.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SaConfig {
+    pub center: u64,
+    /// Hz, 0 = zero span
+    pub span: u64,
+    pub rbw_auto: bool,
+    pub rbw: u32,
+    /// RBW/VBW ratio = spectra averaged per update
+    pub vbw_ratio: u32,
+    pub ref_db: f32,
+    pub db_div: f32,
+    pub detector: Detector,
+    pub traces: [TraceMode; 3],
+    pub dc_notch: bool,
+    /// calibration: dBFS + cal_db = dBm (valid for the gain it was measured at)
+    pub cal_on: bool,
+    pub cal_db: f32,
+    pub cal_gain: String,
+    /// known signal for the calibration: generator level and attenuation in between
+    pub cal_level_dbm: f32,
+    pub cal_atten_db: f32,
+    pub markers: [SaMarker; 4],
+    pub active_marker: usize,
+    pub limit_on: bool,
+    pub limit_db: f32,
+    pub chpow_on: bool,
+    pub chpow_bw: u32,
+    /// adjacent-channel spacing for ACPR, 0 = off
+    pub acp_spacing: u32,
+    /// zero span: trace time (ms), video trigger
+    pub zs_ms: f32,
+    pub zs_trigger: bool,
+    pub zs_trig_db: f32,
+    /// choose the sample rate from the span (low for narrow spans, the fastest for sweeps)
+    pub auto_rate: bool,
+}
+impl Default for SaConfig {
+    fn default() -> Self {
+        Self {
+            center: 0,
+            span: 1_000_000,
+            rbw_auto: true,
+            rbw: 1_000,
+            vbw_ratio: 1,
+            ref_db: -10.0,
+            db_div: 10.0,
+            detector: Detector::Peak,
+            traces: [TraceMode::Clear, TraceMode::Off, TraceMode::Off],
+            dc_notch: true,
+            cal_on: false,
+            cal_db: 0.0,
+            cal_gain: String::new(),
+            cal_level_dbm: -4.0,
+            cal_atten_db: 20.0,
+            markers: Default::default(),
+            active_marker: 0,
+            limit_on: false,
+            limit_db: -40.0,
+            chpow_on: false,
+            chpow_bw: 25_000,
+            acp_spacing: 0,
+            zs_ms: 20.0,
+            zs_trigger: false,
+            zs_trig_db: -40.0,
+            auto_rate: true,
+        }
+    }
+}
+
+/// RBW for a span when RBW is automatic: about span/600, on a 1-3-10 grid.
+pub fn auto_rbw(span: f64) -> u32 {
+    let raw = (span / 600.0).max(1.0);
+    let e = raw.log10().floor();
+    let b = 10f64.powf(e);
+    let m = raw / b;
+    let k = if m >= 3.0 { 3.0 } else { 1.0 };
+    (k * b) as u32
 }
 
 /// Settings for the WIFI and BT modes.
@@ -400,7 +617,17 @@ pub struct WirelessConfig {
 }
 impl Default for WirelessConfig {
     fn default() -> Self {
-        Self { wifi_channel: 6, wifi_band5: false, wifi_channel5: 36, wifi_scan: false, wifi_dwell_ms: 400, threshold_db: 6.0, ble_channel: 37, ble_dwell_ms: 2000, timing_ms: 100 }
+        Self {
+            wifi_channel: 6,
+            wifi_band5: false,
+            wifi_channel5: 36,
+            wifi_scan: false,
+            wifi_dwell_ms: 400,
+            threshold_db: 6.0,
+            ble_channel: 37,
+            ble_dwell_ms: 2000,
+            timing_ms: 100,
+        }
     }
 }
 
@@ -422,7 +649,16 @@ pub struct LabConfig {
 }
 impl Default for LabConfig {
     fn default() -> Self {
-        Self { modulation: Default::default(), baud: 100.0, baud_auto: false, window_s: 0.2, trigger: true, link: false, link_host: "adflab.local".into(), follow: true }
+        Self {
+            modulation: Default::default(),
+            baud: 100.0,
+            baud_auto: false,
+            window_s: 0.2,
+            trigger: true,
+            link: false,
+            link_host: "adflab.local".into(),
+            follow: true,
+        }
     }
 }
 
@@ -457,6 +693,7 @@ impl Default for Settings {
             show_info_panel: true,
             lab: LabConfig::default(),
             wireless: WirelessConfig::default(),
+            sa: SaConfig::default(),
         }
     }
 }
@@ -464,14 +701,21 @@ impl Default for Settings {
 impl Settings {
     pub fn width(&self, mode: Mode) -> u32 {
         let (lo, hi) = mode.width_range();
-        self.widths.get(mode.name()).copied().unwrap_or(mode.default_width()).clamp(lo, hi)
+        self.widths
+            .get(mode.name())
+            .copied()
+            .unwrap_or(mode.default_width())
+            .clamp(lo, hi)
     }
     pub fn set_width(&mut self, mode: Mode, w: u32) {
         let (lo, hi) = mode.width_range();
         self.widths.insert(mode.name().into(), w.clamp(lo, hi));
     }
     pub fn step(&self, mode: Mode) -> u32 {
-        self.steps.get(mode.name()).copied().unwrap_or(mode.default_step())
+        self.steps
+            .get(mode.name())
+            .copied()
+            .unwrap_or(mode.default_step())
     }
     pub fn set_step(&mut self, mode: Mode, s: u32) {
         self.steps.insert(mode.name().into(), s);

@@ -23,9 +23,14 @@ pub fn lowpass_taps(num_taps: usize, sample_rate: f64, cutoff_hz: f64) -> Vec<f3
     for (i, t) in taps.iter_mut().enumerate() {
         let x = i as f64 - m / 2.0; // distance from the centre tap
         // ideal low-pass impulse response sin(2*pi*fc*x)/x (its limit at x = 0 is 2*pi*fc)
-        let sinc = if x == 0.0 { 2.0 * PI * fc } else { (2.0 * PI * fc * x).sin() / x };
+        let sinc = if x == 0.0 {
+            2.0 * PI * fc
+        } else {
+            (2.0 * PI * fc * x).sin() / x
+        };
         // Blackman window, tapers the truncated sinc to suppress side lobes (~74 dB)
-        let w = 0.42 - 0.5 * (2.0 * PI * i as f64 / m).cos() + 0.08 * (4.0 * PI * i as f64 / m).cos();
+        let w =
+            0.42 - 0.5 * (2.0 * PI * i as f64 / m).cos() + 0.08 * (4.0 * PI * i as f64 / m).cos();
         *t = sinc * w;
         sum += *t;
     }
@@ -41,13 +46,24 @@ pub fn taps_for_transition(sample_rate: f64, transition_hz: f64, max_taps: usize
 }
 
 /// Low-pass with the cutoff in the middle of the transition band.
-pub fn design_lowpass(sample_rate: f64, pass_hz: f64, transition_hz: f64, max_taps: usize) -> Vec<f32> {
+pub fn design_lowpass(
+    sample_rate: f64,
+    pass_hz: f64,
+    transition_hz: f64,
+    max_taps: usize,
+) -> Vec<f32> {
     let n = taps_for_transition(sample_rate, transition_hz, max_taps);
     lowpass_taps(n, sample_rate, pass_hz + transition_hz / 2.0)
 }
 
 /// Complex band-pass taps: a low-pass shifted to the centre of [low_hz, high_hz].
-pub fn bandpass_taps_complex(sample_rate: f64, low_hz: f64, high_hz: f64, transition_hz: f64, max_taps: usize) -> Vec<C32> {
+pub fn bandpass_taps_complex(
+    sample_rate: f64,
+    low_hz: f64,
+    high_hz: f64,
+    transition_hz: f64,
+    max_taps: usize,
+) -> Vec<C32> {
     let half_bw = (high_hz - low_hz) / 2.0;
     let center = (high_hz + low_hz) / 2.0;
     let n = taps_for_transition(sample_rate, transition_hz, max_taps);
@@ -84,7 +100,13 @@ impl DecimFirC {
         let n = taps.len();
         // taps reversed so the dot product runs oldest-first
         let taps: Vec<f32> = taps.into_iter().rev().collect();
-        Self { taps, hist: vec![C32::new(0.0, 0.0); 2 * n], pos: 0, phase: 0, decimation: decimation.max(1) }
+        Self {
+            taps,
+            hist: vec![C32::new(0.0, 0.0); 2 * n],
+            pos: 0,
+            phase: 0,
+            decimation: decimation.max(1),
+        }
     }
     pub fn num_taps(&self) -> usize {
         self.taps.len()
@@ -137,7 +159,13 @@ impl DecimFirCC {
     pub fn new(taps: Vec<C32>, decimation: usize) -> Self {
         let n = taps.len();
         let taps: Vec<C32> = taps.into_iter().rev().collect();
-        Self { taps, hist: vec![C32::new(0.0, 0.0); 2 * n], pos: 0, phase: 0, decimation: decimation.max(1) }
+        Self {
+            taps,
+            hist: vec![C32::new(0.0, 0.0); 2 * n],
+            pos: 0,
+            phase: 0,
+            decimation: decimation.max(1),
+        }
     }
     pub fn process(&mut self, input: &[C32], out: &mut Vec<C32>) {
         let n = self.taps.len();
@@ -177,7 +205,14 @@ impl DecimFirR {
     pub fn new(taps: Vec<f32>, decimation: usize) -> Self {
         let n = taps.len();
         let taps: Vec<f32> = taps.into_iter().rev().collect();
-        Self { taps, hist: vec![0.0; 2 * n], pos: 0, phase: 0, decimation: decimation.max(1), output: 0.0 }
+        Self {
+            taps,
+            hist: vec![0.0; 2 * n],
+            pos: 0,
+            phase: 0,
+            decimation: decimation.max(1),
+            output: 0.0,
+        }
     }
     /// Push one sample, returns true when `output` holds a new output sample.
     #[inline]
@@ -235,7 +270,16 @@ impl PushFirC {
     pub fn new(taps: Vec<f32>, decimation: usize) -> Self {
         let n = taps.len();
         let taps: Vec<f32> = taps.into_iter().rev().collect();
-        Self { taps, hre: vec![0.0; 2 * n], him: vec![0.0; 2 * n], pos: 0, phase: 0, decimation, out_re: 0.0, out_im: 0.0 }
+        Self {
+            taps,
+            hre: vec![0.0; 2 * n],
+            him: vec![0.0; 2 * n],
+            pos: 0,
+            phase: 0,
+            decimation,
+            out_re: 0.0,
+            out_im: 0.0,
+        }
     }
     #[inline]
     pub fn push(&mut self, re: f32, im: f32) -> bool {
@@ -281,7 +325,11 @@ pub struct DcBlock {
 }
 impl DcBlock {
     pub fn new(r: f32) -> Self {
-        Self { x1: 0.0, y1: 0.0, r }
+        Self {
+            x1: 0.0,
+            y1: 0.0,
+            r,
+        }
     }
     #[inline]
     pub fn step(&mut self, x: f32) -> f32 {

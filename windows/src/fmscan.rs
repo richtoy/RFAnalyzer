@@ -110,7 +110,13 @@ pub struct FmScanConfig {
 
 impl Default for FmScanConfig {
     fn default() -> Self {
-        Self { start_hz: 87_500_000, end_hz: 108_000_000, step_hz: 100_000, threshold_db: 10.0, max_secs: 10.0 }
+        Self {
+            start_hz: 87_500_000,
+            end_hz: 108_000_000,
+            step_hz: 100_000,
+            threshold_db: 10.0,
+            max_secs: 10.0,
+        }
     }
 }
 
@@ -121,7 +127,11 @@ impl Default for FmScanConfig {
 pub enum FmScanPhase {
     /// Measuring window `window` (index into `FmScan::centers`), tuned at time `t0`;
     /// `frames` = spectrum frames used so far.
-    Survey { window: usize, t0: f64, frames: usize },
+    Survey {
+        window: usize,
+        t0: f64,
+        frames: usize,
+    },
     Verify {
         /// Index into `FmScan::candidates` (which itself indexes `grid`/`levels`).
         index: usize,
@@ -238,8 +248,12 @@ impl Track {
                     .ps_seen
                     .iter()
                     .filter(|(p, secs, eps)| {
-                        let others: Vec<&str> =
-                            self.ps_seen.iter().filter(|(q, s, e)| q != p && (*s >= *secs || *e >= *eps)).map(|(q, _, _)| q.as_str()).collect();
+                        let others: Vec<&str> = self
+                            .ps_seen
+                            .iter()
+                            .filter(|(q, s, e)| q != p && (*s >= *secs || *e >= *eps))
+                            .map(|(q, _, _)| q.as_str())
+                            .collect();
                         !is_mixed_page(p, &others)
                     })
                     .collect();
@@ -247,25 +261,37 @@ impl Track {
                 //    for at least 30 % of the longest page's time (a short page such as
                 //    "KLASSIEK" after a long "NPO" survives because it recurs every cycle).
                 let best = unmixed.iter().map(|x| x.1).fold(0.0, f64::max);
-                let kept: Vec<&(String, f64, u32)> = unmixed.into_iter().filter(|(_, secs, eps)| *secs >= 0.3 * best || *eps >= 2).collect();
+                let kept: Vec<&(String, f64, u32)> = unmixed
+                    .into_iter()
+                    .filter(|(_, secs, eps)| *secs >= 0.3 * best || *eps >= 2)
+                    .collect();
                 // 3. Of pages within 2 characters of each other (a corrupted copy), keep the
                 //    better one: plain ASCII beats a page with odd characters ("RADIO å@"),
                 //    then the one seen longer. Exact ties keep both.
                 let plain = |p: &str| p.chars().all(|c| (' '..='~').contains(&c));
-                let better = |q: &(String, f64, u32), p: &(String, f64, u32)| match (plain(&q.0), plain(&p.0)) {
+                let better = |q: &(String, f64, u32), p: &(String, f64, u32)| match (
+                    plain(&q.0),
+                    plain(&p.0),
+                ) {
                     (true, false) => true,
                     (false, true) => false,
                     _ => q.1 > p.1,
                 };
                 let mut pages: Vec<(&str, f64)> = kept
                     .iter()
-                    .filter(|p| !kept.iter().any(|q| q.0 != p.0 && ps_distance(&p.0, &q.0) <= 2 && better(q, p)))
+                    .filter(|p| {
+                        !kept
+                            .iter()
+                            .any(|q| q.0 != p.0 && ps_distance(&p.0, &q.0) <= 2 && better(q, p))
+                    })
                     .map(|x| (x.0.trim(), x.1))
                     .collect();
                 // The pages repeat in a cycle, and the scan can start anywhere in it. Start the
                 // name at the page shown longest, which is usually the station brand ("NPO" in
                 // "NPO KLASSIEK", not "KLASSIEK NPO").
-                if let Some(i) = (0..pages.len()).max_by(|&a, &b| pages[a].1.partial_cmp(&pages[b].1).unwrap()) {
+                if let Some(i) =
+                    (0..pages.len()).max_by(|&a, &b| pages[a].1.partial_cmp(&pages[b].1).unwrap())
+                {
                     pages.rotate_left(i);
                 }
                 let pages: Vec<&str> = pages.into_iter().map(|x| x.0).collect();
@@ -277,7 +303,11 @@ impl Track {
                 if !pages.is_empty() && joined.chars().count() <= 24 {
                     joined
                 } else {
-                    self.ps_seen.iter().max_by(|a, b| a.1.partial_cmp(&b.1).unwrap()).map(|x| x.0.trim().to_string()).unwrap_or_default()
+                    self.ps_seen
+                        .iter()
+                        .max_by(|a, b| a.1.partial_cmp(&b.1).unwrap())
+                        .map(|x| x.0.trim().to_string())
+                        .unwrap_or_default()
                 }
             }
         }
@@ -301,13 +331,22 @@ fn is_mixed_page(p: &str, others: &[&str]) -> bool {
     let pad = |s: &str| -> Vec<char> { s.chars().chain(std::iter::repeat(' ')).take(8).collect() };
     let pc = pad(p);
     let oc: Vec<Vec<char>> = others.iter().map(|o| pad(o)).collect();
-    !oc.is_empty() && !oc.iter().any(|o| *o == pc) && (0..4).all(|i| oc.iter().any(|o| o[2 * i..2 * i + 2] == pc[2 * i..2 * i + 2]))
+    !oc.is_empty()
+        && !oc.iter().any(|o| *o == pc)
+        && (0..4).all(|i| {
+            oc.iter()
+                .any(|o| o[2 * i..2 * i + 2] == pc[2 * i..2 * i + 2])
+        })
 }
 
 /// Number of character positions (of the 8) where two PS values differ.
 fn ps_distance(a: &str, b: &str) -> usize {
     let pad = |s: &str| -> Vec<char> { s.chars().chain(std::iter::repeat(' ')).take(8).collect() };
-    pad(a).iter().zip(pad(b).iter()).filter(|(x, y)| x != y).count()
+    pad(a)
+        .iter()
+        .zip(pad(b).iter())
+        .filter(|(x, y)| x != y)
+        .count()
 }
 
 /// A scan in progress (lives in `RfaApp::fm_scan` while running).
@@ -347,7 +386,14 @@ pub struct FmScanStatus {
 
 /// Mean power (dB) in +-50 kHz around `f` in a spectrum frame, or None if `f` is outside the usable
 /// part of the frame (band edges, or the DC spike at the centre for live sources).
-pub fn level_at(db: &[f32], center: f64, rate: f64, f: f64, dc_excl: f64, edge: f64) -> Option<f32> {
+pub fn level_at(
+    db: &[f32],
+    center: f64,
+    rate: f64,
+    f: f64,
+    dc_excl: f64,
+    edge: f64,
+) -> Option<f32> {
     let off = f - center;
     if off.abs() < dc_excl || off.abs() > edge {
         return None;
@@ -362,7 +408,11 @@ pub fn level_at(db: &[f32], center: f64, rate: f64, f: f64, dc_excl: f64, edge: 
         return None;
     }
     // average in linear power, then back to dB
-    let p: f64 = db[a..=b].iter().map(|&d| 10f64.powf(d as f64 / 10.0)).sum::<f64>() / (b - a + 1) as f64;
+    let p: f64 = db[a..=b]
+        .iter()
+        .map(|&d| 10f64.powf(d as f64 / 10.0))
+        .sum::<f64>()
+        / (b - a + 1) as f64;
     Some((10.0 * p.max(1e-20).log10()) as f32)
 }
 
@@ -382,7 +432,11 @@ pub fn pick_candidates(levels: &[f32], threshold_db: f32) -> (f32, Vec<usize>) {
         if !l.is_finite() || l < floor + threshold_db {
             continue;
         }
-        let left = if i > 0 { levels[i - 1] } else { f32::NEG_INFINITY };
+        let left = if i > 0 {
+            levels[i - 1]
+        } else {
+            f32::NEG_INFINITY
+        };
         let right = levels.get(i + 1).copied().unwrap_or(f32::NEG_INFINITY);
         // `>=` on the left, `>` on the right: of a flat top only the last channel is kept
         if l >= left && l > right {
@@ -399,7 +453,13 @@ impl RfaApp {
         if self.scan.is_some() {
             self.stop_scan();
         }
-        let prev = (self.s.mode, self.s.channel_freq, self.s.source.frequency, self.s.muted, self.s.rds_enabled);
+        let prev = (
+            self.s.mode,
+            self.s.channel_freq,
+            self.s.source.frequency,
+            self.s.muted,
+            self.s.rds_enabled,
+        );
         if self.s.mode != Mode::Wfm {
             self.set_mode(Mode::Wfm);
         }
@@ -411,7 +471,10 @@ impl RfaApp {
         let cfg = self.s.fm_scan.clone();
         let step = cfg.step_hz.max(10_000);
         // infinite counter mapped to frequencies, cut off at the band end
-        let grid: Vec<u64> = (0..).map(|i| cfg.start_hz + i * step).take_while(|&f| f <= cfg.end_hz).collect();
+        let grid: Vec<u64> = (0..)
+            .map(|i| cfg.start_hz + i * step)
+            .take_while(|&f| f <= cfg.end_hz)
+            .collect();
         let rate = self.s.source.sample_rate as f64;
         let centers = if self.s.source.kind == SourceKind::File {
             vec![self.s.source.frequency]
@@ -428,7 +491,11 @@ impl RfaApp {
             }
             v
         };
-        self.fm_scan_status = FmScanStatus { running: true, stage: "Surveying the band".into(), ..Default::default() };
+        self.fm_scan_status = FmScanStatus {
+            running: true,
+            stage: "Surveying the band".into(),
+            ..Default::default()
+        };
         let levels = vec![f32::NEG_INFINITY; grid.len()];
         fm_log(&format!(
             "=== FM scan {:.1}-{:.1} MHz, step {} kHz, source {:?} at {} sps, {} windows",
@@ -449,7 +516,11 @@ impl RfaApp {
             rate,
             floor_db: 0.0,
             candidates: Vec::new(),
-            phase: FmScanPhase::Survey { window: 0, t0: now, frames: 0 },
+            phase: FmScanPhase::Survey {
+                window: 0,
+                t0: now,
+                frames: 0,
+            },
             found: Vec::new(),
             prev,
             started: now,
@@ -462,7 +533,9 @@ impl RfaApp {
     pub fn stop_fm_scan(&mut self, finished: bool) {
         // take() moves the scan out of self, so the borrow checker lets us call other
         // &mut self methods below while using `sc`
-        let Some(sc) = self.fm_scan.take() else { return };
+        let Some(sc) = self.fm_scan.take() else {
+            return;
+        };
         let (mode, ch, src, muted, rds) = sc.prev;
         self.s.muted = muted;
         self.s.rds_enabled = rds || finished;
@@ -470,20 +543,33 @@ impl RfaApp {
             let mut found = sc.found;
             mark_same_pi(&mut found);
             for p in found.iter().filter(|p| p.same_pi_as.is_some()) {
-                let line = format!("{:.1} MHz carries the PI of {:.1} MHz ({}): likely another transmitter of it", p.freq as f64 / 1e6, p.same_pi_as.unwrap() as f64 / 1e6, p.ps);
+                let line = format!(
+                    "{:.1} MHz carries the PI of {:.1} MHz ({}): likely another transmitter of it",
+                    p.freq as f64 / 1e6,
+                    p.same_pi_as.unwrap() as f64 / 1e6,
+                    p.ps
+                );
                 fm_log(&line);
                 self.fm_scan_status.log.push(line);
             }
             // keep the names the user gave stations that were found again
             for f in found.iter_mut() {
-                if let Some(old) = self.s.fm_presets.iter().find(|p| p.freq == f.freq && !p.name.is_empty()) {
+                if let Some(old) = self
+                    .s
+                    .fm_presets
+                    .iter()
+                    .find(|p| p.freq == f.freq && !p.name.is_empty())
+                {
                     f.name = old.name.clone();
                 }
             }
             let n = found.len();
             let n_rds = found.iter().filter(|p| p.rds).count();
             self.s.fm_presets = found;
-            let msg = format!("FM scan finished: {n} stations, {n_rds} with RDS ({:.0} s)", self.now() - sc.started);
+            let msg = format!(
+                "FM scan finished: {n} stations, {n_rds} with RDS ({:.0} s)",
+                self.now() - sc.started
+            );
             fm_log(&format!("=== {msg}"));
             self.fm_scan_status.log.push(msg.clone());
             self.toast(msg);
@@ -522,14 +608,27 @@ impl RfaApp {
         let now = self.now();
         // only during the survey; `let ... else` exits for any other phase. `window`, `t0` and
         // `count` are &mut references into the enum variant.
-        let Some(sc) = self.fm_scan.as_mut() else { return };
-        let FmScanPhase::Survey { window, t0, frames: count } = &mut sc.phase else { return };
+        let Some(sc) = self.fm_scan.as_mut() else {
+            return;
+        };
+        let FmScanPhase::Survey {
+            window,
+            t0,
+            frames: count,
+        } = &mut sc.phase
+        else {
+            return;
+        };
         // give the hardware time to retune and the spectrum averaging time to settle
         if now - *t0 < 0.35 {
             return;
         }
         let c = sc.centers[*window] as f64;
-        let (dc, edge) = if file { (0.0, 0.45 * sc.rate) } else { (SURVEY_DC * sc.rate, SURVEY_EDGE * sc.rate) };
+        let (dc, edge) = if file {
+            (0.0, 0.45 * sc.rate)
+        } else {
+            (SURVEY_DC * sc.rate, SURVEY_EDGE * sc.rate)
+        };
         for fr in frames {
             // ignore frames still from the previous window (or another rate)
             if (fr.center - c).abs() > 500.0 || (fr.rate - sc.rate).abs() > 1.0 {
@@ -552,7 +651,9 @@ impl RfaApp {
         let now = self.now();
         // "take / put back": move the scan out of self so fm_scan_advance can borrow both
         // `self` (for status, tuning) and `sc` mutably at the same time
-        let Some(mut sc) = self.fm_scan.take() else { return };
+        let Some(mut sc) = self.fm_scan.take() else {
+            return;
+        };
         let finished = self.fm_scan_advance(&mut sc, now);
         self.fm_scan = Some(sc);
         if finished {
@@ -571,7 +672,11 @@ impl RfaApp {
                 }
                 let next = *window + 1;
                 if next < sc.centers.len() {
-                    sc.phase = FmScanPhase::Survey { window: next, t0: now, frames: 0 };
+                    sc.phase = FmScanPhase::Survey {
+                        window: next,
+                        t0: now,
+                        frames: 0,
+                    };
                     self.fm_scan_status.progress = 0.3 * next as f32 / sc.centers.len() as f32;
                     self.fm_tune_window(sc.centers[next], sc.rate);
                     return false;
@@ -584,20 +689,48 @@ impl RfaApp {
                     floor,
                     sc.candidates.len(),
                     sc.cfg.threshold_db,
-                    sc.candidates.iter().map(|&i| format!("{:.1}", sc.grid[i] as f64 / 1e6)).collect::<Vec<_>>().join(" ")
+                    sc.candidates
+                        .iter()
+                        .map(|&i| format!("{:.1}", sc.grid[i] as f64 / 1e6))
+                        .collect::<Vec<_>>()
+                        .join(" ")
                 );
                 fm_log(&msg);
                 self.fm_scan_status.log.push(msg);
                 if sc.candidates.is_empty() {
                     return true;
                 }
-                sc.phase = FmScanPhase::Verify { index: 0, t0: now, pilot_seen: 0, rds_seen: false, ps_at: None, level_sum: 0.0, level_n: 0, tr: Track::default(), freq: 0, alts: None, base: None };
+                sc.phase = FmScanPhase::Verify {
+                    index: 0,
+                    t0: now,
+                    pilot_seen: 0,
+                    rds_seen: false,
+                    ps_at: None,
+                    level_sum: 0.0,
+                    level_n: 0,
+                    tr: Track::default(),
+                    freq: 0,
+                    alts: None,
+                    base: None,
+                };
                 let f = sc.grid[sc.candidates[0]];
                 self.fm_scan_status.stage = format!("Checking {:.1} MHz", f as f64 / 1e6);
                 self.set_channel(f);
                 false
             }
-            FmScanPhase::Verify { index, t0, pilot_seen, rds_seen, ps_at, level_sum, level_n, tr, freq, alts, base } => {
+            FmScanPhase::Verify {
+                index,
+                t0,
+                pilot_seen,
+                rds_seen,
+                ps_at,
+                level_sum,
+                level_n,
+                tr,
+                freq,
+                alts,
+                base,
+            } => {
                 let t = now - *t0;
                 if t < 0.8 {
                     return false; // let the engine retune and drop the previous station's RDS
@@ -617,7 +750,10 @@ impl RfaApp {
                     tr.blocks0 = Some((st.blocks_ok, st.blocks_corrected, st.blocks_failed));
                 }
                 // PS untrimmed (Track compares segment positions), RT trimmed
-                let (ps_now, rt_now) = r.as_ref().map(|r| (r.ps.clone(), r.rt.trim().to_string())).unwrap_or_default();
+                let (ps_now, rt_now) = r
+                    .as_ref()
+                    .map(|r| (r.ps.clone(), r.rt.trim().to_string()))
+                    .unwrap_or_default();
                 if tr.observe(t, &ps_now, &rt_now) && ps_at.is_none() {
                     *ps_at = Some(t);
                 }
@@ -639,12 +775,22 @@ impl RfaApp {
                 };
                 // finished with this frequency when: no RDS within the no-RDS wait, or 4.5 s
                 // after the first stable PS (time for RT, AF, ECC...), or the hard maximum
-                let done = (!*rds_seen && t >= no_rds_wait.min(max)) || ps_at.map(|p| t >= p + 4.5).unwrap_or(false) || t >= max;
+                let done = (!*rds_seen && t >= no_rds_wait.min(max))
+                    || ps_at.map(|p| t >= p + 4.5).unwrap_or(false)
+                    || t >= max;
                 if !done {
                     return false;
                 }
-                let f = if *freq != 0 { *freq } else { sc.grid[sc.candidates[*index]] };
-                let level = if *level_n > 0 { (*level_sum / *level_n as f64) as f32 } else { sc.levels[sc.candidates[*index]] };
+                let f = if *freq != 0 {
+                    *freq
+                } else {
+                    sc.grid[sc.candidates[*index]]
+                };
+                let level = if *level_n > 0 {
+                    (*level_sum / *level_n as f64) as f32
+                } else {
+                    sc.levels[sc.candidates[*index]]
+                };
                 let survey_level = sc.levels[sc.candidates[*index]];
                 let mut p = FmPreset {
                     freq: f,
@@ -681,9 +827,14 @@ impl RfaApp {
                     let st = &self.rds_stats;
                     p.bler = Some(match tr.blocks0 {
                         Some((o, c, f)) => {
-                            let ok = st.blocks_ok.saturating_sub(o) + st.blocks_corrected.saturating_sub(c);
+                            let ok = st.blocks_ok.saturating_sub(o)
+                                + st.blocks_corrected.saturating_sub(c);
                             let bad = st.blocks_failed.saturating_sub(f);
-                            if ok + bad > 0 { bad as f32 / (ok + bad) as f32 } else { st.bler }
+                            if ok + bad > 0 {
+                                bad as f32 / (ok + bad) as f32
+                            } else {
+                                st.bler
+                            }
                         }
                         None => st.bler,
                     });
@@ -698,14 +849,29 @@ impl RfaApp {
                     let k = sc.candidates[*index];
                     // not a frequency that is a candidate itself or already in the list (94.0 and
                     // 94.2 both moved to 94.1 once, listing it twice)
-                    let taken: Vec<u64> = sc.candidates.iter().map(|&i| sc.grid[i]).chain(sc.found.iter().map(|p| p.freq)).collect();
-                    let lvl = |j: Option<usize>| j.and_then(|j| sc.levels.get(j).copied()).unwrap_or(f32::NEG_INFINITY);
-                    let (below, above) = (k.checked_sub(1), Some(k + 1).filter(|&j| j < sc.grid.len()));
-                    let side = if lvl(above) >= lvl(below) { above } else { below };
+                    let taken: Vec<u64> = sc
+                        .candidates
+                        .iter()
+                        .map(|&i| sc.grid[i])
+                        .chain(sc.found.iter().map(|p| p.freq))
+                        .collect();
+                    let lvl = |j: Option<usize>| {
+                        j.and_then(|j| sc.levels.get(j).copied())
+                            .unwrap_or(f32::NEG_INFINITY)
+                    };
+                    let (below, above) =
+                        (k.checked_sub(1), Some(k + 1).filter(|&j| j < sc.grid.len()));
+                    let side = if lvl(above) >= lvl(below) {
+                        above
+                    } else {
+                        below
+                    };
                     let v: Vec<u64> = side
                         .map(|j| sc.grid[j])
                         .into_iter()
-                        .filter(|g| *g >= sc.cfg.start_hz && *g <= sc.cfg.end_hz && !taken.contains(g))
+                        .filter(|g| {
+                            *g >= sc.cfg.start_hz && *g <= sc.cfg.end_hz && !taken.contains(g)
+                        })
                         .collect();
                     if !v.is_empty() {
                         *base = Some(Box::new(p.clone()));
@@ -719,14 +885,24 @@ impl RfaApp {
                 if !p.rds || base.is_some() {
                     if p.rds {
                         // a neighbour carries the RDS: keep that one instead of the candidate
-                        let line = format!("{:.1} MHz showed no RDS; found it on {:.1} MHz", sc.grid[sc.candidates[*index]] as f64 / 1e6, f as f64 / 1e6);
+                        let line = format!(
+                            "{:.1} MHz showed no RDS; found it on {:.1} MHz",
+                            sc.grid[sc.candidates[*index]] as f64 / 1e6,
+                            f as f64 / 1e6
+                        );
                         fm_log(&line);
                         self.fm_scan_status.log.push(line);
                         *base = None;
                         *alts = Some(Vec::new());
                     }
                     // pop the next neighbour, if any, and reset the per-frequency state
-                    if let Some(next_alt) = alts.as_mut().and_then(|v| if v.is_empty() { None } else { Some(v.remove(0)) }) {
+                    if let Some(next_alt) = alts.as_mut().and_then(|v| {
+                        if v.is_empty() {
+                            None
+                        } else {
+                            Some(v.remove(0))
+                        }
+                    }) {
                         *t0 = now;
                         *pilot_seen = 0;
                         *rds_seen = false;
@@ -735,7 +911,11 @@ impl RfaApp {
                         *level_n = 0;
                         *tr = Track::default();
                         *freq = next_alt;
-                        self.fm_scan_status.stage = format!("Trying {:.1} MHz next to {:.1}", next_alt as f64 / 1e6, sc.grid[sc.candidates[*index]] as f64 / 1e6);
+                        self.fm_scan_status.stage = format!(
+                            "Trying {:.1} MHz next to {:.1}",
+                            next_alt as f64 / 1e6,
+                            sc.grid[sc.candidates[*index]] as f64 / 1e6
+                        );
                         self.set_channel(next_alt);
                         return false;
                     }
@@ -751,14 +931,23 @@ impl RfaApp {
                     "{:6.1} MHz  {:8}  PI {:4}  {}  {}  level {:.1} dB  SNR {:.1} dB  {}{}{}",
                     f as f64 / 1e6,
                     if p.ps.is_empty() { "-" } else { &p.ps },
-                    p.pi.map(|x| format!("{x:04X}")).unwrap_or_else(|| "-".into()),
+                    p.pi.map(|x| format!("{x:04X}"))
+                        .unwrap_or_else(|| "-".into()),
                     if p.stereo { "stereo" } else { "mono  " },
-                    if p.rds { format!("RDS BLER {:.0}%", p.bler.unwrap_or(1.0) * 100.0) } else { "no RDS".into() },
+                    if p.rds {
+                        format!("RDS BLER {:.0}%", p.bler.unwrap_or(1.0) * 100.0)
+                    } else {
+                        "no RDS".into()
+                    },
                     p.level_db,
                     p.snr_db,
                     p.pty.map(|x| format!("PTY {x} ")).unwrap_or_default(),
                     if p.tp { "TP " } else { "" },
-                    if p.rt.is_empty() { String::new() } else { format!("RT \"{}\"", p.rt) },
+                    if p.rt.is_empty() {
+                        String::new()
+                    } else {
+                        format!("RT \"{}\"", p.rt)
+                    },
                 );
                 fm_log(&line);
                 self.fm_scan_status.log.push(line);
@@ -769,9 +958,26 @@ impl RfaApp {
                 if next >= sc.candidates.len() {
                     return true;
                 }
-                sc.phase = FmScanPhase::Verify { index: next, t0: now, pilot_seen: 0, rds_seen: false, ps_at: None, level_sum: 0.0, level_n: 0, tr: Track::default(), freq: 0, alts: None, base: None };
+                sc.phase = FmScanPhase::Verify {
+                    index: next,
+                    t0: now,
+                    pilot_seen: 0,
+                    rds_seen: false,
+                    ps_at: None,
+                    level_sum: 0.0,
+                    level_n: 0,
+                    tr: Track::default(),
+                    freq: 0,
+                    alts: None,
+                    base: None,
+                };
                 let f = sc.grid[sc.candidates[next]];
-                self.fm_scan_status.stage = format!("Checking {:.1} MHz ({} of {})", f as f64 / 1e6, next + 1, sc.candidates.len());
+                self.fm_scan_status.stage = format!(
+                    "Checking {:.1} MHz ({} of {})",
+                    f as f64 / 1e6,
+                    next + 1,
+                    sc.candidates.len()
+                );
                 self.set_channel(f);
                 false
             }
@@ -799,7 +1005,10 @@ pub fn mark_same_pi(found: &mut [FmPreset]) {
     // We need to read all presets while modifying each one. Rust won't allow an immutable
     // and a mutable borrow of `found` at once, so first copy the few fields we compare
     // (freq, PI, level, PS) into a separate Vec and search that instead.
-    let snapshot: Vec<(u64, Option<u16>, f32, String)> = found.iter().map(|p| (p.freq, p.pi, p.level_db, p.ps.clone())).collect();
+    let snapshot: Vec<(u64, Option<u16>, f32, String)> = found
+        .iter()
+        .map(|p| (p.freq, p.pi, p.level_db, p.ps.clone()))
+        .collect();
     for p in found.iter_mut() {
         let Some(pi) = p.pi else { continue };
         // the strongest *other* preset with the same PI that is stronger than this one
@@ -818,7 +1027,9 @@ pub fn mark_same_pi(found: &mut [FmPreset]) {
 
 /// Presets as CSV (one row per station).
 pub fn presets_csv(list: &[FmPreset]) -> String {
-    let mut s = String::from("freq_mhz,name,ps,same_pi_as_mhz,pi,pty,stereo,rds,tp,ta,country,ecc,level_db,snr_db,bler_pct,groups_per_s,af_mhz,rt,ptyn,long_ps,rtplus,eon,tmc,clock,oda,scanned\n");
+    let mut s = String::from(
+        "freq_mhz,name,ps,same_pi_as_mhz,pi,pty,stereo,rds,tp,ta,country,ecc,level_db,snr_db,bler_pct,groups_per_s,af_mhz,rt,ptyn,long_ps,rtplus,eon,tmc,clock,oda,scanned\n",
+    );
     // CSV quoting: wrap in quotes and double any embedded quote
     let q = |x: &str| format!("\"{}\"", x.replace('"', "\"\""));
     for p in list {
@@ -857,8 +1068,14 @@ pub fn presets_csv(list: &[FmPreset]) -> String {
 
 fn fm_log(line: &str) {
     use std::io::Write;
-    let Some(dir) = crate::config_dir() else { return };
-    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("fm_scan_log.txt")) {
+    let Some(dir) = crate::config_dir() else {
+        return;
+    };
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join("fm_scan_log.txt"))
+    {
         let _ = writeln!(f, "{} {}", chrono::Local::now().format("%H:%M:%S"), line);
     }
 }
@@ -888,8 +1105,16 @@ mod tests {
         // pages "NPO" and "PASSIEK" alternate every 2 s, with a mixed frame in between
         for i in 0..200 {
             t = i as f64 * 0.05;
-            let ps = if (t as i32 / 2) % 2 == 0 { "NPO" } else { "PASSIEK" };
-            let ps = if (t % 2.0) < 0.1 && t > 1.0 { "NPO   EK" } else { ps };
+            let ps = if (t as i32 / 2) % 2 == 0 {
+                "NPO"
+            } else {
+                "PASSIEK"
+            };
+            let ps = if (t % 2.0) < 0.1 && t > 1.0 {
+                "NPO   EK"
+            } else {
+                ps
+            };
             tr.observe(t, ps, "");
         }
         assert_eq!(tr.name(), "NPO PASSIEK");
@@ -916,8 +1141,19 @@ mod tests {
     #[test]
     fn same_pi_marks_weaker() {
         let mut v = vec![
-            FmPreset { freq: 105_300_000, pi: Some(0x8201), level_db: 1.0, ps: "NPO R1".into(), ..Default::default() },
-            FmPreset { freq: 106_700_000, pi: Some(0x8201), level_db: -14.0, ..Default::default() },
+            FmPreset {
+                freq: 105_300_000,
+                pi: Some(0x8201),
+                level_db: 1.0,
+                ps: "NPO R1".into(),
+                ..Default::default()
+            },
+            FmPreset {
+                freq: 106_700_000,
+                pi: Some(0x8201),
+                level_db: -14.0,
+                ..Default::default()
+            },
         ];
         mark_same_pi(&mut v);
         assert_eq!(v[0].same_pi_as, None);
@@ -931,7 +1167,13 @@ mod tests {
         // "NPO R1" and "RADIO 1" alternate every 3 s; "RADIR1" shows once for 1.2 s
         for i in 0..300 {
             let t = i as f64 * 0.05;
-            let ps = if (5.0..6.2).contains(&t) { "RADIR1" } else if (t as i32 / 3) % 2 == 0 { "NPO R1" } else { "RADIO 1" };
+            let ps = if (5.0..6.2).contains(&t) {
+                "RADIR1"
+            } else if (t as i32 / 3) % 2 == 0 {
+                "NPO R1"
+            } else {
+                "RADIO 1"
+            };
             tr.observe(t, ps, "");
         }
         assert_eq!(tr.name(), "NPO R1 RADIO 1");
@@ -961,7 +1203,11 @@ mod tests {
         for i in 0..400 {
             let t = i as f64 * 0.05;
             // starts mid-cycle on KLASSIEK, the name still starts with NPO
-            let ps = if (t + 5.0) % 6.6 < 5.0 { "NPO     " } else { "KLASSIEK" };
+            let ps = if (t + 5.0) % 6.6 < 5.0 {
+                "NPO     "
+            } else {
+                "KLASSIEK"
+            };
             tr.observe(t, ps, "");
         }
         assert_eq!(tr.name(), "NPO KLASSIEK");

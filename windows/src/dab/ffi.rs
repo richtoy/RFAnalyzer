@@ -26,8 +26,19 @@ mod sys {
         pub fn rfa_dab_free(p: *mut c_void);
         pub fn rfa_dab_poll_audio(h: *mut c_void, out: *mut i16, cap: c_int) -> c_int;
         pub fn rfa_dab_audio_rate(h: *mut c_void) -> c_int;
-        pub fn rfa_dab_take_slide(h: *mut c_void, data: *mut *mut u8, size: *mut c_int, typ: *mut c_int, name: *mut c_char, name_cap: c_int) -> c_int;
-        pub fn rfa_dab_poll_constellation(h: *mut c_void, out: *mut f32, max_points: c_int) -> c_int;
+        pub fn rfa_dab_take_slide(
+            h: *mut c_void,
+            data: *mut *mut u8,
+            size: *mut c_int,
+            typ: *mut c_int,
+            name: *mut c_char,
+            name_cap: c_int,
+        ) -> c_int;
+        pub fn rfa_dab_poll_constellation(
+            h: *mut c_void,
+            out: *mut f32,
+            max_points: c_int,
+        ) -> c_int;
         pub fn rfa_dab_dropped(h: *mut c_void) -> u32;
     }
 }
@@ -46,7 +57,11 @@ unsafe impl Send for Native {}
 impl Native {
     pub fn create() -> Option<Native> {
         let h = unsafe { sys::rfa_dab_create() };
-        if h.is_null() { None } else { Some(Native { h }) }
+        if h.is_null() {
+            None
+        } else {
+            Some(Native { h })
+        }
     }
     pub fn start(&self) {
         unsafe { sys::rfa_dab_start(self.h) }
@@ -79,7 +94,9 @@ impl Native {
     }
     /// Fills `out` with interleaved stereo PCM; returns the number of i16 values written.
     pub fn poll_audio(&self, out: &mut [i16]) -> usize {
-        unsafe { sys::rfa_dab_poll_audio(self.h, out.as_mut_ptr(), out.len() as i32).max(0) as usize }
+        unsafe {
+            sys::rfa_dab_poll_audio(self.h, out.as_mut_ptr(), out.len() as i32).max(0) as usize
+        }
     }
     pub fn audio_rate(&self) -> i32 {
         unsafe { sys::rfa_dab_audio_rate(self.h) }
@@ -92,19 +109,30 @@ impl Native {
             let mut size = 0;
             let mut typ = 0;
             let mut name = [0 as std::ffi::c_char; 256];
-            if sys::rfa_dab_take_slide(self.h, &mut data, &mut size, &mut typ, name.as_mut_ptr(), 256) == 0 {
+            if sys::rfa_dab_take_slide(
+                self.h,
+                &mut data,
+                &mut size,
+                &mut typ,
+                name.as_mut_ptr(),
+                256,
+            ) == 0
+            {
                 return None;
             }
             let v = std::slice::from_raw_parts(data, size.max(0) as usize).to_vec();
             sys::rfa_dab_free(data as *mut _);
-            let n = std::ffi::CStr::from_ptr(name.as_ptr()).to_string_lossy().into_owned();
+            let n = std::ffi::CStr::from_ptr(name.as_ptr())
+                .to_string_lossy()
+                .into_owned();
             Some((v, n, typ))
         }
     }
     /// Up to `max` recent constellation points; C writes them as x0,y0,x1,y1,... into `buf`.
     pub fn poll_constellation(&self, max: usize) -> Vec<[f32; 2]> {
         let mut buf = vec![0f32; max * 2];
-        let k = unsafe { sys::rfa_dab_poll_constellation(self.h, buf.as_mut_ptr(), max as i32) }.max(0) as usize;
+        let k = unsafe { sys::rfa_dab_poll_constellation(self.h, buf.as_mut_ptr(), max as i32) }
+            .max(0) as usize;
         buf.chunks_exact(2).take(k).map(|c| [c[0], c[1]]).collect()
     }
     pub fn dropped(&self) -> u32 {

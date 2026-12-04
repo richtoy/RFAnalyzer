@@ -91,7 +91,11 @@ impl BleReceiver {
         let m = (FIR_TAPS - 1) as f64 / 2.0;
         for (i, t) in taps.iter_mut().enumerate() {
             let x = i as f64 - m;
-            let sinc = if x == 0.0 { 2.0 * fc } else { (std::f64::consts::TAU * fc * x).sin() / (std::f64::consts::PI * x) };
+            let sinc = if x == 0.0 {
+                2.0 * fc
+            } else {
+                (std::f64::consts::TAU * fc * x).sin() / (std::f64::consts::PI * x)
+            };
             let w = 0.54 - 0.46 * (std::f64::consts::TAU * i as f64 / (FIR_TAPS - 1) as f64).cos();
             *t = (sinc * w) as f32;
         }
@@ -161,10 +165,13 @@ impl BleReceiver {
             if aa_err <= 1 && pre_err <= 2 {
                 // the same packet also lines up at the neighbouring sample phases: try the
                 // clearest eye first, the others only if its CRC fails, and report it once
-                let mut cands: Vec<(usize, f32, f32)> = (0..SPS).filter_map(|j| {
-                    let m = n + j;
-                    self.fit(m).map(|(a, c)| (m, a, c))
-                }).filter(|&(m, _, _)| m >= n.saturating_sub(1)).collect();
+                let mut cands: Vec<(usize, f32, f32)> = (0..SPS)
+                    .filter_map(|j| {
+                        let m = n + j;
+                        self.fit(m).map(|(a, c)| (m, a, c))
+                    })
+                    .filter(|&(m, _, _)| m >= n.saturating_sub(1))
+                    .collect();
                 if n >= 1 {
                     if let Some((a, c)) = self.fit(n - 1) {
                         cands.push((n - 1, a, c));
@@ -245,7 +252,11 @@ impl BleReceiver {
         for i in 0..plen {
             pdu.push(w.byte(byte(2 + i)));
         }
-        let crc_rx = [w.byte(byte(2 + plen)), w.byte(byte(3 + plen)), w.byte(byte(4 + plen))];
+        let crc_rx = [
+            w.byte(byte(2 + plen)),
+            w.byte(byte(3 + plen)),
+            w.byte(byte(4 + plen)),
+        ];
         let crc_ok = crc24(&pdu) == crc_rx;
         let end = n + (5 + plen) * 8 * SPS;
         let pw: f32 = self.p[n - 39 * SPS..end].iter().sum::<f32>() / (end - (n - 39 * SPS)) as f32;
@@ -294,10 +305,18 @@ pub fn crc24(data: &[u8]) -> [u8; 3] {
     for &byte in data {
         for k in 0..8 {
             let b = ((byte >> k) & 1) as u32;
-            lfsr = if (lfsr ^ b) & 1 != 0 { (lfsr >> 1) ^ 0xDA_6000 } else { lfsr >> 1 };
+            lfsr = if (lfsr ^ b) & 1 != 0 {
+                (lfsr >> 1) ^ 0xDA_6000
+            } else {
+                lfsr >> 1
+            };
         }
     }
-    [(lfsr & 0xFF) as u8, ((lfsr >> 8) & 0xFF) as u8, ((lfsr >> 16) & 0xFF) as u8]
+    [
+        (lfsr & 0xFF) as u8,
+        ((lfsr >> 8) & 0xFF) as u8,
+        ((lfsr >> 16) & 0xFF) as u8,
+    ]
 }
 
 pub fn pdu_name(t: u8) -> &'static str {
@@ -363,9 +382,13 @@ pub fn parse_adv(p: &BlePacket) -> AdvInfo {
             let v = &b[i + 2..i + 1 + len];
             match t {
                 0x01 if !v.is_empty() => a.flags = Some(v[0]),
-                0x02 | 0x03 => a.uuids16.extend(v.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]]))),
+                0x02 | 0x03 => a
+                    .uuids16
+                    .extend(v.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]]))),
                 0x08 | 0x09 => {
-                    let s = String::from_utf8_lossy(v).trim_end_matches('\0').to_string();
+                    let s = String::from_utf8_lossy(v)
+                        .trim_end_matches('\0')
+                        .to_string();
                     if t == 0x09 || a.name.is_none() {
                         a.name = Some(s);
                     }
@@ -423,7 +446,10 @@ pub fn service_name(u: u16) -> Option<&'static str> {
 }
 
 pub fn fmt_addr(a: &[u8; 6]) -> String {
-    format!("{:02X}:{:02X}:{:02X}:{:02X}:{:02X}:{:02X}", a[0], a[1], a[2], a[3], a[4], a[5])
+    format!(
+        "{:02X}:{:02X}:{:02X}:{:02X}:{:02X}:{:02X}",
+        a[0], a[1], a[2], a[3], a[4], a[5]
+    )
 }
 
 #[cfg(test)]
@@ -469,7 +495,11 @@ pub mod tests {
                 d >>= 1;
             }
         }
-        [dst[0].reverse_bits(), dst[1].reverse_bits(), dst[2].reverse_bits()]
+        [
+            dst[0].reverse_bits(),
+            dst[1].reverse_bits(),
+            dst[2].reverse_bits(),
+        ]
     }
 
     #[test]
@@ -528,17 +558,26 @@ pub mod tests {
         let bt = 0.5;
         let sigma = (2f64.ln()).sqrt() / (std::f64::consts::TAU * bt) * sps as f64;
         let half = (3.0 * sigma) as i64;
-        let g: Vec<f64> = (-half..=half).map(|k| (-(k as f64).powi(2) / (2.0 * sigma * sigma)).exp()).collect();
+        let g: Vec<f64> = (-half..=half)
+            .map(|k| (-(k as f64).powi(2) / (2.0 * sigma * sigma)).exp())
+            .collect();
         let gs: f64 = g.iter().sum();
         let mut ph = 0.0f64;
         let mut rng = seed;
         let mut noise = || {
-            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            rng = rng
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
             let u1 = ((rng >> 11) as f64 / (1u64 << 53) as f64).max(1e-12);
-            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            rng = rng
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
             let u2 = (rng >> 11) as f64 / (1u64 << 53) as f64;
             let r = (-2.0 * u1.ln()).sqrt();
-            (r * (std::f64::consts::TAU * u2).cos(), r * (std::f64::consts::TAU * u2).sin())
+            (
+                r * (std::f64::consts::TAU * u2).cos(),
+                r * (std::f64::consts::TAU * u2).sin(),
+            )
         };
         let amp = 0.3;
         let sig = amp * 10f64.powf(-snr_db / 20.0) / std::f64::consts::SQRT_2;
@@ -554,7 +593,11 @@ pub mod tests {
             f /= gs;
             let on = t >= lead && t < lead + bits.len() * sps;
             ph += std::f64::consts::TAU * (250_000.0 * f + 5e6 + cfo_hz) / 20e6;
-            let mut v = if on { C32::new((amp * ph.cos()) as f32, (amp * ph.sin()) as f32) } else { C32::new(0.0, 0.0) };
+            let mut v = if on {
+                C32::new((amp * ph.cos()) as f32, (amp * ph.sin()) as f32)
+            } else {
+                C32::new(0.0, 0.0)
+            };
             let (a, b) = noise();
             v += C32::new((a * sig) as f32, (b * sig) as f32);
             out.push(v);
@@ -617,26 +660,46 @@ mod bench {
     fn speed() {
         use super::super::C32;
         let mut s = 1u32;
-        let x: Vec<C32> = (0..20_000_000).map(|_| { s = s.wrapping_mul(1103515245).wrapping_add(12345); C32::new(((s >> 9) & 0xFF) as f32 / 1280.0 - 0.1, ((s >> 17) & 0xFF) as f32 / 1280.0 - 0.1) }).collect();
+        let x: Vec<C32> = (0..20_000_000)
+            .map(|_| {
+                s = s.wrapping_mul(1103515245).wrapping_add(12345);
+                C32::new(
+                    ((s >> 9) & 0xFF) as f32 / 1280.0 - 0.1,
+                    ((s >> 17) & 0xFF) as f32 / 1280.0 - 0.1,
+                )
+            })
+            .collect();
         let t = std::time::Instant::now();
         let mut rx = super::BleReceiver::new(37);
         let mut out = Vec::new();
-        for b in x.chunks(131072) { rx.process(b, &mut out); }
+        for b in x.chunks(131072) {
+            rx.process(b, &mut out);
+        }
         eprintln!("BLE: 1 s of signal in {:?}", t.elapsed());
         let t = std::time::Instant::now();
         let mut rx = super::super::wifi::WifiReceiver::new(8.0);
         let mut out = Vec::new();
-        for b in x.chunks(131072) { rx.process(b, &mut out); }
+        for b in x.chunks(131072) {
+            rx.process(b, &mut out);
+        }
         eprintln!("WiFi (noise): 1 s of signal in {:?}", t.elapsed());
         // busy channel: back-to-back packets
-        let psdu = super::super::wifi::tests::beacon_psdu("x", [2,0,0,0,0,1], 1);
+        let psdu = super::super::wifi::tests::beacon_psdu("x", [2, 0, 0, 0, 0, 1], 1);
         let one = super::super::wifi::tests::dsss_packet(&psdu, false, 0.0, 20.0, 0.0, 5);
         let mut y = Vec::new();
-        while y.len() < 20_000_000 { y.extend_from_slice(&one); }
+        while y.len() < 20_000_000 {
+            y.extend_from_slice(&one);
+        }
         let t = std::time::Instant::now();
         let mut rx = super::super::wifi::WifiReceiver::new(8.0);
         let mut out = Vec::new();
-        for b in y.chunks(131072) { rx.process(b, &mut out); }
-        eprintln!("WiFi (busy): 1 s in {:?}, {} bursts", t.elapsed(), out.len());
+        for b in y.chunks(131072) {
+            rx.process(b, &mut out);
+        }
+        eprintln!(
+            "WiFi (busy): 1 s in {:?}, {} bursts",
+            t.elapsed(),
+            out.len()
+        );
     }
 }

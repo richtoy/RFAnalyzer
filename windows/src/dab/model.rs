@@ -21,33 +21,79 @@ pub struct DabChannel {
 /// the block expression with a local `const fn` keeps the table readable.
 pub const BAND_III: [DabChannel; 41] = {
     const fn c(name: &'static str, khz: u64) -> DabChannel {
-        DabChannel { name, freq: khz * 1000 }
+        DabChannel {
+            name,
+            freq: khz * 1000,
+        }
     }
     [
-        c("5A", 174_928), c("5B", 176_640), c("5C", 178_352), c("5D", 180_064),
-        c("6A", 181_936), c("6B", 183_648), c("6C", 185_360), c("6D", 187_072),
-        c("7A", 188_928), c("7B", 190_640), c("7C", 192_352), c("7D", 194_064),
-        c("8A", 195_936), c("8B", 197_648), c("8C", 199_360), c("8D", 201_072),
-        c("9A", 202_928), c("9B", 204_640), c("9C", 206_352), c("9D", 208_064),
-        c("10A", 209_936), c("10N", 210_096), c("10B", 211_648), c("10C", 213_360), c("10D", 215_072),
-        c("11A", 216_928), c("11N", 217_088), c("11B", 218_640), c("11C", 220_352), c("11D", 222_064),
-        c("12A", 223_936), c("12N", 224_096), c("12B", 225_648), c("12C", 227_360), c("12D", 229_072),
-        c("13A", 230_784), c("13B", 232_496), c("13C", 234_208), c("13D", 235_776), c("13E", 237_488), c("13F", 239_200),
+        c("5A", 174_928),
+        c("5B", 176_640),
+        c("5C", 178_352),
+        c("5D", 180_064),
+        c("6A", 181_936),
+        c("6B", 183_648),
+        c("6C", 185_360),
+        c("6D", 187_072),
+        c("7A", 188_928),
+        c("7B", 190_640),
+        c("7C", 192_352),
+        c("7D", 194_064),
+        c("8A", 195_936),
+        c("8B", 197_648),
+        c("8C", 199_360),
+        c("8D", 201_072),
+        c("9A", 202_928),
+        c("9B", 204_640),
+        c("9C", 206_352),
+        c("9D", 208_064),
+        c("10A", 209_936),
+        c("10N", 210_096),
+        c("10B", 211_648),
+        c("10C", 213_360),
+        c("10D", 215_072),
+        c("11A", 216_928),
+        c("11N", 217_088),
+        c("11B", 218_640),
+        c("11C", 220_352),
+        c("11D", 222_064),
+        c("12A", 223_936),
+        c("12N", 224_096),
+        c("12B", 225_648),
+        c("12C", 227_360),
+        c("12D", 229_072),
+        c("13A", 230_784),
+        c("13B", 232_496),
+        c("13C", 234_208),
+        c("13D", 235_776),
+        c("13E", 237_488),
+        c("13F", 239_200),
     ]
 };
 
 pub fn channel_by_name(name: &str) -> Option<DabChannel> {
-    BAND_III.iter().copied().find(|c| c.name.eq_ignore_ascii_case(name))
+    BAND_III
+        .iter()
+        .copied()
+        .find(|c| c.name.eq_ignore_ascii_case(name))
 }
 
 /// Nearest channel to `f`, if within 20 kHz.
 pub fn channel_for_freq(f: u64) -> Option<DabChannel> {
-    BAND_III.iter().copied().min_by_key(|c| c.freq.abs_diff(f)).filter(|c| c.freq.abs_diff(f) <= 20_000)
+    BAND_III
+        .iter()
+        .copied()
+        .min_by_key(|c| c.freq.abs_diff(f))
+        .filter(|c| c.freq.abs_diff(f) <= 20_000)
 }
 
 /// The N channels overlap their neighbours and are rarely used: the scan skips them.
 pub fn scan_list() -> Vec<DabChannel> {
-    BAND_III.iter().copied().filter(|c| !c.name.ends_with('N')).collect()
+    BAND_III
+        .iter()
+        .copied()
+        .filter(|c| !c.name.ends_with('N'))
+        .collect()
 }
 
 /// One service. Starts with only SId + label (from the "svc" event); the subchannel fields
@@ -76,7 +122,14 @@ pub struct DabService {
 
 impl DabService {
     pub fn new(sid: u32, label: String) -> Self {
-        Self { sid, label, subch: -1, start_cu: -1, ascty: -1, ..Default::default() }
+        Self {
+            sid,
+            label,
+            subch: -1,
+            start_cu: -1,
+            ascty: -1,
+            ..Default::default()
+        }
     }
     pub fn described(&self) -> bool {
         self.is_audio == Some(false) || self.subch >= 0
@@ -179,25 +232,42 @@ impl DabState {
         channel_for_freq(self.frequency)
     }
     pub fn selected(&self) -> Option<&DabService> {
-        self.selected_sid.and_then(|s| self.services.iter().find(|x| x.sid == s))
+        self.selected_sid
+            .and_then(|s| self.services.iter().find(|x| x.sid == s))
     }
     pub fn ensemble_id_hex(&self) -> String {
-        if self.ensemble_id < 0 { "-".into() } else { format!("{:04X}", self.ensemble_id & 0xFFFF) }
+        if self.ensemble_id < 0 {
+            "-".into()
+        } else {
+            format!("{:04X}", self.ensemble_id & 0xFFFF)
+        }
     }
     /// Total CUs in use. Several services can share one subchannel, so count each subchannel
     /// once: `seen.insert` returns false for a repeat, which the filter then skips.
     pub fn used_cu(&self) -> i32 {
         let mut seen = std::collections::HashSet::new();
-        self.services.iter().filter(|s| s.subch >= 0 && seen.insert(s.subch)).map(|s| s.length_cu).sum()
+        self.services
+            .iter()
+            .filter(|s| s.subch >= 0 && seen.insert(s.subch))
+            .map(|s| s.length_cu)
+            .sum()
     }
 
     /// Applies one JSON event line from the native receiver.
     pub fn apply_event(&mut self, line: &str, now: f64) {
         // Parse into a generic JSON tree and read fields through three small closures that
         // default to 0 / "" / false when a key is missing, so a partial event never panics.
-        let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else { return };
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
+            return;
+        };
         let int = |k: &str| v.get(k).and_then(|x| x.as_i64()).unwrap_or(0);
-        let s = |k: &str| v.get(k).and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
+        let s = |k: &str| {
+            v.get(k)
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string()
+        };
         let b = |k: &str| v.get(k).and_then(|x| x.as_bool()).unwrap_or(false);
         match v.get("t").and_then(|x| x.as_str()).unwrap_or("") {
             "sync" => {
@@ -242,7 +312,11 @@ impl DabState {
                 };
                 // replace the existing entry in place (keeping its label if the event has none)
                 if let Some(old) = self.services.iter_mut().find(|x| x.sid == sid) {
-                    let label = if d.label.is_empty() { old.label.clone() } else { d.label.clone() };
+                    let label = if d.label.is_empty() {
+                        old.label.clone()
+                    } else {
+                        d.label.clone()
+                    };
                     *old = DabService { label, ..d.clone() };
                 } else {
                     self.services.push(d.clone());
@@ -286,9 +360,15 @@ impl DabState {
                 };
                 // drop this transmitter's old entry and anything stale, add the new reading,
                 // sort strongest first (partial_cmp because f32 has NaN), keep the top 12
-                self.transmitters.retain(|t| !(t.main_id == tx.main_id && t.sub_id == tx.sub_id) && now - t.last_seen < 60.0);
+                self.transmitters.retain(|t| {
+                    !(t.main_id == tx.main_id && t.sub_id == tx.sub_id) && now - t.last_seen < 60.0
+                });
                 self.transmitters.push(tx);
-                self.transmitters.sort_by(|a, b| b.strength.partial_cmp(&a.strength).unwrap_or(std::cmp::Ordering::Equal));
+                self.transmitters.sort_by(|a, b| {
+                    b.strength
+                        .partial_cmp(&a.strength)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                });
                 self.transmitters.truncate(12);
             }
             _ => {}
@@ -319,14 +399,44 @@ pub struct DabScanState {
 }
 
 pub const PTY: [&str; 32] = [
-    "None", "News", "Current Affairs", "Information", "Sport", "Education", "Drama", "Culture", "Science", "Varied", "Pop Music",
-    "Rock Music", "Easy Listening", "Light Classical", "Serious Classical", "Other Music", "Weather", "Finance", "Children's",
-    "Social Affairs", "Religion", "Phone In", "Travel", "Leisure", "Jazz Music", "Country Music", "National Music", "Oldies Music",
-    "Folk Music", "Documentary", "Alarm Test", "Alarm",
+    "None",
+    "News",
+    "Current Affairs",
+    "Information",
+    "Sport",
+    "Education",
+    "Drama",
+    "Culture",
+    "Science",
+    "Varied",
+    "Pop Music",
+    "Rock Music",
+    "Easy Listening",
+    "Light Classical",
+    "Serious Classical",
+    "Other Music",
+    "Weather",
+    "Finance",
+    "Children's",
+    "Social Affairs",
+    "Religion",
+    "Phone In",
+    "Travel",
+    "Leisure",
+    "Jazz Music",
+    "Country Music",
+    "National Music",
+    "Oldies Music",
+    "Folk Music",
+    "Documentary",
+    "Alarm Test",
+    "Alarm",
 ];
 
 pub fn pty_name(code: i32) -> String {
-    PTY.get(code as usize).map(|s| s.to_string()).unwrap_or_else(|| format!("PTY {code}"))
+    PTY.get(code as usize)
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| format!("PTY {code}"))
 }
 
 pub fn language_name(code: i32) -> String {
@@ -362,7 +472,10 @@ mod tests {
     fn events_build_state() {
         let mut s = DabState::default();
         s.apply_event(r#"{"t":"ens","name":"NPO       ","id":33282}"#, 0.0);
-        s.apply_event(r#"{"t":"svc","name":"NPO Radio 1","sid":33281,"sub":0}"#, 0.0);
+        s.apply_event(
+            r#"{"t":"svc","name":"NPO Radio 1","sid":33281,"sub":0}"#,
+            0.0,
+        );
         s.apply_event(
             r#"{"t":"prog","name":"NPO Radio 1","shortName":"NPO 1","sid":33281,"pty":1,"subch":3,"start":0,"length":72,"short":false,"prot":2,"bitrate":96,"ascty":63,"lang":29}"#,
             0.0,

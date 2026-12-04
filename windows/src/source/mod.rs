@@ -66,7 +66,10 @@ pub fn hw_freq(cfg: &SourceConfig) -> u64 {
 pub fn convert_u8(raw: &[u8], out: &mut Vec<C32>) {
     out.reserve(raw.len() / 2);
     for p in raw.chunks_exact(2) {
-        out.push(C32::new((p[0] as f32 - 127.4) / 128.0, (p[1] as f32 - 127.4) / 128.0));
+        out.push(C32::new(
+            (p[0] as f32 - 127.4) / 128.0,
+            (p[1] as f32 - 127.4) / 128.0,
+        ));
     }
 }
 
@@ -74,7 +77,10 @@ pub fn convert_u8(raw: &[u8], out: &mut Vec<C32>) {
 pub fn convert_i8(raw: &[u8], out: &mut Vec<C32>) {
     out.reserve(raw.len() / 2);
     for p in raw.chunks_exact(2) {
-        out.push(C32::new(p[0] as i8 as f32 / 128.0, p[1] as i8 as f32 / 128.0));
+        out.push(C32::new(
+            p[0] as i8 as f32 / 128.0,
+            p[1] as i8 as f32 / 128.0,
+        ));
     }
 }
 
@@ -111,7 +117,9 @@ pub fn convert(fmt: FileFormat, raw: &[u8], out: &mut Vec<C32>) {
 #[allow(dead_code)]
 pub fn load_library(names: &[&str]) -> Result<libloading::Library, String> {
     let mut errors = Vec::new();
-    let exe_dir = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.to_path_buf()));
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.to_path_buf()));
     for name in names {
         if let Some(dir) = &exe_dir {
             let p = dir.join(name);
@@ -127,7 +135,11 @@ pub fn load_library(names: &[&str]) -> Result<libloading::Library, String> {
             Err(e) => errors.push(format!("{name}: {e}")),
         }
     }
-    Err(format!("Could not load {}. Put it next to rfanalyzer.exe. ({})", names[0], errors.join("; ")))
+    Err(format!(
+        "Could not load {}. Put it next to rfanalyzer.exe. ({})",
+        names[0],
+        errors.join("; ")
+    ))
 }
 
 /// A raw pointer that may cross threads (the C libraries are thread-safe for our use).

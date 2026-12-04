@@ -75,7 +75,10 @@ pub fn analyse(db: &[f32], center: f64, rate: f64, ignore_dc_hz: f64) -> Measure
         }
     }
     let (x, v) = interp(db, imax);
-    let strongest = Peak { freq: f_of(x), db: v };
+    let strongest = Peak {
+        freq: f_of(x),
+        db: v,
+    };
     // other peaks: local maxima 10 dB above the floor, at least 6 bins from a stronger one
     let mut cands: Vec<(usize, f32)> = (edge.max(1)..n - edge.max(1))
         .filter(|&i| !skip(i) && db[i] > noise + 10.0 && db[i] >= db[i - 1] && db[i] > db[i + 1])
@@ -88,7 +91,10 @@ pub fn analyse(db: &[f32], center: f64, rate: f64, ignore_dc_hz: f64) -> Measure
         if chosen.iter().all(|&c| c.abs_diff(i) > 6) {
             chosen.push(i);
             let (x, v) = interp(db, i);
-            peaks.push(Peak { freq: f_of(x), db: v });
+            peaks.push(Peak {
+                freq: f_of(x),
+                db: v,
+            });
             if peaks.len() >= 10 {
                 break;
             }
@@ -97,7 +103,15 @@ pub fn analyse(db: &[f32], center: f64, rate: f64, ignore_dc_hz: f64) -> Measure
     // occupied bandwidth: 99 % of the power above the floor, counting only bins clearly
     // (6 dB) above it, so thousands of noise bins don't add up to a fake wide signal
     let noise_lin = 10f64.powf(noise as f64 / 10.0);
-    let lin: Vec<f64> = (0..n).map(|i| if skip(i) || i < edge || i >= n - edge || db[i] < noise + 6.0 { 0.0 } else { (10f64.powf(db[i] as f64 / 10.0) - noise_lin).max(0.0) }).collect();
+    let lin: Vec<f64> = (0..n)
+        .map(|i| {
+            if skip(i) || i < edge || i >= n - edge || db[i] < noise + 6.0 {
+                0.0
+            } else {
+                (10f64.powf(db[i] as f64 / 10.0) - noise_lin).max(0.0)
+            }
+        })
+        .collect();
     let total: f64 = lin.iter().sum();
     let (mut lo, mut hi) = (0usize, n - 1);
     if total > 0.0 {
@@ -133,7 +147,9 @@ pub fn analyse(db: &[f32], center: f64, rate: f64, ignore_dc_hz: f64) -> Measure
                 return None;
             }
             let c = c as usize;
-            let s: f64 = (c - w..=c + w).map(|i| 10f64.powf(db[i] as f64 / 10.0)).sum();
+            let s: f64 = (c - w..=c + w)
+                .map(|i| 10f64.powf(db[i] as f64 / 10.0))
+                .sum();
             Some(s / (2 * w + 1) as f64)
         };
         let p = match (side(-1.0), side(1.0)) {
@@ -177,13 +193,21 @@ pub struct HopStats {
 
 impl PeakTrack {
     pub fn new(keep_s: f64) -> Self {
-        Self { hist: VecDeque::new(), keep_s }
+        Self {
+            hist: VecDeque::new(),
+            keep_s,
+        }
     }
     pub fn push(&mut self, t: f64, db: &[f32], center: f64, rate: f64) {
         let m = analyse(db, center, rate, 0.0);
         let f = (m.valid && m.snr_db > 15.0).then_some(m.strongest.freq);
         self.hist.push_back((t, f));
-        while self.hist.front().map(|h| t - h.0 > self.keep_s).unwrap_or(false) {
+        while self
+            .hist
+            .front()
+            .map(|h| t - h.0 > self.keep_s)
+            .unwrap_or(false)
+        {
             self.hist.pop_front();
         }
     }
@@ -193,7 +217,11 @@ impl PeakTrack {
     /// Clusters the peak frequencies into channels (within `tol` Hz) and works out the
     /// channel spacing, mean dwell and hop rate.
     pub fn stats(&self, tol: f64) -> HopStats {
-        let pts: Vec<(f64, f64)> = self.hist.iter().filter_map(|&(t, f)| f.map(|f| (t, f))).collect();
+        let pts: Vec<(f64, f64)> = self
+            .hist
+            .iter()
+            .filter_map(|&(t, f)| f.map(|f| (t, f)))
+            .collect();
         if pts.len() < 4 {
             return HopStats::default();
         }
@@ -225,10 +253,17 @@ impl PeakTrack {
                 changes += 1;
             }
         }
-        let dwell = if runs.len() > 1 { runs[1..].iter().sum::<f64>() / (runs.len() - 1) as f64 } else { 0.0 };
+        let dwell = if runs.len() > 1 {
+            runs[1..].iter().sum::<f64>() / (runs.len() - 1) as f64
+        } else {
+            0.0
+        };
         let dur = pts.last().unwrap().0 - pts[0].0;
         HopStats {
-            span: (ch.first().map(|c| c.0).unwrap_or(0.0), ch.last().map(|c| c.0).unwrap_or(0.0)),
+            span: (
+                ch.first().map(|c| c.0).unwrap_or(0.0),
+                ch.last().map(|c| c.0).unwrap_or(0.0),
+            ),
             channels: ch,
             spacing_hz: spacing,
             dwell_ms: dwell * 1000.0,
@@ -284,7 +319,11 @@ mod tests {
         let s = t.stats(3.0 * rate / n as f64);
         assert_eq!(s.channels.len(), 8, "{:?}", s.channels);
         let bin_hz = rate / n as f64;
-        assert!((s.spacing_hz - 100.0 * bin_hz).abs() < 2.0 * bin_hz, "spacing {}", s.spacing_hz);
+        assert!(
+            (s.spacing_hz - 100.0 * bin_hz).abs() < 2.0 * bin_hz,
+            "spacing {}",
+            s.spacing_hz
+        );
         assert!((s.dwell_ms - 50.0).abs() < 10.0, "dwell {}", s.dwell_ms);
     }
 }

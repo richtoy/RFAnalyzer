@@ -9,12 +9,12 @@
 //! symbol timing (LAB frames) even though the spectrum looked fine.
 
 #[allow(unused_imports)]
-use super::{convert_u8, hw_freq, load_library, IqBlock, SendPtr, Source};
+use super::{IqBlock, SendPtr, Source, convert_u8, hw_freq, load_library};
 use crate::settings::{FileFormat, SourceConfig};
 use crossbeam_channel::Sender;
-use std::ffi::{c_char, c_int, c_void, CStr};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::ffi::{CStr, c_char, c_int, c_void};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::thread::JoinHandle;
 
 /// Opaque `rtlsdr_dev_t*` handle.
@@ -63,7 +63,13 @@ mod linked {
         pub fn rtlsdr_set_agc_mode(d: Dev, on: c_int) -> c_int;
         pub fn rtlsdr_set_direct_sampling(d: Dev, on: c_int) -> c_int;
         pub fn rtlsdr_reset_buffer(d: Dev) -> c_int;
-        pub fn rtlsdr_read_async(d: Dev, cb: super::ReadAsyncCb, ctx: *mut c_void, buf_num: u32, buf_len: u32) -> c_int;
+        pub fn rtlsdr_read_async(
+            d: Dev,
+            cb: super::ReadAsyncCb,
+            ctx: *mut c_void,
+            buf_num: u32,
+            buf_len: u32,
+        ) -> c_int;
         pub fn rtlsdr_cancel_async(d: Dev) -> c_int;
         pub fn rtlsdr_set_bias_tee(d: Dev, on: c_int) -> c_int;
         pub fn rtlsdr_get_tuner_type(d: Dev) -> c_int;
@@ -98,13 +104,19 @@ impl Api {
 
     #[cfg(not(feature = "static-sdr"))]
     fn load() -> Result<Api, String> {
-        let lib = load_library(&["rtlsdr.dll", "librtlsdr.dll", "librtlsdr.so.0", "librtlsdr.so"])?;
+        let lib = load_library(&[
+            "rtlsdr.dll",
+            "librtlsdr.dll",
+            "librtlsdr.so.0",
+            "librtlsdr.so",
+        ])?;
         unsafe {
             // sym!("name") looks up a NUL-terminated symbol and copies out the function
             // pointer; `?` returns a readable error if it's missing
             macro_rules! sym {
                 ($name:literal) => {
-                    *lib.get(concat!($name, "\0").as_bytes()).map_err(|e| format!("rtlsdr.dll: missing {}: {e}", $name))?
+                    *lib.get(concat!($name, "\0").as_bytes())
+                        .map_err(|e| format!("rtlsdr.dll: missing {}: {e}", $name))?
                 };
             }
             let set_bias_tee = lib.get(b"rtlsdr_set_bias_tee\0").ok().map(|s| *s);
@@ -139,7 +151,11 @@ pub fn list_devices() -> Vec<String> {
             (0..n)
                 .map(|i| {
                     let p = (api.get_device_name)(i);
-                    if p.is_null() { format!("Device {i}") } else { CStr::from_ptr(p).to_string_lossy().into_owned() }
+                    if p.is_null() {
+                        format!("Device {i}")
+                    } else {
+                        CStr::from_ptr(p).to_string_lossy().into_owned()
+                    }
                 })
                 .collect()
         },
@@ -171,16 +187,25 @@ impl RtlSdrSource {
         unsafe {
             let n = (api.get_device_count)();
             if n == 0 {
-                return Err("No RTL-SDR found. Is it plugged in, with the WinUSB driver installed (Zadig)?".into());
+                return Err(
+                    "No RTL-SDR found. Is it plugged in, with the WinUSB driver installed (Zadig)?"
+                        .into(),
+                );
             }
             let idx = cfg.rtl_device_index.min(n - 1);
             let r = (api.open)(&mut dev, idx);
             if r < 0 || dev.is_null() {
-                return Err(format!("Could not open the RTL-SDR (error {r}). Is another program using it?"));
+                return Err(format!(
+                    "Could not open the RTL-SDR (error {r}). Is another program using it?"
+                ));
             }
             let name = {
                 let p = (api.get_device_name)(idx);
-                if p.is_null() { "RTL-SDR".into() } else { CStr::from_ptr(p).to_string_lossy().into_owned() }
+                if p.is_null() {
+                    "RTL-SDR".into()
+                } else {
+                    CStr::from_ptr(p).to_string_lossy().into_owned()
+                }
             };
             // C idiom: call once with NULL to get the count, then again with a buffer
             let n_gains = (api.get_tuner_gains)(dev, std::ptr::null_mut());
@@ -232,7 +257,11 @@ impl RtlSdrSource {
     }
 
     fn nearest_gain(&self, g: i32) -> i32 {
-        self.gains.iter().copied().min_by_key(|x| (x - g).abs()).unwrap_or(g)
+        self.gains
+            .iter()
+            .copied()
+            .min_by_key(|x| (x - g).abs())
+            .unwrap_or(g)
     }
 }
 
@@ -256,7 +285,12 @@ unsafe extern "C" fn rx_callback(buf: *mut u8, len: u32, ctx: *mut c_void) {
     let raw = unsafe { std::slice::from_raw_parts(buf, len as usize) }.to_vec();
     let mut samples = Vec::new();
     convert_u8(&raw, &mut samples);
-    let blk = IqBlock { samples, raw, frequency: c.freq.load(Ordering::Relaxed), rate: c.rate.load(Ordering::Relaxed) };
+    let blk = IqBlock {
+        samples,
+        raw,
+        frequency: c.freq.load(Ordering::Relaxed),
+        rate: c.rate.load(Ordering::Relaxed),
+    };
     if c.tx.send(blk).is_err() {
         // receiver gone: end streaming
         c.running.store(false, Ordering::SeqCst);
@@ -271,6 +305,7 @@ impl Source for RtlSdrSource {
         let running = self.running.clone();
         let freq = self.freq.clone();
         let rate = self.rate.clone();
+        let low_latency = self.cfg.low_latency;
         running.store(true, Ordering::SeqCst);
         unsafe {
             (api.reset_buffer)(dev.0);
@@ -281,12 +316,30 @@ impl Source for RtlSdrSource {
                 .spawn(move || {
                     let dev = dev;
                     let r = rate.load(Ordering::Relaxed);
-                    // ~20 transfers per second, a multiple of 16 KiB; 12 queued = about 0.6 s of slack
-                    let len = ((r as usize * 2 / 20) / 16384).clamp(1, 32) * 16384;
-                    let ctx = RxCtx { tx, freq, rate, running: running.clone(), api: api.clone(), dev: dev.0 };
+                    // ~20 transfers per second, a multiple of 16 KiB; 12 queued = about 0.6 s of slack.
+                    // Low latency (SA sweeps): ~100 per second, so a retune shows up within ~10 ms
+                    let per_s = if low_latency { 100 } else { 20 };
+                    let len = ((r as usize * 2 / per_s) / 16384).clamp(1, 32) * 16384;
+                    // more transfers in flight give the short ones the same slack (~0.3 s);
+                    // latency depends only on the transfer length
+                    let bufs = if low_latency { 32 } else { 12 };
+                    let ctx = RxCtx {
+                        tx,
+                        freq,
+                        rate,
+                        running: running.clone(),
+                        api: api.clone(),
+                        dev: dev.0,
+                    };
                     // blocks until cancel_async (stop) or a USB error (device gone)
                     unsafe {
-                        (api.read_async)(dev.0, rx_callback, &ctx as *const RxCtx as *mut c_void, 12, len as u32);
+                        (api.read_async)(
+                            dev.0,
+                            rx_callback,
+                            &ctx as *const RxCtx as *mut c_void,
+                            bufs,
+                            len as u32,
+                        );
                     }
                     running.store(false, Ordering::SeqCst);
                 })
@@ -341,7 +394,9 @@ impl Source for RtlSdrSource {
             if cfg.rtl_manual_gain != old.rtl_manual_gain {
                 (a.set_tuner_gain_mode)(d, cfg.rtl_manual_gain as c_int);
             }
-            if cfg.rtl_manual_gain && (cfg.rtl_gain != old.rtl_gain || cfg.rtl_manual_gain != old.rtl_manual_gain) {
+            if cfg.rtl_manual_gain
+                && (cfg.rtl_gain != old.rtl_gain || cfg.rtl_manual_gain != old.rtl_manual_gain)
+            {
                 (a.set_tuner_gain)(d, self.nearest_gain(cfg.rtl_gain));
             }
             if cfg.rtl_bias_tee != old.rtl_bias_tee {

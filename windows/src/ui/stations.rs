@@ -20,15 +20,37 @@ impl RfaApp {
     /// Compact preset picker for the RDS panel.
     pub fn preset_strip(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
-            let cur = self.s.fm_presets.iter().find(|p| p.freq.abs_diff(self.s.channel_freq) < 50_000).map(|p| p.label());
+            let cur = self
+                .s
+                .fm_presets
+                .iter()
+                .find(|p| p.freq.abs_diff(self.s.channel_freq) < 50_000)
+                .map(|p| p.label());
             let mut pick = None;
             egui::ComboBox::from_id_salt("fm_presets")
                 .width(200.0)
-                .selected_text(cur.unwrap_or_else(|| if self.s.fm_presets.is_empty() { "No presets yet".into() } else { "Presets".into() }))
+                .selected_text(cur.unwrap_or_else(|| {
+                    if self.s.fm_presets.is_empty() {
+                        "No presets yet".into()
+                    } else {
+                        "Presets".into()
+                    }
+                }))
                 .show_ui(ui, |ui| {
                     for p in &self.s.fm_presets {
-                        let t = format!("{:>6.1}  {}{}", p.freq as f64 / 1e6, p.label(), if p.rds { "" } else { "  (no RDS)" });
-                        if ui.selectable_label(p.freq.abs_diff(self.s.channel_freq) < 50_000, RichText::new(t).monospace()).clicked() {
+                        let t = format!(
+                            "{:>6.1}  {}{}",
+                            p.freq as f64 / 1e6,
+                            p.label(),
+                            if p.rds { "" } else { "  (no RDS)" }
+                        );
+                        if ui
+                            .selectable_label(
+                                p.freq.abs_diff(self.s.channel_freq) < 50_000,
+                                RichText::new(t).monospace(),
+                            )
+                            .clicked()
+                        {
                             pick = Some(p.freq);
                         }
                     }
@@ -42,12 +64,19 @@ impl RfaApp {
             if ui.button("▶").on_hover_text("Next preset").clicked() {
                 self.step_preset(1);
             }
-            if ui.button("Stations…").on_hover_text("Scan the FM band and manage presets").clicked() {
+            if ui
+                .button("Stations…")
+                .on_hover_text("Scan the FM band and manage presets")
+                .clicked()
+            {
                 self.show_fm_window = true;
             }
         });
         if self.fm_scan_status.running {
-            ui.add(egui::ProgressBar::new(self.fm_scan_status.progress).text(self.fm_scan_status.stage.clone()));
+            ui.add(
+                egui::ProgressBar::new(self.fm_scan_status.progress)
+                    .text(self.fm_scan_status.stage.clone()),
+            );
         }
     }
 
@@ -62,7 +91,10 @@ impl RfaApp {
         let next = if dir > 0 {
             list.iter().find(|p| p.freq > ch + 25_000).or(list.first())
         } else {
-            list.iter().rev().find(|p| p.freq + 25_000 < ch).or(list.last())
+            list.iter()
+                .rev()
+                .find(|p| p.freq + 25_000 < ch)
+                .or(list.last())
         };
         if let Some(p) = next {
             let f = p.freq;

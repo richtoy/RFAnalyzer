@@ -7,10 +7,12 @@
 //! `[left, right]` frames to the caller's `out` Vec (mono modes write the same value twice).
 //! The input is already centred on the station at `Mode::baseband_rate()` (see Channelizer).
 
-use super::filters::{bandpass_taps_complex, design_lowpass, DcBlock, DecimFirC, DecimFirCC, DecimFirR};
+use super::C32;
+use super::filters::{
+    DcBlock, DecimFirC, DecimFirCC, DecimFirR, bandpass_taps_complex, design_lowpass,
+};
 use super::mpx::MpxDemodulator;
 use super::resampler::FreqShifter;
-use super::C32;
 use crate::settings::Mode;
 use std::f64::consts::PI;
 
@@ -29,7 +31,12 @@ pub struct Agc {
 }
 impl Agc {
     pub fn new(rate: f32) -> Self {
-        Self { env: 1e-3, attack: 1.0 - (-1.0 / (0.002 * rate)).exp(), decay: 1.0 - (-1.0 / (0.5 * rate)).exp(), target: 0.5 }
+        Self {
+            env: 1e-3,
+            attack: 1.0 - (-1.0 / (0.002 * rate)).exp(),
+            decay: 1.0 - (-1.0 / (0.5 * rate)).exp(),
+            target: 0.5,
+        }
     }
     #[inline]
     pub fn step(&mut self, x: f32) -> f32 {
@@ -160,7 +167,13 @@ pub struct WfmDemod {
 }
 impl WfmDemod {
     pub fn new(rate: f64, width: u32) -> Self {
-        let mut s = Self { rate, width: 0, chan: None, mpx: MpxDemodulator::new(rate as u32), tmp: Vec::new() };
+        let mut s = Self {
+            rate,
+            width: 0,
+            chan: None,
+            mpx: MpxDemodulator::new(rate as u32),
+            tmp: Vec::new(),
+        };
         s.set_width(width);
         s
     }
@@ -174,7 +187,10 @@ impl WfmDemod {
             None
         } else {
             let w = width as f64;
-            Some(DecimFirC::new(design_lowpass(self.rate, w, w * 0.2, 1001), 1))
+            Some(DecimFirC::new(
+                design_lowpass(self.rate, w, w * 0.2, 1001),
+                1,
+            ))
         };
     }
     pub fn process(&mut self, input: &[C32], out: &mut Vec<[f32; 2]>) {
@@ -270,7 +286,13 @@ impl CwDemod {
         let w = width as f64;
         let dec = (self.rate / AUDIO_RATE as f64) as usize;
         self.bp = DecimFirCC::new(
-            bandpass_taps_complex(self.rate, CW_OFFSET_HZ - w / 2.0, CW_OFFSET_HZ + w / 2.0, (w * 0.3).max(50.0), 2001),
+            bandpass_taps_complex(
+                self.rate,
+                CW_OFFSET_HZ - w / 2.0,
+                CW_OFFSET_HZ + w / 2.0,
+                (w * 0.3).max(50.0),
+                2001,
+            ),
             dec,
         );
     }
@@ -302,7 +324,7 @@ impl Demod {
     pub fn new(mode: Mode, width: u32) -> Self {
         let rate = mode.baseband_rate() as f64;
         match mode {
-            Mode::Off | Mode::Dab | Mode::Wifi | Mode::Bt => Demod::Off,
+            Mode::Off | Mode::Dab | Mode::Sa | Mode::Wifi | Mode::Bt => Demod::Off,
             Mode::Am => Demod::Am(AmDemod::new(rate, width)),
             Mode::Nfm => Demod::Nfm(NfmDemod::new(rate, width)),
             // LAB: FM audio so FSK can be heard; the analysis runs in dsp::lab

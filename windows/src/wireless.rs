@@ -10,11 +10,11 @@
 //! the three BLE advertising channels; the decoder works out the channel from each block's
 //! centre frequency and restarts its receiver whenever that changes.
 
+use crate::dsp::C32;
 use crate::dsp::ble::{self, BlePacket, BleReceiver};
 use crate::dsp::wifi::{self, Burst, BurstKind, DsssResult, WifiReceiver};
-use crate::dsp::C32;
 use crate::settings::Mode;
-use crossbeam_channel::{bounded, Receiver, Sender, TrySendError};
+use crossbeam_channel::{Receiver, Sender, TrySendError, bounded};
 use parking_lot::Mutex;
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
@@ -141,7 +141,11 @@ pub struct ChanStat {
 }
 impl ChanStat {
     pub fn busy_pct(&self) -> f32 {
-        if self.seconds > 0.0 { (100.0 * self.busy_s / self.seconds) as f32 } else { 0.0 }
+        if self.seconds > 0.0 {
+            (100.0 * self.busy_s / self.seconds) as f32
+        } else {
+            0.0
+        }
     }
 }
 
@@ -260,11 +264,28 @@ pub struct BleStatus {
 // ------------------------------------------------------------------ the decoder thread
 
 fn fresh_chans() -> std::collections::BTreeMap<u8, ChanStat> {
-    wifi::CHANNELS_24.iter().chain(wifi::CHANNELS_5.iter()).map(|&c| (c, ChanStat { channel: c, noise_db: -100.0, ..Default::default() })).collect()
+    wifi::CHANNELS_24
+        .iter()
+        .chain(wifi::CHANNELS_5.iter())
+        .map(|&c| {
+            (
+                c,
+                ChanStat {
+                    channel: c,
+                    noise_db: -100.0,
+                    ..Default::default()
+                },
+            )
+        })
+        .collect()
 }
 
 enum Msg {
-    Block { samples: Vec<C32>, center: u64, rate: u32 },
+    Block {
+        samples: Vec<C32>,
+        center: u64,
+        rate: u32,
+    },
     Params(WirelessParams),
     Reset,
 }
@@ -292,7 +313,11 @@ impl Worker {
     }
     /// Hands a block over without waiting; if the decoder is behind, the block is skipped.
     pub fn block(&self, samples: Vec<C32>, center: u64, rate: u32) {
-        if let Err(TrySendError::Full(_)) = self.tx.try_send(Msg::Block { samples, center, rate }) {
+        if let Err(TrySendError::Full(_)) = self.tx.try_send(Msg::Block {
+            samples,
+            center,
+            rate,
+        }) {
             *self.dropped.lock() += 1;
         }
     }
@@ -393,7 +418,11 @@ impl Decoder {
     fn run(mut self, rx: Receiver<Msg>) {
         loop {
             match rx.recv_timeout(Duration::from_millis(250)) {
-                Ok(Msg::Block { samples, center, rate }) => {
+                Ok(Msg::Block {
+                    samples,
+                    center,
+                    rate,
+                }) => {
                     // falling behind: read only packet headers until the queue has drained
                     let backlog = rx.len();
                     if backlog > 24 {
@@ -507,14 +536,19 @@ impl Decoder {
         let gap_us = ((t - self.last_burst_end) * 1e6).max(0.0) as f32;
         self.last_burst_end = t + dur;
         self.burst_count_window.push_back(t);
-        while self.burst_count_window.front().is_some_and(|&f| f < t - 1.0) {
+        while self
+            .burst_count_window
+            .front()
+            .is_some_and(|&f| f < t - 1.0)
+        {
             self.burst_count_window.pop_front();
         }
         let ofdm = match &b.ofdm {
             Some(OfdmResult::Frame(f)) => Some(f),
             _ => None,
         };
-        let decoded = matches!(&b.dsss, DsssResult::Frame(f) if f.fcs_ok) || ofdm.is_some_and(|f| f.fcs_ok || f.partial);
+        let decoded = matches!(&b.dsss, DsssResult::Frame(f) if f.fcs_ok)
+            || ofdm.is_some_and(|f| f.fcs_ok || f.partial);
         let kind = match (b.kind, decoded) {
             (_, true) => 0,
             (BurstKind::Dsss, false) => 1,
@@ -529,7 +563,12 @@ impl Decoder {
                 BurstKind::Other => c.other += 1,
             }
         }
-        self.timeline.push_back(BurstMark { t, dur_us: (dur * 1e6) as f32, kind, power_db: b.power_db });
+        self.timeline.push_back(BurstMark {
+            t,
+            dur_us: (dur * 1e6) as f32,
+            kind,
+            power_db: b.power_db,
+        });
         while self.timeline.len() > 4000 || self.timeline.front().is_some_and(|m| m.t < t - 2.0) {
             self.timeline.pop_front();
         }
@@ -622,7 +661,11 @@ impl Decoder {
             None => {}
         }
         if let Some((bytes, with_fcs, rate)) = good {
-            let m = if with_fcs { wifi::parse_mac(&bytes) } else { wifi::parse_mac_header(&bytes) };
+            let m = if with_fcs {
+                wifi::parse_mac(&bytes)
+            } else {
+                wifi::parse_mac_header(&bytes)
+            };
             if let Some(m) = m {
                 row.name = m.name;
                 row.src = m.addr2;
@@ -646,11 +689,18 @@ impl Decoder {
         if m.ftype != 2 || !m.to_ds || m.from_ds {
             return;
         }
-        let (Some(sta), Some(bssid)) = (m.addr2, m.addr1) else { return };
+        let (Some(sta), Some(bssid)) = (m.addr2, m.addr1) else {
+            return;
+        };
         if sta[0] & 1 != 0 {
             return; // group address: not a transmitter
         }
-        let s = self.stations.entry(sta).or_insert_with(|| WifiStation { mac: sta, bssid, rssi_db: rssi, ..Default::default() });
+        let s = self.stations.entry(sta).or_insert_with(|| WifiStation {
+            mac: sta,
+            bssid,
+            rssi_db: rssi,
+            ..Default::default()
+        });
         s.bssid = bssid;
         s.frames += 1;
         s.rssi_db = s.rssi_db * 0.8 + rssi * 0.2;
@@ -662,7 +712,11 @@ impl Decoder {
         match (m.ftype, m.subtype) {
             (0, 8) | (0, 5) => {
                 let Some(bssid) = m.addr3 else { return };
-                let n = self.networks.entry(bssid).or_insert_with(|| WifiNetwork { bssid, rssi_db: rssi, ..Default::default() });
+                let n = self.networks.entry(bssid).or_insert_with(|| WifiNetwork {
+                    bssid,
+                    rssi_db: rssi,
+                    ..Default::default()
+                });
                 if let Some(s) = &m.ssid {
                     if !s.is_empty() || n.ssid.is_empty() {
                         n.ssid = s.clone();
@@ -686,8 +740,16 @@ impl Decoder {
                     let d = (t - n.last_beacon_s) * 1000.0;
                     if n.last_beacon_s > 0.0 && d > 10.0 && d < 5000.0 {
                         // missed beacons make multiples of the interval: divide them out
-                        let per = if n.nominal_ms > 0.0 { d / (d / n.nominal_ms as f64).round().max(1.0) } else { d };
-                        n.measured_ms = if n.measured_ms == 0.0 { per as f32 } else { n.measured_ms * 0.8 + per as f32 * 0.2 };
+                        let per = if n.nominal_ms > 0.0 {
+                            d / (d / n.nominal_ms as f64).round().max(1.0)
+                        } else {
+                            d
+                        };
+                        n.measured_ms = if n.measured_ms == 0.0 {
+                            per as f32
+                        } else {
+                            n.measured_ms * 0.8 + per as f32 * 0.2
+                        };
                     }
                     n.last_beacon_s = t;
                 } else {
@@ -696,7 +758,11 @@ impl Decoder {
             }
             (0, 4) => {
                 let Some(mac) = m.addr2 else { return };
-                let c = self.clients.entry(mac).or_insert_with(|| WifiClient { mac, rssi_db: rssi, ..Default::default() });
+                let c = self.clients.entry(mac).or_insert_with(|| WifiClient {
+                    mac,
+                    rssi_db: rssi,
+                    ..Default::default()
+                });
                 if let Some(s) = &m.ssid {
                     if !c.probes.contains(s) && c.probes.len() < 8 {
                         c.probes.push(s.clone());
@@ -713,7 +779,10 @@ impl Decoder {
     // ---------------------------------------------------------------- BLE
 
     fn ble_block(&mut self, x: &[C32], center: u64) {
-        let ch = [37u8, 38, 39].into_iter().find(|&c| ble::adv_freq(c) - ble::TUNE_OFFSET == center).unwrap_or(0);
+        let ch = [37u8, 38, 39]
+            .into_iter()
+            .find(|&c| ble::adv_freq(c) - ble::TUNE_OFFSET == center)
+            .unwrap_or(0);
         self.channel = ch;
         if ch == 0 {
             return;
@@ -735,34 +804,72 @@ impl Decoder {
     fn ble_packet(&mut self, p: &BlePacket, t: f64, i: usize) {
         if !p.crc_ok {
             self.ble_per_ch[i].1 += 1;
-            self.ble_rows.push_front(BlePacketRow { t, channel: p.channel, pdu: "CRC error", addr: None, peer: None, name: None, rssi_db: p.rssi_db, crc_ok: false, bytes: p.payload.len() });
+            self.ble_rows.push_front(BlePacketRow {
+                t,
+                channel: p.channel,
+                pdu: "CRC error",
+                addr: None,
+                peer: None,
+                name: None,
+                rssi_db: p.rssi_db,
+                crc_ok: false,
+                bytes: p.payload.len(),
+            });
             self.ble_rows.truncate(300);
             return;
         }
         self.ble_per_ch[i].0 += 1;
         let a = ble::parse_adv(p);
         let pdu = ble::pdu_name(p.pdu_type());
-        self.ble_rows.push_front(BlePacketRow { t, channel: p.channel, pdu, addr: a.adv_addr, peer: a.peer_addr, name: a.name.clone(), rssi_db: p.rssi_db, crc_ok: true, bytes: p.payload.len() });
+        self.ble_rows.push_front(BlePacketRow {
+            t,
+            channel: p.channel,
+            pdu,
+            addr: a.adv_addr,
+            peer: a.peer_addr,
+            name: a.name.clone(),
+            rssi_db: p.rssi_db,
+            crc_ok: true,
+            bytes: p.payload.len(),
+        });
         self.ble_rows.truncate(300);
         self.ble_timeline.push_back((t, p.channel, p.rssi_db));
-        while self.ble_timeline.front().is_some_and(|e| e.0 < t - 10.0) || self.ble_timeline.len() > 5000 {
+        while self.ble_timeline.front().is_some_and(|e| e.0 < t - 10.0)
+            || self.ble_timeline.len() > 5000
+        {
             self.ble_timeline.pop_front();
         }
         // only the advertiser's own PDUs describe the device (SCAN_REQ/CONNECT_IND come from others)
         let own = matches!(p.pdu_type(), 0 | 1 | 2 | 4 | 6);
-        let (Some(addr), true) = (a.adv_addr, own) else { return };
+        let (Some(addr), true) = (a.adv_addr, own) else {
+            return;
+        };
         let random = p.tx_random();
-        let d = self.devices.entry((addr, random)).or_insert_with(|| BleDevice { addr, random, rssi_db: p.rssi_db, ..Default::default() });
+        let d = self
+            .devices
+            .entry((addr, random))
+            .or_insert_with(|| BleDevice {
+                addr,
+                random,
+                rssi_db: p.rssi_db,
+                ..Default::default()
+            });
         if let Some(n) = a.name {
             if !n.is_empty() {
                 d.name = Some(n);
             }
         }
         if let Some(c) = a.company {
-            d.company = Some(ble::company_name(c).map(|s| s.to_string()).unwrap_or(format!("0x{c:04X}")));
+            d.company = Some(
+                ble::company_name(c)
+                    .map(|s| s.to_string())
+                    .unwrap_or(format!("0x{c:04X}")),
+            );
         }
         for u in a.uuids16 {
-            let s = ble::service_name(u).map(|s| s.to_string()).unwrap_or(format!("{u:04X}"));
+            let s = ble::service_name(u)
+                .map(|s| s.to_string())
+                .unwrap_or(format!("{u:04X}"));
             if !d.services.contains(&s) && d.services.len() < 6 {
                 d.services.push(s);
             }
@@ -828,10 +935,17 @@ impl Decoder {
                     now: self.clock,
                     networks,
                     clients,
-                    channels: wifi::band_channels(band5).iter().filter_map(|c| self.chans.get(c).cloned()).collect(),
+                    channels: wifi::band_channels(band5)
+                        .iter()
+                        .filter_map(|c| self.chans.get(c).cloned())
+                        .collect(),
                     timeline: self.timeline.iter().copied().collect(),
                     frames: self.frames.iter().take(200).cloned().collect(),
-                    noise_db: self.wifi_rx.as_ref().map(|r| r.noise_db()).unwrap_or(-100.0),
+                    noise_db: self
+                        .wifi_rx
+                        .as_ref()
+                        .map(|r| r.noise_db())
+                        .unwrap_or(-100.0),
                     bursts_per_s: self.burst_count_window.len() as f32,
                     dropped_blocks: dropped,
                     frames_ok: self.frames_ok,
@@ -874,7 +988,16 @@ mod tests {
     use crate::dsp::wifi::tests::{beacon_psdu, dsss_packet};
 
     fn params(mode: Mode) -> WirelessParams {
-        WirelessParams { mode, wifi_channel: 6, wifi_band5: false, wifi_scan: false, wifi_dwell_ms: 400, threshold_db: 8.0, ble_channel: 37, ble_dwell_ms: 2000 }
+        WirelessParams {
+            mode,
+            wifi_channel: 6,
+            wifi_band5: false,
+            wifi_scan: false,
+            wifi_dwell_ms: 400,
+            threshold_db: 8.0,
+            ble_channel: 37,
+            ble_dwell_ms: 2000,
+        }
     }
 
     #[test]
@@ -884,7 +1007,11 @@ mod tests {
         let mut x = Vec::new();
         // two networks, beacons every ~102 ms (padded with noise-only samples)
         for k in 0..6 {
-            let (name, b) = if k % 2 == 0 { ("Home", [2, 1, 1, 1, 1, 1]) } else { ("Garden", [2, 2, 2, 2, 2, 2]) };
+            let (name, b) = if k % 2 == 0 {
+                ("Home", [2, 1, 1, 1, 1, 1])
+            } else {
+                ("Garden", [2, 2, 2, 2, 2, 2])
+            };
             let pk = dsss_packet(&beacon_psdu(name, b, 6), false, 0.0, 15.0, 0.0, k as u64);
             x.extend_from_slice(&pk);
             let pad = 1_024_000 - pk.len();
@@ -907,10 +1034,18 @@ mod tests {
         let home = w.networks.iter().find(|n| n.ssid == "Home").unwrap();
         assert_eq!(home.beacons, 3);
         assert_eq!(home.security, "WPA2");
-        assert!((home.measured_ms - 102.4).abs() < 3.0, "measured {}", home.measured_ms);
+        assert!(
+            (home.measured_ms - 102.4).abs() < 3.0,
+            "measured {}",
+            home.measured_ms
+        );
         assert_eq!(w.frames_ok, 6);
         let c6 = &w.channels[5];
-        assert!(c6.busy_pct() > 1.0 && c6.busy_pct() < 10.0, "busy {}", c6.busy_pct());
+        assert!(
+            c6.busy_pct() > 1.0 && c6.busy_pct() < 10.0,
+            "busy {}",
+            c6.busy_pct()
+        );
         assert_eq!(c6.dsss, 6);
     }
 
@@ -927,7 +1062,12 @@ mod tests {
         d.block(&vec![C32::new(0.0, 0.0); 131_072], center, RATE);
         let mut x = Vec::new();
         for k in 0..3 {
-            let pk = channel(&ofdm_packet(&beacon_psdu("Home-5G", [2, 5, 5, 5, 5, 5], 44), 6), 52_000.0, 22.0, k + 1);
+            let pk = channel(
+                &ofdm_packet(&beacon_psdu("Home-5G", [2, 5, 5, 5, 5, 5], 44), 6),
+                52_000.0,
+                22.0,
+                k + 1,
+            );
             x.extend_from_slice(&pk);
             let tail = pk[..800].to_vec();
             for i in 0..(2_048_000 - pk.len()) {
@@ -942,7 +1082,11 @@ mod tests {
         let w = st.wifi.as_ref().unwrap();
         assert_eq!(w.channel, 44);
         assert_eq!(w.channels.len(), 24);
-        let n = w.networks.iter().find(|n| n.ssid == "Home-5G").expect("network");
+        let n = w
+            .networks
+            .iter()
+            .find(|n| n.ssid == "Home-5G")
+            .expect("network");
         assert_eq!(n.channel, 44);
         assert_eq!(n.rate_kbps, 6000);
         assert_eq!(n.beacons, 3);
@@ -957,7 +1101,13 @@ mod tests {
         let mut d = Decoder::new(status.clone(), params(Mode::Bt), Arc::new(Mutex::new(0)));
         let center = crate::dsp::ble::adv_freq(37) - crate::dsp::ble::TUNE_OFFSET;
         d.block(&vec![C32::new(0.0, 0.0); 131_072], center, RATE);
-        let one = ble_signal(&adv_pdu([0xC0, 1, 2, 3, 4, 5], "ESP32"), 37, 20_000.0, 20.0, 1);
+        let one = ble_signal(
+            &adv_pdu([0xC0, 1, 2, 3, 4, 5], "ESP32"),
+            37,
+            20_000.0,
+            20.0,
+            1,
+        );
         let mut x = Vec::new();
         for _ in 0..4 {
             x.extend_from_slice(&one);
@@ -976,7 +1126,11 @@ mod tests {
         assert_eq!(dev.company.as_deref(), Some("Espressif"));
         assert!(dev.random);
         assert!(dev.count >= 3);
-        assert!((dev.interval_ms - 100.0).abs() < 2.0, "interval {}", dev.interval_ms);
+        assert!(
+            (dev.interval_ms - 100.0).abs() < 2.0,
+            "interval {}",
+            dev.interval_ms
+        );
     }
 }
 
@@ -986,7 +1140,11 @@ mod recorded {
     fn load(env: &str) -> Option<Vec<C32>> {
         let p = std::env::var(env).ok()?;
         let b = std::fs::read(p).ok()?;
-        Some(b.chunks_exact(2).map(|c| C32::new(c[0] as i8 as f32 / 128.0, c[1] as i8 as f32 / 128.0)).collect())
+        Some(
+            b.chunks_exact(2)
+                .map(|c| C32::new(c[0] as i8 as f32 / 128.0, c[1] as i8 as f32 / 128.0))
+                .collect(),
+        )
     }
     /// RFA_WIFI=path.cs8 cargo test --release recorded -- --ignored --nocapture
     #[test]
@@ -999,12 +1157,20 @@ mod recorded {
         for b in x.chunks(131_072) {
             rx.process(b, &mut out);
         }
-        eprintln!("{} s of signal in {:?}, noise {:.1} dBFS, busy {:.1} %", x.len() as f64 / 20e6, t.elapsed(), rx.noise_db(), 100.0 * rx.busy as f64 / x.len() as f64);
+        eprintln!(
+            "{} s of signal in {:?}, noise {:.1} dBFS, busy {:.1} %",
+            x.len() as f64 / 20e6,
+            t.elapsed(),
+            rx.noise_db(),
+            100.0 * rx.busy as f64 / x.len() as f64
+        );
         let mut kinds = HashMap::new();
         for b in &out {
             let k = match &b.dsss {
                 DsssResult::Frame(f) if f.fcs_ok => format!("DSSS ok {}k", f.rate_kbps),
-                DsssResult::Frame(f) => format!("DSSS FCS bad {}k short={}", f.rate_kbps, f.short_preamble),
+                DsssResult::Frame(f) => {
+                    format!("DSSS FCS bad {}k short={}", f.rate_kbps, f.short_preamble)
+                }
                 DsssResult::NoSfd => "DSSS no SFD".into(),
                 DsssResult::BadHeader => "DSSS bad header".into(),
                 DsssResult::None => format!("{:?}", b.kind),
@@ -1018,8 +1184,18 @@ mod recorded {
         }
         if let Ok(w) = std::env::var("RFA_AROUND") {
             for t0 in w.split(',').map(|v| v.parse::<f64>().unwrap()) {
-                for b in out.iter().filter(|b| (b.start as f64 / 20e6 - t0).abs() < 0.004) {
-                    eprintln!("  near {t0}: t {:8.5} {:6.0} µs {:6.1} dB {:?} stf {:.2}", b.start as f64 / 20e6, b.len as f64 / 20.0, b.power_db, b.kind, 0.0);
+                for b in out
+                    .iter()
+                    .filter(|b| (b.start as f64 / 20e6 - t0).abs() < 0.004)
+                {
+                    eprintln!(
+                        "  near {t0}: t {:8.5} {:6.0} µs {:6.1} dB {:?} stf {:.2}",
+                        b.start as f64 / 20e6,
+                        b.len as f64 / 20.0,
+                        b.power_db,
+                        b.kind,
+                        0.0
+                    );
                 }
             }
         }
@@ -1028,7 +1204,21 @@ mod recorded {
         for b in &out {
             if let Some(r) = &b.ofdm {
                 let k = match r {
-                    crate::dsp::ofdm::OfdmResult::Frame(f) if f.kind == crate::dsp::ofdm::OfdmKind::Legacy => format!("OFDM legacy {} Mb/s fcs {} partial {} {:?}", f.rate_mbps, f.fcs_ok, f.partial, if f.fcs_ok || f.partial { wifi::parse_mac_header(&f.psdu).map(|m| m.name) } else { None }),
+                    crate::dsp::ofdm::OfdmResult::Frame(f)
+                        if f.kind == crate::dsp::ofdm::OfdmKind::Legacy =>
+                    {
+                        format!(
+                            "OFDM legacy {} Mb/s fcs {} partial {} {:?}",
+                            f.rate_mbps,
+                            f.fcs_ok,
+                            f.partial,
+                            if f.fcs_ok || f.partial {
+                                wifi::parse_mac_header(&f.psdu).map(|m| m.name)
+                            } else {
+                                None
+                            }
+                        )
+                    }
                     crate::dsp::ofdm::OfdmResult::Frame(f) => format!("OFDM {:?}", f.kind),
                     r => format!("{r:?}"),
                 };
@@ -1039,8 +1229,28 @@ mod recorded {
             for b in &out {
                 if let Some(crate::dsp::ofdm::OfdmResult::Frame(f)) = &b.ofdm {
                     if f.kind == crate::dsp::ofdm::OfdmKind::Legacy && f.rate_mbps == 6 {
-                        let m = if f.fcs_ok || f.partial { wifi::parse_mac(&f.psdu).map(|m| format!("{} {:?} {:?}", m.name, m.ssid, m.addr2.map(|a| wifi::fmt_mac(&a)))) } else { None };
-                        eprintln!("  t {:8.4} {:6.0} µs {:6.1} dB len {:4} fcs {} snr {:.0} {:?}", b.start as f64 / 20e6, b.len as f64 / 20.0, b.power_db, f.length, f.fcs_ok, f.snr_db, m);
+                        let m = if f.fcs_ok || f.partial {
+                            wifi::parse_mac(&f.psdu).map(|m| {
+                                format!(
+                                    "{} {:?} {:?}",
+                                    m.name,
+                                    m.ssid,
+                                    m.addr2.map(|a| wifi::fmt_mac(&a))
+                                )
+                            })
+                        } else {
+                            None
+                        };
+                        eprintln!(
+                            "  t {:8.4} {:6.0} µs {:6.1} dB len {:4} fcs {} snr {:.0} {:?}",
+                            b.start as f64 / 20e6,
+                            b.len as f64 / 20.0,
+                            b.power_db,
+                            f.length,
+                            f.fcs_ok,
+                            f.snr_db,
+                            m
+                        );
                     }
                 }
             }
@@ -1052,10 +1262,21 @@ mod recorded {
         }
         for b in out.iter().filter(|b| b.kind == BurstKind::Dsss).take(0) {
             let desc = match &b.dsss {
-                DsssResult::Frame(f) => format!("{}k len {} fcs {} {:?}", f.rate_kbps, f.psdu.len(), f.fcs_ok, wifi::parse_mac(&f.psdu).map(|m| (m.name, m.ssid))),
+                DsssResult::Frame(f) => format!(
+                    "{}k len {} fcs {} {:?}",
+                    f.rate_kbps,
+                    f.psdu.len(),
+                    f.fcs_ok,
+                    wifi::parse_mac(&f.psdu).map(|m| (m.name, m.ssid))
+                ),
                 r => format!("{r:?}"),
             };
-            eprintln!("t {:8.4}  {:6.0} µs  {:6.1} dB  {desc}", b.start as f64 / 20e6, b.len as f64 / 20.0, b.power_db);
+            eprintln!(
+                "t {:8.4}  {:6.0} µs  {:6.1} dB  {desc}",
+                b.start as f64 / 20e6,
+                b.len as f64 / 20.0,
+                b.power_db
+            );
         }
     }
     #[test]
@@ -1068,10 +1289,25 @@ mod recorded {
             rx.process(b, &mut out);
         }
         let good = out.iter().filter(|p| p.crc_ok).count();
-        eprintln!("packets {} good {} bad {}", out.len(), good, out.len() - good);
+        eprintln!(
+            "packets {} good {} bad {}",
+            out.len(),
+            good,
+            out.len() - good
+        );
         for p in out.iter().take(60) {
             let a = ble::parse_adv(p);
-            eprintln!("t {:8.4} ok {} {:16} len {:2} rssi {:6.1} cfo {:7.0} {:?} {:?}", p.t as f64 / 20e6, p.crc_ok, ble::pdu_name(p.pdu_type()), p.payload.len(), p.rssi_db, p.cfo_hz, a.adv_addr.map(|a| ble::fmt_addr(&a)), a.name);
+            eprintln!(
+                "t {:8.4} ok {} {:16} len {:2} rssi {:6.1} cfo {:7.0} {:?} {:?}",
+                p.t as f64 / 20e6,
+                p.crc_ok,
+                ble::pdu_name(p.pdu_type()),
+                p.payload.len(),
+                p.rssi_db,
+                p.cfo_hz,
+                a.adv_addr.map(|a| ble::fmt_addr(&a)),
+                a.name
+            );
         }
     }
 }
@@ -1083,9 +1319,14 @@ mod profile {
     #[test]
     #[ignore]
     fn profile_wifi() {
-        let Some(p) = std::env::var("RFA_WIFI").ok() else { return };
+        let Some(p) = std::env::var("RFA_WIFI").ok() else {
+            return;
+        };
         let b = std::fs::read(p).unwrap();
-        let x: Vec<C32> = b.chunks_exact(2).map(|c| C32::new(c[0] as i8 as f32 / 128.0, c[1] as i8 as f32 / 128.0)).collect();
+        let x: Vec<C32> = b
+            .chunks_exact(2)
+            .map(|c| C32::new(c[0] as i8 as f32 / 128.0, c[1] as i8 as f32 / 128.0))
+            .collect();
         // detector only
         let mut rx = WifiReceiver::new(8.0);
         let t = Instant::now();
@@ -1110,17 +1351,31 @@ mod profile {
             bursts = std::mem::take(&mut r2.captured);
         }
         let t1 = Instant::now();
-        for b in &bursts { std::hint::black_box(wifi::dsss_demod(b)); }
+        for b in &bursts {
+            std::hint::black_box(wifi::dsss_demod(b));
+        }
         let td = t1.elapsed();
         let t2 = Instant::now();
-        for b in &bursts { std::hint::black_box(wifi::ofdm_stf_score(b)); }
+        for b in &bursts {
+            std::hint::black_box(wifi::ofdm_stf_score(b));
+        }
         let ts = t2.elapsed();
         let t3 = Instant::now();
-        for b in &bursts { if wifi::ofdm_stf_score(b) > 0.7 { std::hint::black_box(crate::dsp::ofdm::ofdm_demod_opts(b, true)); } }
+        for b in &bursts {
+            if wifi::ofdm_stf_score(b) > 0.7 {
+                std::hint::black_box(crate::dsp::ofdm::ofdm_demod_opts(b, true));
+            }
+        }
         let to = t3.elapsed();
         let t4 = Instant::now();
-        for b in &bursts { if wifi::ofdm_stf_score(b) > 0.7 { std::hint::black_box(crate::dsp::ofdm::ofdm_demod_opts(b, false)); } }
+        for b in &bursts {
+            if wifi::ofdm_stf_score(b) > 0.7 {
+                std::hint::black_box(crate::dsp::ofdm::ofdm_demod_opts(b, false));
+            }
+        }
         let tl = t4.elapsed();
-        eprintln!("{n} bursts; total {total:?}; dsss {td:?}; stf {ts:?}; ofdm full {to:?}; ofdm L-SIG only {tl:?}");
+        eprintln!(
+            "{n} bursts; total {total:?}; dsss {td:?}; stf {ts:?}; ofdm full {to:?}; ofdm L-SIG only {tl:?}"
+        );
     }
 }

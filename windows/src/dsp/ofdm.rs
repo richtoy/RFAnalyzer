@@ -75,7 +75,8 @@ pub enum OfdmResult {
 
 /// LTF, subcarriers -26..26.
 const LTF: [i8; 53] = [
-    1, 1, -1, -1, 1, 1, -1, 1, -1, 1, 1, 1, 1, 1, 1, -1, -1, 1, 1, -1, 1, -1, 1, 1, 1, 1, 0, 1, -1, -1, 1, 1, -1, 1, -1, 1, -1, -1, -1, -1, -1, 1, 1, -1, -1, 1, -1, 1, -1, 1, 1, 1, 1,
+    1, 1, -1, -1, 1, 1, -1, 1, -1, 1, 1, 1, 1, 1, 1, -1, -1, 1, 1, -1, 1, -1, 1, 1, 1, 1, 0, 1, -1,
+    -1, 1, 1, -1, 1, -1, 1, -1, -1, -1, -1, -1, 1, 1, -1, -1, 1, -1, 1, -1, 1, 1, 1, 1,
 ];
 const PILOT_K: [i32; 4] = [-21, -7, 7, 21];
 const PILOT_V: [f32; 4] = [1.0, 1.0, 1.0, -1.0];
@@ -139,7 +140,13 @@ fn rate_from_bits(r: [u8; 4]) -> Option<Rate> {
         2 => cbps * 2 / 3,
         _ => cbps * 3 / 4,
     };
-    Some(Rate { mbps, bpsc, cbps, dbps, punct })
+    Some(Rate {
+        mbps,
+        bpsc,
+        cbps,
+        dbps,
+        punct,
+    })
 }
 
 /// Interleaver: coded bit k of a symbol is sent at position j = perm[k].
@@ -180,8 +187,19 @@ struct Trellis {
 fn trellis() -> &'static Trellis {
     static T: std::sync::OnceLock<Trellis> = std::sync::OnceLock::new();
     T.get_or_init(|| {
-        let sign = |r: usize, g: u32| if (r as u32 & g).count_ones() & 1 == 1 { 1.0 } else { -1.0 };
-        let mut t = Trellis { s0a: [0.0; 64], s0b: [0.0; 64], s1a: [0.0; 64], s1b: [0.0; 64] };
+        let sign = |r: usize, g: u32| {
+            if (r as u32 & g).count_ones() & 1 == 1 {
+                1.0
+            } else {
+                -1.0
+            }
+        };
+        let mut t = Trellis {
+            s0a: [0.0; 64],
+            s0b: [0.0; 64],
+            s1a: [0.0; 64],
+            s1b: [0.0; 64],
+        };
         for ns in 0..64 {
             let r0 = ((ns >> 1) << 1) | (ns & 1);
             let r1 = (((ns >> 1) | 32) << 1) | (ns & 1);
@@ -239,7 +257,12 @@ fn depuncture(llr: &[f32], punct: u8) -> Vec<f32> {
             // per 2 input bits: A0 B0 A1 (B1 dropped)
             let mut o = Vec::with_capacity(llr.len() * 4 / 3 + 4);
             for c in llr.chunks(3) {
-                o.extend_from_slice(&[c[0], *c.get(1).unwrap_or(&0.0), *c.get(2).unwrap_or(&0.0), 0.0]);
+                o.extend_from_slice(&[
+                    c[0],
+                    *c.get(1).unwrap_or(&0.0),
+                    *c.get(2).unwrap_or(&0.0),
+                    0.0,
+                ]);
             }
             o
         }
@@ -368,11 +391,15 @@ pub fn ofdm_demod_opts(x: &[C32], payload: bool) -> OfdmResult {
 }
 
 fn demod_inner(x: &[C32], payload: bool) -> OfdmResult {
-    let Some((mut y, sync)) = synchronise(x) else { return OfdmResult::NoSync };
+    let Some((mut y, sync)) = synchronise(x) else {
+        return OfdmResult::NoSync;
+    };
     let pp = pilot_polarity();
     // ---- L-SIG
     let sig_at = sync.t1 + 128;
-    let Some(sig_sym) = equalised(&y, sig_at, &sync.h, pp[0]) else { return OfdmResult::BadSignal };
+    let Some(sig_sym) = equalised(&y, sig_at, &sync.h, pp[0]) else {
+        return OfdmResult::BadSignal;
+    };
     let mut llr = Vec::with_capacity(48);
     for d in 0..48 {
         let (v, w) = sig_sym[d];
@@ -385,7 +412,9 @@ fn demod_inner(x: &[C32], payload: bool) -> OfdmResult {
     if parity != bits[17] || bits[18..24].iter().any(|&b| b != 0) || bits[4] != 0 {
         return OfdmResult::BadSignal;
     }
-    let Some(rate) = rate_from_bits([bits[0], bits[1], bits[2], bits[3]]) else { return OfdmResult::BadSignal };
+    let Some(rate) = rate_from_bits([bits[0], bits[1], bits[2], bits[3]]) else {
+        return OfdmResult::BadSignal;
+    };
     let length = (0..12).fold(0u16, |v, i| v | ((bits[5 + i] as u16) << i));
     if length == 0 {
         return OfdmResult::BadSignal;
@@ -396,10 +425,14 @@ fn demod_inner(x: &[C32], payload: bool) -> OfdmResult {
         let s1 = equalised(&y, sig_at + 80, &sync.h, pp[1]);
         let s2 = equalised(&y, sig_at + 160, &sync.h, pp[2]);
         let rot = |s: &Option<Vec<(C32, f32)>>| -> f32 {
-            s.as_ref().map(|v| {
-                let (re, im) = v.iter().fold((0f32, 0f32), |a, (c, _)| (a.0 + c.re * c.re, a.1 + c.im * c.im));
-                im / re.max(1e-12)
-            }).unwrap_or(0.0)
+            s.as_ref()
+                .map(|v| {
+                    let (re, im) = v.iter().fold((0f32, 0f32), |a, (c, _)| {
+                        (a.0 + c.re * c.re, a.1 + c.im * c.im)
+                    });
+                    im / re.max(1e-12)
+                })
+                .unwrap_or(0.0)
         };
         if rot(&s1) > 2.0 {
             kind = OfdmKind::Ht;
@@ -418,15 +451,33 @@ fn demod_inner(x: &[C32], payload: bool) -> OfdmResult {
             }
         }
     }
-    let mut frame = OfdmFrame { kind, rate_mbps: rate.mbps, length, psdu: Vec::new(), fcs_ok: false, partial: false, payload_read: false, cfo_hz: sync.cfo_hz, snr_db: sync.snr_db };
+    let mut frame = OfdmFrame {
+        kind,
+        rate_mbps: rate.mbps,
+        length,
+        psdu: Vec::new(),
+        fcs_ok: false,
+        partial: false,
+        payload_read: false,
+        cfo_hz: sync.cfo_hz,
+        snr_db: sync.snr_db,
+    };
     if kind != OfdmKind::Legacy || !payload {
         return OfdmResult::Frame(frame);
     }
     // ---- DATA (legacy)
     let partial = length > FULL_DECODE_MAX;
-    let keep = if partial { HEADER_BYTES } else { length as usize };
+    let keep = if partial {
+        HEADER_BYTES
+    } else {
+        length as usize
+    };
     // a partial decode runs on past the header so the Viterbi path has settled there
-    let nbits = if partial { 16 + 8 * HEADER_BYTES + 96 } else { 16 + 8 * length as usize + 6 };
+    let nbits = if partial {
+        16 + 8 * HEADER_BYTES + 96
+    } else {
+        16 + 8 * length as usize + 6
+    };
     let nsym = nbits.div_ceil(rate.dbps);
     let end = sig_at + 80 * (1 + nsym);
     if end > y.len() {
@@ -437,7 +488,9 @@ fn demod_inner(x: &[C32], payload: bool) -> OfdmResult {
     let mut coded = Vec::with_capacity(nsym * rate.cbps);
     let mut sym_llr = Vec::with_capacity(rate.cbps);
     for i in 0..nsym {
-        let Some(s) = equalised(&y, sig_at + 80 * (1 + i), &sync.h, pp[(1 + i) % 127]) else { return OfdmResult::Frame(frame) };
+        let Some(s) = equalised(&y, sig_at + 80 * (1 + i), &sync.h, pp[(1 + i) % 127]) else {
+            return OfdmResult::Frame(frame);
+        };
         sym_llr.clear();
         for (v, w) in &s {
             demap(*v, rate.bpsc, *w, &mut sym_llr);
@@ -463,7 +516,8 @@ fn demod_inner(x: &[C32], payload: bool) -> OfdmResult {
     frame.payload_read = true;
     frame.fcs_ok = !partial && psdu.len() >= 5 && {
         let n = psdu.len() - 4;
-        super::wifi::crc32(&psdu[..n]) == u32::from_le_bytes([psdu[n], psdu[n + 1], psdu[n + 2], psdu[n + 3]])
+        super::wifi::crc32(&psdu[..n])
+            == u32::from_le_bytes([psdu[n], psdu[n + 1], psdu[n + 2], psdu[n + 3]])
     };
     frame.psdu = psdu;
     OfdmResult::Frame(frame)
@@ -526,7 +580,11 @@ fn synchronise(x: &[C32]) -> Option<(Vec<C32>, Sync)> {
         }
     }
     // the LTF has two identical symbols: the peak may be the second one
-    let t1 = if bp >= 64 && corr(bp - 64, &y) > 0.6 * best { bp - 64 } else { bp };
+    let t1 = if bp >= 64 && corr(bp - 64, &y) > 0.6 * best {
+        bp - 64
+    } else {
+        bp
+    };
     if t1 + 128 + 80 > x.len() || t1 + 128 > y.len() {
         return None;
     }
@@ -559,7 +617,16 @@ fn synchronise(x: &[C32]) -> Option<(Vec<C32>, Sync)> {
     }
     let snr_db = 10.0 * (sig / noise.max(1e-12)).log10();
     let cfo_hz = total * 20e6;
-    Some((y, Sync { t1, h, cfo_hz, snr_db, cps: total }))
+    Some((
+        y,
+        Sync {
+            t1,
+            h,
+            cfo_hz,
+            snr_db,
+            cps: total,
+        },
+    ))
 }
 
 /// FFT of the symbol whose cyclic prefix starts at `at`, equalised and phase-corrected with
@@ -577,13 +644,21 @@ fn equalised(y: &[C32], at: usize, h: &[C32; 64], polarity: f32) -> Option<Vec<(
         cpe += f[b] * (h[b] * (PILOT_V[p] * polarity)).conj();
     }
     let rot = C32::from_polar(1.0, -cpe.arg());
-    Some((0..48).map(|d| {
-        let b = bin(data_k(d));
-        let hb = h[b];
-        let w = hb.norm_sqr();
-        let v = if w > 1e-12 { f[b] * rot / hb } else { C32::new(0.0, 0.0) };
-        (v, w)
-    }).collect())
+    Some(
+        (0..48)
+            .map(|d| {
+                let b = bin(data_k(d));
+                let hb = h[b];
+                let w = hb.norm_sqr();
+                let v = if w > 1e-12 {
+                    f[b] * rot / hb
+                } else {
+                    C32::new(0.0, 0.0)
+                };
+                (v, w)
+            })
+            .collect(),
+    )
 }
 
 // ------------------------------------------------------------------ test transmitter
@@ -595,11 +670,28 @@ pub mod tests {
     fn map(bits: &[u8], bpsc: usize) -> C32 {
         let lvl = |b: &[u8]| -> f32 {
             match b.len() {
-                1 => if b[0] == 1 { 1.0 } else { -1.0 },
-                2 => match (b[0], b[1]) { (0, 0) => -3.0, (0, 1) => -1.0, (1, 1) => 1.0, _ => 3.0 },
+                1 => {
+                    if b[0] == 1 {
+                        1.0
+                    } else {
+                        -1.0
+                    }
+                }
+                2 => match (b[0], b[1]) {
+                    (0, 0) => -3.0,
+                    (0, 1) => -1.0,
+                    (1, 1) => 1.0,
+                    _ => 3.0,
+                },
                 _ => match (b[0], b[1], b[2]) {
-                    (0, 0, 0) => -7.0, (0, 0, 1) => -5.0, (0, 1, 1) => -3.0, (0, 1, 0) => -1.0,
-                    (1, 1, 0) => 1.0, (1, 1, 1) => 3.0, (1, 0, 1) => 5.0, _ => 7.0,
+                    (0, 0, 0) => -7.0,
+                    (0, 0, 1) => -5.0,
+                    (0, 1, 1) => -3.0,
+                    (0, 1, 0) => -1.0,
+                    (1, 1, 0) => 1.0,
+                    (1, 1, 1) => 3.0,
+                    (1, 0, 1) => 5.0,
+                    _ => 7.0,
                 },
             }
         };
@@ -639,7 +731,10 @@ pub mod tests {
     fn puncture(c: &[u8], punct: u8) -> Vec<u8> {
         match punct {
             2 => c.chunks(4).flat_map(|g| g[..3].to_vec()).collect(),
-            3 => c.chunks(6).flat_map(|g| vec![g[0], g[1], g[2], g[5]]).collect(),
+            3 => c
+                .chunks(6)
+                .flat_map(|g| vec![g[0], g[1], g[2], g[5]])
+                .collect(),
             _ => c.to_vec(),
         }
     }
@@ -647,7 +742,16 @@ pub mod tests {
     /// A legacy OFDM packet (preamble, L-SIG, data) at 20 MS/s.
     pub fn ofdm_packet(psdu: &[u8], mbps: u8) -> Vec<C32> {
         let rate_bits = |m: u8| -> [u8; 4] {
-            match m { 6 => [1, 1, 0, 1], 9 => [1, 1, 1, 1], 12 => [0, 1, 0, 1], 18 => [0, 1, 1, 1], 24 => [1, 0, 0, 1], 36 => [1, 0, 1, 1], 48 => [0, 0, 0, 1], _ => [0, 0, 1, 1] }
+            match m {
+                6 => [1, 1, 0, 1],
+                9 => [1, 1, 1, 1],
+                12 => [0, 1, 0, 1],
+                18 => [0, 1, 1, 1],
+                24 => [1, 0, 0, 1],
+                36 => [1, 0, 1, 1],
+                48 => [0, 0, 0, 1],
+                _ => [0, 0, 1, 1],
+            }
         };
         let rb = rate_bits(mbps);
         let rate = rate_from_bits(rb).unwrap();
@@ -655,7 +759,20 @@ pub mod tests {
         let mut out = Vec::new();
         // STF
         let mut s = [C32::new(0.0, 0.0); 64];
-        let stf_k = [(-24, 1.0), (-20, -1.0), (-16, 1.0), (-12, -1.0), (-8, -1.0), (-4, 1.0), (4, -1.0), (8, -1.0), (12, 1.0), (16, 1.0), (20, 1.0), (24, 1.0)];
+        let stf_k = [
+            (-24, 1.0),
+            (-20, -1.0),
+            (-16, 1.0),
+            (-12, -1.0),
+            (-8, -1.0),
+            (-4, 1.0),
+            (4, -1.0),
+            (8, -1.0),
+            (12, 1.0),
+            (16, 1.0),
+            (20, 1.0),
+            (24, 1.0),
+        ];
         for (k, v) in stf_k {
             s[bin(k)] = C32::new(v, v) * (13f32 / 6.0).sqrt();
         }
@@ -723,7 +840,15 @@ pub mod tests {
         let mut x = vec![C32::new(0.0, 0.0); 1000];
         x.extend_from_slice(sig);
         x.extend(vec![C32::new(0.0, 0.0); 1000]);
-        let echo: Vec<C32> = (0..x.len()).map(|n| if n >= 3 { x[n - 3] * C32::new(0.25, -0.15) } else { C32::new(0.0, 0.0) }).collect();
+        let echo: Vec<C32> = (0..x.len())
+            .map(|n| {
+                if n >= 3 {
+                    x[n - 3] * C32::new(0.25, -0.15)
+                } else {
+                    C32::new(0.0, 0.0)
+                }
+            })
+            .collect();
         let p: f32 = sig.iter().map(|v| v.norm_sqr()).sum::<f32>() / sig.len() as f32;
         let sigma = (p / 10f32.powf(snr_db / 10.0) / 2.0).sqrt();
         let mut s = seed;
@@ -734,15 +859,26 @@ pub mod tests {
             let u2 = (s >> 8) as f32 / (1 << 24) as f32;
             (-2.0 * u1.ln()).sqrt() * (std::f32::consts::TAU * u2).cos()
         };
-        x.iter().zip(&echo).enumerate().map(|(n, (a, e))| {
-            (a + e) * C32::from_polar(1.0, std::f32::consts::TAU * cfo_hz * n as f32 / 20e6) + C32::new(g() * sigma, g() * sigma)
-        }).collect()
+        x.iter()
+            .zip(&echo)
+            .enumerate()
+            .map(|(n, (a, e))| {
+                (a + e) * C32::from_polar(1.0, std::f32::consts::TAU * cfo_hz * n as f32 / 20e6)
+                    + C32::new(g() * sigma, g() * sigma)
+            })
+            .collect()
     }
 
     #[test]
     fn viterbi_round_trip() {
-        let bits: Vec<u8> = (0..200).map(|i| ((i * 7 + i / 3) % 2) as u8).chain([0u8; 6]).collect();
-        let llr: Vec<f32> = conv_encode(&bits).iter().map(|&b| if b == 1 { 1.0 } else { -1.0 }).collect();
+        let bits: Vec<u8> = (0..200)
+            .map(|i| ((i * 7 + i / 3) % 2) as u8)
+            .chain([0u8; 6])
+            .collect();
+        let llr: Vec<f32> = conv_encode(&bits)
+            .iter()
+            .map(|&b| if b == 1 { 1.0 } else { -1.0 })
+            .collect();
         assert_eq!(viterbi(&llr, bits.len()), bits);
     }
 
@@ -759,7 +895,9 @@ pub mod tests {
             let snr = 8.0 + 3.5 * i as f32;
             let x = channel(&ofdm_packet(&psdu, mbps), 37_000.0, snr, i as u32 + 1);
             let r = ofdm_demod(&x[1000 - 40..]);
-            let OfdmResult::Frame(f) = r else { panic!("{mbps} Mbit/s: {r:?}") };
+            let OfdmResult::Frame(f) = r else {
+                panic!("{mbps} Mbit/s: {r:?}")
+            };
             assert_eq!(f.rate_mbps, mbps);
             assert_eq!(f.kind, OfdmKind::Legacy);
             assert!(f.fcs_ok, "{mbps} Mbit/s FCS");
@@ -771,8 +909,13 @@ pub mod tests {
     #[test]
     fn mirrored_iq_is_handled() {
         let psdu = super::super::wifi::tests::beacon_psdu("mirror", [0x02, 9, 9, 9, 9, 9], 44);
-        let x: Vec<C32> = channel(&ofdm_packet(&psdu, 6), -20_000.0, 20.0, 5).iter().map(|v| v.conj()).collect();
-        let OfdmResult::Frame(f) = ofdm_demod(&x[960..]) else { panic!() };
+        let x: Vec<C32> = channel(&ofdm_packet(&psdu, 6), -20_000.0, 20.0, 5)
+            .iter()
+            .map(|v| v.conj())
+            .collect();
+        let OfdmResult::Frame(f) = ofdm_demod(&x[960..]) else {
+            panic!()
+        };
         assert!(f.fcs_ok);
     }
 }
@@ -783,7 +926,9 @@ mod bench {
     #[ignore]
     fn viterbi_speed() {
         let n = 12_000;
-        let llr: Vec<f32> = (0..2 * n).map(|i| if (i * 7919) % 3 == 0 { 1.0 } else { -1.0 }).collect();
+        let llr: Vec<f32> = (0..2 * n)
+            .map(|i| if (i * 7919) % 3 == 0 { 1.0 } else { -1.0 })
+            .collect();
         let t = std::time::Instant::now();
         for _ in 0..20 {
             std::hint::black_box(super::viterbi(&llr, n));

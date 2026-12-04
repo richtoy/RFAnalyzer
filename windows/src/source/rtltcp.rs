@@ -4,18 +4,21 @@
 //! big-endian), then an endless stream of unsigned 8-bit IQ. Control goes the other way as
 //! 5-byte commands: 1 byte command id + a big-endian u32 parameter (see `cmd` calls).
 
-use super::{convert_u8, hw_freq, IqBlock, Source};
+use super::{IqBlock, Source, convert_u8, hw_freq};
 use crate::settings::{FileFormat, SourceConfig};
 use crossbeam_channel::Sender;
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
 /// R820T gain steps in tenths of dB (rtl_tcp doesn't report them, so use the common tuner's).
-const R820T_GAINS: [i32; 29] = [0, 9, 14, 27, 37, 77, 87, 125, 144, 157, 166, 197, 207, 229, 254, 280, 297, 328, 338, 364, 372, 386, 402, 421, 434, 439, 445, 480, 496];
+const R820T_GAINS: [i32; 29] = [
+    0, 9, 14, 27, 37, 77, 87, 125, 144, 157, 166, 197, 207, 229, 254, 280, 297, 328, 338, 364, 372,
+    386, 402, 421, 434, 439, 445, 480, 496,
+];
 
 pub struct RtlTcpSource {
     /// Control side of the socket (the reader thread has its own clone for reading).
@@ -37,11 +40,14 @@ impl RtlTcpSource {
             .map_err(|e| format!("rtl_tcp: bad address: {e}"))?
             .next()
             .ok_or("rtl_tcp: bad address")?;
-        let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(4)).map_err(|e| format!("rtl_tcp: could not connect to {addr}: {e}"))?;
+        let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(4))
+            .map_err(|e| format!("rtl_tcp: could not connect to {addr}: {e}"))?;
         stream.set_nodelay(true).ok();
         stream.set_read_timeout(Some(Duration::from_secs(5))).ok();
         let mut hdr = [0u8; 12];
-        stream.read_exact(&mut hdr).map_err(|e| format!("rtl_tcp: no header: {e}"))?;
+        stream
+            .read_exact(&mut hdr)
+            .map_err(|e| format!("rtl_tcp: no header: {e}"))?;
         if &hdr[0..4] != b"RTL0" {
             return Err("rtl_tcp: the server did not send an RTL0 header".into());
         }
@@ -74,7 +80,9 @@ impl RtlTcpSource {
         let mut b = [0u8; 5];
         b[0] = c;
         b[1..].copy_from_slice(&param.to_be_bytes());
-        self.stream.write_all(&b).map_err(|e| format!("rtl_tcp: {e}"))
+        self.stream
+            .write_all(&b)
+            .map_err(|e| format!("rtl_tcp: {e}"))
     }
 }
 
@@ -99,7 +107,15 @@ impl Source for RtlTcpSource {
                         }
                         let mut samples = Vec::new();
                         convert_u8(&raw, &mut samples);
-                        if tx.send(IqBlock { samples, raw, frequency: freq.load(Ordering::Relaxed), rate: r }).is_err() {
+                        if tx
+                            .send(IqBlock {
+                                samples,
+                                raw,
+                                frequency: freq.load(Ordering::Relaxed),
+                                rate: r,
+                            })
+                            .is_err()
+                        {
                             break;
                         }
                     }
@@ -142,7 +158,9 @@ impl Source for RtlTcpSource {
         if cfg.rtl_manual_gain != old.rtl_manual_gain {
             self.cmd(0x03, cfg.rtl_manual_gain as u32)?;
         }
-        if cfg.rtl_manual_gain && (cfg.rtl_gain != old.rtl_gain || cfg.rtl_manual_gain != old.rtl_manual_gain) {
+        if cfg.rtl_manual_gain
+            && (cfg.rtl_gain != old.rtl_gain || cfg.rtl_manual_gain != old.rtl_manual_gain)
+        {
             self.cmd(0x04, cfg.rtl_gain as u32)?;
         }
         if cfg.rtl_bias_tee != old.rtl_bias_tee {

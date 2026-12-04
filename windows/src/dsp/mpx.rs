@@ -24,9 +24,9 @@
 //!    low-pass and are decimated to 48 kHz. L = sum + diff, R = sum − diff.
 //! 5. One-pole de-emphasis (50 µs in Europe) undoes the transmitter's treble boost.
 
-use super::filters::{lowpass_taps, DecimFirR};
-use super::sincos::SinCos;
 use super::C32;
+use super::filters::{DecimFirR, lowpass_taps};
+use super::sincos::SinCos;
 use std::f64::consts::PI;
 
 pub const MPX_RATE: u32 = 192_000;
@@ -126,7 +126,11 @@ impl MpxDemodulator {
     pub fn set_deemphasis(&mut self, us: f64) {
         self.deemphasis_us = us;
         // one-pole RC low-pass at 48 kHz: alpha = 1 - e^{-T/τ}; alpha 1 = pass-through
-        self.de_alpha = if us <= 0.0 { 1.0 } else { (1.0 - (-1.0 / (48_000.0 * us * 1e-6)).exp()) as f32 };
+        self.de_alpha = if us <= 0.0 {
+            1.0
+        } else {
+            (1.0 - (-1.0 / (48_000.0 * us * 1e-6)).exp()) as f32
+        };
     }
 
     pub fn is_stereo(&self) -> bool {
@@ -193,7 +197,10 @@ impl MpxDemodulator {
             // PI loop: the integrator nudges the frequency (within ±30 Hz), the proportional
             // term nudges the phase directly
             freq += self.pll_ki * err;
-            freq = freq.clamp(self.pll_nominal - self.pll_max_offset, self.pll_nominal + self.pll_max_offset);
+            freq = freq.clamp(
+                self.pll_nominal - self.pll_max_offset,
+                self.pll_nominal + self.pll_max_offset,
+            );
             phase += freq + self.pll_kp * err;
             if phase >= 1.0 {
                 phase -= 1.0;
@@ -204,7 +211,11 @@ impl MpxDemodulator {
             if sum_ready && diff_ready {
                 let sum = self.sum_fir.output;
                 // no lock (or stereo off): diff = 0 gives mono, avoiding hiss from L−R noise
-                let diff = if stereo_wanted && self.pilot_locked { self.diff_fir.output } else { 0.0 };
+                let diff = if stereo_wanted && self.pilot_locked {
+                    self.diff_fir.output
+                } else {
+                    0.0
+                };
                 // matrix to L/R and de-emphasise each (one-pole IIR: y += α·(x − y))
                 self.de_l += self.de_alpha * (sum + diff - self.de_l);
                 self.de_r += self.de_alpha * (sum - diff - self.de_r);

@@ -78,7 +78,9 @@ pub fn guard_path() -> Option<std::path::PathBuf> {
 impl DabReceiver {
     pub fn new() -> Self {
         // A service that was playing when the app last crashed is not auto-played again.
-        let suspect = guard_path().and_then(|p| std::fs::read_to_string(p).ok()).and_then(|s| s.trim().parse::<u32>().ok());
+        let suspect = guard_path()
+            .and_then(|p| std::fs::read_to_string(p).ok())
+            .and_then(|s| s.trim().parse::<u32>().ok());
         Self {
             native: None,
             state: DabState::default(),
@@ -175,7 +177,11 @@ impl DabReceiver {
 
     /// Key for `remembered`: the ensemble id once known, else the frequency in kHz.
     fn remember_key(&self) -> String {
-        if self.state.ensemble_id >= 0 { format!("e{}", self.state.ensemble_id) } else { format!("f{}", self.state.frequency / 1000) }
+        if self.state.ensemble_id >= 0 {
+            format!("e{}", self.state.ensemble_id)
+        } else {
+            format!("f{}", self.state.frequency / 1000)
+        }
     }
 
     /// Feeds channel samples centred on `freq`. Returns audio frames (48 kHz stereo) to play.
@@ -197,7 +203,13 @@ impl DabReceiver {
                     return;
                 }
             }
-            self.state = DabState { active: true, frequency: freq, ensemble_id: -1, audio_rate: 48_000, ..Default::default() };
+            self.state = DabState {
+                active: true,
+                frequency: freq,
+                ensemble_id: -1,
+                audio_rate: 48_000,
+                ..Default::default()
+            };
             self.tune_time = now;
             self.pending_sid = None;
             self.first_service = 0.0;
@@ -256,7 +268,11 @@ impl DabReceiver {
             }
             let dt = (now - self.last_status).max(0.001);
             self.state.input_rate = (self.input_count as f64 / dt) as i32;
-            self.state.input_level_db = if self.input_power_n > 0 { (10.0 * (self.input_power / self.input_power_n as f64 + 1e-12).log10()) as f32 } else { -120.0 };
+            self.state.input_level_db = if self.input_power_n > 0 {
+                (10.0 * (self.input_power / self.input_power_n as f64 + 1e-12).log10()) as f32
+            } else {
+                -120.0
+            };
             self.input_count = 0;
             self.input_power = 0.0;
             self.input_power_n = 0;
@@ -289,16 +305,29 @@ impl DabReceiver {
         if !self.state.services.is_empty() && self.first_service == 0.0 {
             self.first_service = now;
         }
-        if self.pending_sid.is_none() && self.state.selected_sid.is_none() && self.first_service > 0.0 && self.state.sync {
+        if self.pending_sid.is_none()
+            && self.state.selected_sid.is_none()
+            && self.first_service > 0.0
+            && self.state.sync
+        {
             let remembered = self.remembered.get(&self.remember_key()).copied();
             // `ok` takes `self` as a parameter (not captured) so it can be called while
             // `self.pending_sid` is being assigned
-            let ok = |sid: u32, s: &Self| s.suspect != Some(sid) && s.state.services.iter().any(|x| x.sid == sid && x.described());
+            let ok = |sid: u32, s: &Self| {
+                s.suspect != Some(sid)
+                    && s.state
+                        .services
+                        .iter()
+                        .any(|x| x.sid == sid && x.described())
+            };
             self.pending_sid = match remembered {
                 Some(r) if ok(r, self) => Some(r),
-                _ if now - self.first_service > 4.0 => {
-                    self.state.services.iter().find(|s| s.is_audio == Some(true) && self.suspect != Some(s.sid)).map(|s| s.sid)
-                }
+                _ if now - self.first_service > 4.0 => self
+                    .state
+                    .services
+                    .iter()
+                    .find(|s| s.is_audio == Some(true) && self.suspect != Some(s.sid))
+                    .map(|s| s.sid),
                 _ => None,
             };
         }
@@ -333,7 +362,9 @@ impl DabReceiver {
     /// Moves all decoded PCM from the decoder into `fifo`, converting i16 → f32 and
     /// resampling to 48 kHz if needed. `pcm` is interleaved L,R,L,R; `k` is the sample count.
     fn pull_audio(&mut self) {
-        let Some(native) = self.native.as_ref() else { return };
+        let Some(native) = self.native.as_ref() else {
+            return;
+        };
         loop {
             let k = native.poll_audio(&mut self.pcm);
             if k == 0 {
