@@ -185,6 +185,8 @@ enum State {
         fft: PowerFft,
         nseg: usize,
         seg_w: f64,
+        /// hardware centre = segment centre − shift (puts DC beside the segment)
+        shift: f64,
         bins_per_seg: usize,
         seg: usize,
         acc: Vec<f32>,
@@ -365,16 +367,28 @@ impl Analyzer {
                 lo_off,
             };
         } else {
-            let nseg = (p.span / usable).ceil() as usize;
-            let seg_w = p.span / nseg as f64;
+            // With the DC spike hidden, each segment lies on one side of the hardware centre
+            // (DC just outside it) instead of being interpolated over, which would also erase
+            // any signal sitting exactly at a segment centre. That halves the segment width.
+            let guard = rate * 0.01;
+            let seg_max = if p.dc_notch {
+                usable / 2.0 - guard
+            } else {
+                usable
+            };
+            let nseg = (p.span / seg_max).ceil() as usize;
             let mut n = fft_size_for(rate, p.rbw);
-            while n > 64 && (seg_w / (rate / n as f64)) as usize * nseg > MAX_SWEEP_BINS {
+            while n > 64 && (p.span / (rate / n as f64)) as usize > MAX_SWEEP_BINS {
                 n /= 2;
             }
             let bin = rate / n as f64;
-            let bins_per_seg = ((seg_w / bin).round() as usize).max(1);
-            let start = p.center - p.span / 2.0;
-            self.tune = (start + seg_w / 2.0).round();
+            // each segment a whole number of bins, so the stitched frequency scale is exact
+            // (the sweep may come out a fraction of a bin wider than asked)
+            let bins_per_seg = ((p.span / nseg as f64 / bin).ceil() as usize).max(1);
+            let seg_w = bins_per_seg as f64 * bin;
+            let shift = if p.dc_notch { seg_w / 2.0 + guard } else { 0.0 };
+            let start = p.center - seg_w * nseg as f64 / 2.0;
+            self.tune = (start + seg_w / 2.0 - shift).round();
             self.info = SaInfo {
                 method: format!("swept, {nseg} segments"),
                 rbw: rbw_of(rate, n),
@@ -388,6 +402,7 @@ impl Analyzer {
                 fft: PowerFft::new(n),
                 nseg,
                 seg_w,
+                shift,
                 bins_per_seg,
                 seg: 0,
                 acc: vec![0.0; n],
@@ -490,6 +505,7 @@ impl Analyzer {
                 fft,
                 nseg,
                 seg_w,
+                shift,
                 bins_per_seg,
                 seg,
                 acc,
@@ -513,15 +529,13 @@ impl Analyzer {
                 }
                 // segment done: its middle bins_per_seg bins → the sweep buffer
                 let k = *bins_per_seg;
-                let i0 = n as isize / 2 - k as isize / 2;
+                let bin = self.rate / n as f64;
+                let i0 = n as isize / 2 + (*shift / bin).round() as isize - k as isize / 2;
                 let scale = 1.0 / *acc_n as f32;
                 let mut seg_db: Vec<f32> = (0..k as isize)
                     .map(|j| (i0 + j).clamp(0, n as isize - 1))
                     .map(|i| to_db(acc[i as usize] * scale))
                     .collect();
-                if p.dc_notch {
-                    notch(&mut seg_db, k as isize / 2, 2);
-                }
                 buf[*seg * k..(*seg + 1) * k].copy_from_slice(&seg_db);
                 acc.iter_mut().for_each(|a| *a = 0.0);
                 *acc_n = 0;
@@ -550,7 +564,9 @@ impl Analyzer {
                         complete: false,
                     });
                 }
-                self.tune = (p.center - p.span / 2.0 + *seg_w * (*seg as f64 + 0.5)).round();
+                self.tune = (p.center - *seg_w * *nseg as f64 / 2.0 + *seg_w * (*seg as f64 + 0.5)
+                    - *shift)
+                    .round();
                 self.settle = SETTLE_BLOCKS;
             }
             State::Zero {
@@ -878,7 +894,8 @@ mod tests {
             }
         }
         let (db, center, r) = complete.expect("a complete sweep");
-        assert!((r - 20e6).abs() < 20_000.0, "span {r}");
+        // whole bins per segment: never narrower than asked, at most a bin per segment wider
+        assert!(r >= 20e6 && r < 20e6 * 1.006, "span {r}");
         let f = SaFrame {
             db,
             center,
@@ -888,6 +905,51 @@ mod tests {
         let (pf, pv) = peak(&f);
         assert!((pf - ft).abs() < 10_000.0, "peak {pf}");
         assert!((pv + 20.0).abs() < 2.0, "level {pv}");
+    }
+
+    #[test]
+    fn sweep_keeps_signal_at_segment_centre() {
+        // DC spike plus a tone: with the spike hidden, a tone where a segment would be centred
+        // must still show, and the spike itself must not
+        let rate = 2_048_000.0;
+        let mut a = Analyzer::new(params(100e6, 10e6, 10_000.0), rate, 30);
+        let ft = 100e6; // the span centre
+        let bl = 16384;
+        let mut t = 0;
+        for _ in 0..3000 {
+            let hw = a.tune;
+            let mut s = if (ft - hw).abs() < rate / 2.0 {
+                tone(rate, ft - hw, bl, 0.1, t)
+            } else {
+                vec![C32::new(0.0, 0.0); bl]
+            };
+            for x in s.iter_mut() {
+                *x += C32::new(0.05, 0.0); // DC spike at -26 dBFS
+                *x += C32::new(1e-4, 0.0);
+            }
+            t += bl;
+            a.process(&s, hw, rate);
+            if a.frames.iter().any(|f| f.complete) {
+                break;
+            }
+        }
+        let f = a.frames.iter().find(|f| f.complete).expect("a sweep");
+        let (pf, pv) = peak(f);
+        assert!(
+            (pf - ft).abs() < 20_000.0 && (pv + 20.0).abs() < 2.0,
+            "peak {pf} {pv}"
+        );
+        // no other bin near the DC level (−26 dBFS) away from the tone
+        let bin = f.rate / f.db.len() as f64;
+        let far =
+            f.db.iter()
+                .enumerate()
+                .filter(|(i, _)| {
+                    ((f.center - f.rate / 2.0 + (*i as f64 + 0.5) * bin) - ft).abs() > 50_000.0
+                })
+                .map(|(_, &v)| v)
+                .fold(f32::MIN, f32::max);
+        assert!(far < -60.0, "DC spike visible: {far}");
     }
 
     #[test]

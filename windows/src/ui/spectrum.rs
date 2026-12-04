@@ -208,6 +208,9 @@ impl SpectrumView {
                     t.clear();
                     continue;
                 }
+                if !complete && matches!(mode, TraceMode::MinHold | TraceMode::Average) {
+                    continue;
+                }
                 *t = db.to_vec();
                 self.tr_count[i] = 1;
                 continue;
@@ -215,7 +218,10 @@ impl SpectrumView {
             match mode {
                 TraceMode::Clear => t.copy_from_slice(db),
                 TraceMode::MaxHold => t.iter_mut().zip(db).for_each(|(a, &b)| *a = a.max(b)),
-                TraceMode::MinHold => t.iter_mut().zip(db).for_each(|(a, &b)| *a = a.min(b)),
+                // partial sweep frames still hold unswept (−150 dB) bins: min only on complete ones
+                TraceMode::MinHold if complete => {
+                    t.iter_mut().zip(db).for_each(|(a, &b)| *a = a.min(b))
+                }
                 TraceMode::Average if complete => {
                     // running mean in power over up to 100 spectra, then exponential
                     let n = (self.tr_count[i] + 1).min(100);
