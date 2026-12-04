@@ -17,7 +17,8 @@ fn main() {
     if std::env::var("CARGO_FEATURE_DAB").is_err() {
         return;
     }
-    let root = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap()).join("../nativedab/src/main/cpp");
+    let root = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap())
+        .join("../nativedab/src/main/cpp");
     let root = canon(&root).expect("nativedab sources not found (../nativedab/src/main/cpp)");
     println!("cargo:rerun-if-changed={}", root.display());
     let target = std::env::var("TARGET").unwrap();
@@ -26,8 +27,18 @@ fn main() {
 
     // faad2
     let mut faad = cc::Build::new();
-    faad.include(root.join("faad2/include")).include(root.join("faad2/libfaad")).warnings(false).opt_level(3);
-    for d in ["HAVE_INTTYPES_H", "HAVE_MEMCPY", "HAVE_STRING_H", "HAVE_SYS_STAT_H", "HAVE_SYS_TYPES_H", "HAVE_LRINTF"] {
+    faad.include(root.join("faad2/include"))
+        .include(root.join("faad2/libfaad"))
+        .warnings(false)
+        .opt_level(3);
+    for d in [
+        "HAVE_INTTYPES_H",
+        "HAVE_MEMCPY",
+        "HAVE_STRING_H",
+        "HAVE_SYS_STAT_H",
+        "HAVE_SYS_TYPES_H",
+        "HAVE_LRINTF",
+    ] {
         faad.define(d, "1");
     }
     if !msvc {
@@ -119,7 +130,8 @@ fn build_sdr_libs() {
     println!("cargo:rerun-if-changed={}", rtl.display());
     println!("cargo:rerun-if-changed={}", hrf.display());
     // libusb1-sys (links = "usb-1.0") exports its include path to dependents as DEP_USB_1.0_INCLUDE
-    let usb_inc = std::env::var("DEP_USB_1.0_INCLUDE").expect("libusb include dir from libusb1-sys");
+    let usb_inc =
+        std::env::var("DEP_USB_1.0_INCLUDE").expect("libusb include dir from libusb1-sys");
     let mut b = cc::Build::new();
     b.warnings(false)
         .opt_level(2)
@@ -128,7 +140,14 @@ fn build_sdr_libs() {
         .include(&rtl)
         .include(&hrf)
         .define("rtlsdr_STATIC", None);
-    for f in ["librtlsdr.c", "tuner_e4k.c", "tuner_fc0012.c", "tuner_fc0013.c", "tuner_fc2580.c", "tuner_r82xx.c"] {
+    for f in [
+        "librtlsdr.c",
+        "tuner_e4k.c",
+        "tuner_fc0012.c",
+        "tuner_fc0013.c",
+        "tuner_fc2580.c",
+        "tuner_r82xx.c",
+    ] {
         b.file(rtl.join(f));
     }
     b.file(hrf.join("hackrf.c"));

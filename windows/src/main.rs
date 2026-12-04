@@ -10,7 +10,10 @@
 //! * `dab` – Rust side of the native DAB+ decoder. `fmscan` – FM band scan and presets.
 //! * `source` – RTL-SDR, HackRF, rtl_tcp and IQ file inputs. `audio` – sound output.
 //! * `settings` – everything persisted to settings.json.
-#![cfg_attr(all(not(debug_assertions), target_os = "windows"), windows_subsystem = "windows")]
+#![cfg_attr(
+    all(not(debug_assertions), target_os = "windows"),
+    windows_subsystem = "windows"
+)]
 
 mod app;
 mod audio;
@@ -21,6 +24,7 @@ mod fmscan;
 mod link;
 mod measure;
 mod rds;
+mod sa;
 mod settings;
 mod source;
 mod ui;
@@ -35,16 +39,27 @@ use libusb1_sys as _;
 pub fn log_line(line: &str) {
     use std::io::Write;
     let Some(dir) = config_dir() else { return };
-    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("rfanalyzer.log")) {
-        let _ = writeln!(f, "{} {}", chrono::Local::now().format("%Y-%m-%d %H:%M:%S"), line);
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join("rfanalyzer.log"))
+    {
+        let _ = writeln!(
+            f,
+            "{} {}",
+            chrono::Local::now().format("%Y-%m-%d %H:%M:%S"),
+            line
+        );
     }
 }
 
 /// %APPDATA%\RFAnalyzer (or ~/.config/RFAnalyzer elsewhere), created on demand.
 pub fn config_dir() -> Option<std::path::PathBuf> {
-    let base = std::env::var_os("APPDATA").map(std::path::PathBuf::from).or_else(|| {
-        std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".config"))
-    })?;
+    let base = std::env::var_os("APPDATA")
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".config"))
+        })?;
     let dir = base.join("RFAnalyzer");
     std::fs::create_dir_all(&dir).ok()?;
     Some(dir)
@@ -58,8 +73,12 @@ pub fn config_dir() -> Option<std::path::PathBuf> {
 fn gpu_options() -> eframe::egui_wgpu::WgpuConfiguration {
     use eframe::egui_wgpu::{WgpuConfiguration, WgpuSetup, WgpuSetupCreateNew};
     let mut setup = WgpuSetupCreateNew::without_display_handle();
-    setup.instance_descriptor.backends = eframe::wgpu::Backends::from_env().unwrap_or(eframe::wgpu::Backends::PRIMARY);
-    WgpuConfiguration { wgpu_setup: WgpuSetup::CreateNew(setup), ..Default::default() }
+    setup.instance_descriptor.backends =
+        eframe::wgpu::Backends::from_env().unwrap_or(eframe::wgpu::Backends::PRIMARY);
+    WgpuConfiguration {
+        wgpu_setup: WgpuSetup::CreateNew(setup),
+        ..Default::default()
+    }
 }
 
 fn main() -> eframe::Result<()> {
@@ -75,5 +94,9 @@ fn main() -> eframe::Result<()> {
         wgpu_options: gpu_options(),
         ..Default::default()
     };
-    eframe::run_native("RF Analyzer", options, Box::new(|cc| Ok(Box::new(app::RfaApp::new(cc)))))
+    eframe::run_native(
+        "RF Analyzer",
+        options,
+        Box::new(|cc| Ok(Box::new(app::RfaApp::new(cc)))),
+    )
 }

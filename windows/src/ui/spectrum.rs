@@ -14,8 +14,11 @@
 //! and the app applies (tuning, dB range).
 
 use super::colormap;
-use crate::settings::{ColorMap, Mode};
-use eframe::egui::{self, pos2, vec2, Color32, Mesh, Pos2, Rect, Sense, Shape, Stroke, TextureHandle, TextureOptions, Ui};
+use crate::settings::{ColorMap, Detector, Mode, TraceMode};
+use eframe::egui::{
+    self, Color32, Mesh, Pos2, Rect, Sense, Shape, Stroke, TextureHandle, TextureOptions, Ui, pos2,
+    vec2,
+};
 
 const WF_ROWS: usize = 1024;
 const AXIS_W: f32 = 48.0;
@@ -28,7 +31,46 @@ pub enum Action {
     /// Step the channel by n tune steps
     StepChannel(i32),
     SetDbRange(f32, f32),
+    /// SA: new centre frequency
+    SaCenter(f64),
+    /// SA: new centre and span (wheel zoom)
+    SaSpan(f64, f64),
+    /// SA: move marker `idx` to this frequency (click or drag)
+    Marker(usize, f64),
 }
+
+/// SA mode overlay: what to draw on top of (or instead of) the spectrum.
+pub struct SaView {
+    pub detector: Detector,
+    /// (marker number 0..3, frequency, active)
+    pub markers: Vec<(usize, f64, bool)>,
+    pub active_marker: usize,
+    pub limit: Option<f32>,
+    pub db_div: f32,
+    /// axis unit, "dBm" or "dBFS"
+    pub unit: &'static str,
+    /// shaded bands (channel power / adjacent channels)
+    pub bands: Vec<(f64, f64, Color32)>,
+    /// zero span: the time trace to show instead of the spectrum
+    pub zero_span: Option<crate::sa::TimeTrace>,
+    pub zs_trigger: Option<f32>,
+    /// requested centre and span (frames may lag behind a change)
+    pub center: f64,
+    pub span: f64,
+}
+
+/// Trace colours: 1 blue (the spectrum colour), 2 yellow, 3 magenta.
+pub const TRACE_COLORS: [Color32; 3] = [
+    Color32::from_rgb(120, 200, 255),
+    Color32::from_rgb(250, 210, 70),
+    Color32::from_rgb(235, 110, 220),
+];
+pub const MARKER_COLORS: [Color32; 4] = [
+    Color32::from_rgb(255, 120, 80),
+    Color32::from_rgb(120, 255, 140),
+    Color32::from_rgb(140, 170, 255),
+    Color32::from_rgb(255, 240, 120),
+];
 
 #[derive(PartialEq)]
 enum Drag {
@@ -36,6 +78,7 @@ enum Drag {
     Pan,
     Channel(f64),
     Axis,
+    Marker(usize),
 }
 
 pub struct SpectrumView {
@@ -60,6 +103,10 @@ pub struct SpectrumView {
     /// What the current mouse drag is doing (decided when the drag starts).
     drag: Drag,
     has_frame: bool,
+    /// SA traces 1-3 (dB per bin, same layout as `latest`), their modes and update counts
+    pub traces: [Vec<f32>; 3],
+    tr_modes: [TraceMode; 3],
+    tr_count: [u32; 3],
 }
 
 pub struct ViewParams {
@@ -74,6 +121,7 @@ pub struct ViewParams {
     pub split: f32,
     pub squelch_db: Option<f32>,
     pub dab_label: Option<String>,
+    pub sa: Option<SaView>,
 }
 
 impl SpectrumView {
@@ -92,6 +140,95 @@ impl SpectrumView {
             view_span: None,
             drag: Drag::None,
             has_frame: false,
+            traces: Default::default(),
+            tr_modes: [TraceMode::Clear, TraceMode::Off, TraceMode::Off],
+            tr_count: [0; 3],
+        }
+    }
+
+    /// Sets the SA trace modes; a trace whose mode changed starts again (except View, which
+    /// freezes what is there).
+    pub fn set_trace_modes(&mut self, m: [TraceMode; 3]) {
+        for i in 0..3 {
+            if m[i] != self.tr_modes[i] {
+                if m[i] != TraceMode::View {
+                    self.traces[i].clear();
+                    self.tr_count[i] = 0;
+                }
+                self.tr_modes[i] = m[i];
+            }
+        }
+    }
+
+    pub fn clear_traces(&mut self) {
+        for i in 0..3 {
+            self.traces[i].clear();
+            self.tr_count[i] = 0;
+        }
+    }
+
+    /// Frequency spacing of the bins in the current data.
+    pub fn bin_hz(&self) -> f64 {
+        if self.latest.is_empty() {
+            0.0
+        } else {
+            self.rate / self.latest.len() as f64
+        }
+    }
+
+    /// Frequency of (fractional) bin i, and bin of a frequency.
+    pub fn freq_of_bin(&self, i: f64) -> f64 {
+        self.center - self.rate / 2.0 + (i + 0.5) * self.bin_hz()
+    }
+    pub fn bin_of_freq(&self, f: f64) -> f64 {
+        (f - (self.center - self.rate / 2.0)) / self.bin_hz().max(1e-9) - 0.5
+    }
+
+    /// The trace markers and measurements read: trace 1 unless it is off (then the first
+    /// visible one), falling back to the latest spectrum.
+    pub fn measure_trace(&self) -> &[f32] {
+        for i in 0..3 {
+            if self.tr_modes[i] != TraceMode::Off && self.traces[i].len() == self.latest.len() {
+                return &self.traces[i];
+            }
+        }
+        &self.latest
+    }
+
+    fn update_traces(&mut self, db: &[f32], complete: bool) {
+        for i in 0..3 {
+            let t = &mut self.traces[i];
+            let mode = self.tr_modes[i];
+            if mode == TraceMode::Off {
+                continue;
+            }
+            if t.len() != db.len() {
+                if mode == TraceMode::View && !t.is_empty() {
+                    // a frozen trace that no longer fits the data is dropped
+                    t.clear();
+                    continue;
+                }
+                *t = db.to_vec();
+                self.tr_count[i] = 1;
+                continue;
+            }
+            match mode {
+                TraceMode::Clear => t.copy_from_slice(db),
+                TraceMode::MaxHold => t.iter_mut().zip(db).for_each(|(a, &b)| *a = a.max(b)),
+                TraceMode::MinHold => t.iter_mut().zip(db).for_each(|(a, &b)| *a = a.min(b)),
+                TraceMode::Average if complete => {
+                    // running mean in power over up to 100 spectra, then exponential
+                    let n = (self.tr_count[i] + 1).min(100);
+                    let k = 1.0 / n as f32;
+                    for (a, &b) in t.iter_mut().zip(db) {
+                        let pa = 10f32.powf(*a / 10.0);
+                        let pb = 10f32.powf(b / 10.0);
+                        *a = 10.0 * (pa + k * (pb - pa)).max(1e-20).log10();
+                    }
+                    self.tr_count[i] = n;
+                }
+                _ => {}
+            }
         }
     }
 
@@ -107,7 +244,17 @@ impl SpectrumView {
     }
 
     /// Adds a spectrum frame: updates the plot data and writes one waterfall row.
-    pub fn push_frame(&mut self, ctx: &egui::Context, db: &[f32], center: f64, rate: f64, db_min: f32, db_max: f32, cmap: ColorMap) {
+    pub fn push_frame(
+        &mut self,
+        ctx: &egui::Context,
+        db: &[f32],
+        center: f64,
+        rate: f64,
+        db_min: f32,
+        db_max: f32,
+        cmap: ColorMap,
+        complete: bool,
+    ) {
         if self.cmap_kind != Some(cmap) {
             self.cmap = colormap::build(cmap);
             self.cmap_kind = Some(cmap);
@@ -116,7 +263,6 @@ impl SpectrumView {
             // a new sample rate: the zoom no longer applies
             self.reset_zoom();
         }
-        self.center = center;
         self.rate = rate;
         self.has_frame = true;
         if self.peak.len() != db.len() {
@@ -127,8 +273,24 @@ impl SpectrumView {
                 *p = if v > *p { v } else { *p - 0.05 };
             }
         }
+        if (center - self.center).abs() > 0.5
+            && !self.latest.is_empty()
+            && self.latest.len() == db.len()
+        {
+            // retuned (SA centre change): the held traces no longer line up
+            for i in 0..3 {
+                if self.tr_modes[i] != TraceMode::Clear {
+                    self.traces[i].clear();
+                }
+            }
+        }
+        self.center = center;
         self.latest.clear();
         self.latest.extend_from_slice(db);
+        self.update_traces(db, complete);
+        if !complete {
+            return;
+        }
 
         let w = self.wf_w;
         if self.tex.is_none() {
@@ -161,7 +323,10 @@ impl SpectrumView {
         let span = self.view_span.unwrap_or(self.rate).min(self.rate);
         let lo_lim = self.center - self.rate / 2.0 + span / 2.0;
         let hi_lim = self.center + self.rate / 2.0 - span / 2.0;
-        let vc = self.view_center.unwrap_or(self.center).clamp(lo_lim, hi_lim.max(lo_lim));
+        let vc = self
+            .view_center
+            .unwrap_or(self.center)
+            .clamp(lo_lim, hi_lim.max(lo_lim));
         (vc, span)
     }
 
@@ -171,13 +336,20 @@ impl SpectrumView {
         let resp = ui.allocate_rect(full, Sense::click_and_drag());
         let painter = ui.painter_at(full);
         let dark = ui.visuals().dark_mode;
-        let bg = if dark { Color32::from_rgb(12, 14, 18) } else { Color32::from_rgb(250, 250, 252) };
+        let bg = if dark {
+            Color32::from_rgb(12, 14, 18)
+        } else {
+            Color32::from_rgb(250, 250, 252)
+        };
         painter.rect_filled(full, 0.0, bg);
 
         let plot = Rect::from_min_max(pos2(full.left() + AXIS_W, full.top()), full.max);
         let split_y = plot.top() + plot.height() * p.split.clamp(0.15, 0.85);
         let spec = Rect::from_min_max(plot.min, pos2(plot.right(), split_y - 18.0));
-        let axis_rect = Rect::from_min_max(pos2(plot.left(), split_y - 18.0), pos2(plot.right(), split_y));
+        let axis_rect = Rect::from_min_max(
+            pos2(plot.left(), split_y - 18.0),
+            pos2(plot.right(), split_y),
+        );
         let wf = Rect::from_min_max(pos2(plot.left(), split_y), plot.max);
         let db_axis = Rect::from_min_max(full.min, pos2(full.left() + AXIS_W, split_y - 18.0));
 
@@ -188,55 +360,232 @@ impl SpectrumView {
         let db_range = (p.db_max - p.db_min).max(1.0);
         let y_of = |db: f32| spec.top() + (p.db_max - db) / db_range * spec.height();
 
-        let grid = if dark { Color32::from_rgba_unmultiplied(255, 255, 255, 22) } else { Color32::from_rgba_unmultiplied(0, 0, 0, 25) };
-        let text_col = if dark { Color32::from_gray(170) } else { Color32::from_gray(70) };
+        let grid = if dark {
+            Color32::from_rgba_unmultiplied(255, 255, 255, 22)
+        } else {
+            Color32::from_rgba_unmultiplied(0, 0, 0, 25)
+        };
+        let text_col = if dark {
+            Color32::from_gray(170)
+        } else {
+            Color32::from_gray(70)
+        };
         let font = egui::FontId::proportional(12.0);
 
-        // dB grid
-        let mut db = (p.db_min / 10.0).ceil() * 10.0;
-        while db <= p.db_max {
-            let y = y_of(db);
-            painter.line_segment([pos2(spec.left(), y), pos2(spec.right(), y)], Stroke::new(1.0, grid));
-            painter.text(pos2(full.left() + AXIS_W - 4.0, y), egui::Align2::RIGHT_CENTER, format!("{db:.0}"), font.clone(), text_col);
-            db += 10.0;
+        // dB grid: SA mode has ten divisions down from the reference level
+        if let Some(sa) = &p.sa {
+            for k in 0..=10 {
+                let db = p.db_max - k as f32 * sa.db_div;
+                let y = y_of(db);
+                painter.line_segment(
+                    [pos2(spec.left(), y), pos2(spec.right(), y)],
+                    Stroke::new(1.0, grid),
+                );
+                painter.text(
+                    pos2(full.left() + AXIS_W - 4.0, y),
+                    egui::Align2::RIGHT_CENTER,
+                    format!("{db:.0}"),
+                    font.clone(),
+                    text_col,
+                );
+            }
+            painter.text(
+                pos2(full.left() + 2.0, spec.top() + 2.0),
+                egui::Align2::LEFT_TOP,
+                sa.unit,
+                egui::FontId::proportional(10.0),
+                text_col,
+            );
+        } else {
+            let mut db = (p.db_min / 10.0).ceil() * 10.0;
+            while db <= p.db_max {
+                let y = y_of(db);
+                painter.line_segment(
+                    [pos2(spec.left(), y), pos2(spec.right(), y)],
+                    Stroke::new(1.0, grid),
+                );
+                painter.text(
+                    pos2(full.left() + AXIS_W - 4.0, y),
+                    egui::Align2::RIGHT_CENTER,
+                    format!("{db:.0}"),
+                    font.clone(),
+                    text_col,
+                );
+                db += 10.0;
+            }
         }
 
         // frequency grid
+        let zero_span = p.sa.as_ref().and_then(|sa| sa.zero_span.as_ref());
         let step = nice_step(span / (plot.width() as f64 / 110.0));
-        let mut f = (f_lo / step).ceil() * step;
-        let decimals = if step >= 1e6 { 1 } else if step >= 1e5 { 2 } else if step >= 1e4 { 3 } else if step >= 1e3 { 4 } else { 6 };
+        let mut f = if zero_span.is_some() {
+            f64::INFINITY
+        } else {
+            (f_lo / step).ceil() * step
+        };
+        let decimals = if step >= 1e6 {
+            1
+        } else if step >= 1e5 {
+            2
+        } else if step >= 1e4 {
+            3
+        } else if step >= 1e3 {
+            4
+        } else {
+            6
+        };
         while f <= f_lo + span {
             let x = x_of(f);
-            painter.line_segment([pos2(x, spec.top()), pos2(x, spec.bottom())], Stroke::new(1.0, grid));
-            painter.line_segment([pos2(x, axis_rect.top()), pos2(x, axis_rect.top() + 4.0)], Stroke::new(1.0, text_col));
-            painter.text(pos2(x, axis_rect.center().y + 2.0), egui::Align2::CENTER_CENTER, format!("{:.*}", decimals, f / 1e6), font.clone(), text_col);
+            painter.line_segment(
+                [pos2(x, spec.top()), pos2(x, spec.bottom())],
+                Stroke::new(1.0, grid),
+            );
+            painter.line_segment(
+                [pos2(x, axis_rect.top()), pos2(x, axis_rect.top() + 4.0)],
+                Stroke::new(1.0, text_col),
+            );
+            painter.text(
+                pos2(x, axis_rect.center().y + 2.0),
+                egui::Align2::CENTER_CENTER,
+                format!("{:.*}", decimals, f / 1e6),
+                font.clone(),
+                text_col,
+            );
             f += step;
         }
 
-        if self.has_frame && !self.latest.is_empty() {
+        if let (Some(sa), Some(zs)) = (&p.sa, zero_span) {
+            // zero span: power against time, the x axis in ms
+            let total = zs.dt * zs.db.len().max(1) as f64;
+            let tstep = nice_step(total / (plot.width() as f64 / 110.0));
+            let mut t = 0.0;
+            while t <= total + 1e-12 {
+                let x = plot.left() + (t / total) as f32 * plot.width();
+                painter.line_segment(
+                    [pos2(x, spec.top()), pos2(x, spec.bottom())],
+                    Stroke::new(1.0, grid),
+                );
+                let label = if total < 0.01 {
+                    format!("{:.0} µs", t * 1e6)
+                } else {
+                    format!("{:.1} ms", t * 1e3)
+                };
+                painter.text(
+                    pos2(x, axis_rect.center().y + 2.0),
+                    egui::Align2::CENTER_CENTER,
+                    label,
+                    font.clone(),
+                    text_col,
+                );
+                t += tstep;
+            }
+            let nz = zs.db.len();
+            if nz > 1 {
+                let pts: Vec<Pos2> = zs
+                    .db
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &v)| {
+                        pos2(
+                            plot.left() + i as f32 / (nz - 1) as f32 * plot.width(),
+                            y_of(v).clamp(spec.top(), spec.bottom()),
+                        )
+                    })
+                    .collect();
+                painter.add(Shape::line(pts, Stroke::new(1.2, TRACE_COLORS[0])));
+            }
+            if let Some(tl) = sa.zs_trigger {
+                let y = y_of(tl);
+                if y > spec.top() && y < spec.bottom() {
+                    painter.add(Shape::dashed_line(
+                        &[pos2(spec.left(), y), pos2(spec.right(), y)],
+                        Stroke::new(1.0, Color32::from_rgb(250, 160, 60)),
+                        6.0,
+                        4.0,
+                    ));
+                }
+            }
+            painter.text(
+                wf.center(),
+                egui::Align2::CENTER_CENTER,
+                format!("Zero span at {:.6} MHz", sa.center / 1e6),
+                egui::FontId::proportional(16.0),
+                text_col,
+            );
+        } else if p.sa.as_ref().is_some_and(|sa| sa.span <= 0.0) {
+            painter.text(
+                spec.center(),
+                egui::Align2::CENTER_CENTER,
+                "Zero span: waiting for a trace (trigger?)",
+                egui::FontId::proportional(18.0),
+                text_col,
+            );
+        } else if self.has_frame && !self.latest.is_empty() {
             let n = self.latest.len();
             let band_lo = self.center - self.rate / 2.0;
             let cols = plot.width().max(1.0) as usize;
             let bin_of = |f: f64| ((f - band_lo) / self.rate * n as f64).clamp(0.0, n as f64 - 1.0);
-            // one point per screen column: the max of the bins under that column
+            let det =
+                p.sa.as_ref()
+                    .map(|sa| sa.detector)
+                    .unwrap_or(Detector::Peak);
+            // one point per screen column from the bins under that column, by the detector
+            // (peak: max, so narrow carriers don't vanish; sample: the middle bin; average:
+            // mean power; negative peak: min). When zoomed past the bins, interpolate.
             let curve = |data: &[f32]| -> Vec<Pos2> {
                 let mut pts = Vec::with_capacity(cols + 1);
                 for c in 0..=cols {
                     let x0 = plot.left() + c as f32;
-                    let b0 = bin_of(f_of(x0)) as usize;
-                    let b1 = (bin_of(f_of(x0 + 1.0)) as usize).max(b0);
-                    let v = data[b0..=b1.min(n - 1)].iter().copied().fold(f32::MIN, f32::max);
+                    let fb0 = bin_of(f_of(x0));
+                    let b0 = fb0 as usize;
+                    let b1 = (bin_of(f_of(x0 + 1.0)) as usize).max(b0).min(n - 1);
+                    let v = if b1 == b0 {
+                        data[b0]
+                    } else {
+                        let sl = &data[b0..=b1];
+                        match det {
+                            Detector::Peak => sl.iter().copied().fold(f32::MIN, f32::max),
+                            Detector::NegPeak => sl.iter().copied().fold(f32::MAX, f32::min),
+                            Detector::Sample => sl[sl.len() / 2],
+                            Detector::Average => {
+                                10.0 * (sl.iter().map(|&d| 10f32.powf(d / 10.0)).sum::<f32>()
+                                    / sl.len() as f32)
+                                    .max(1e-20)
+                                    .log10()
+                            }
+                        }
+                    };
                     pts.push(pos2(x0, y_of(v).clamp(spec.top(), spec.bottom())));
                 }
                 pts
             };
-            let pts = curve(&self.latest);
-            let line_col = if dark { Color32::from_rgb(120, 200, 255) } else { Color32::from_rgb(20, 90, 180) };
-            if p.fill {
+            // SA: the curve under the fill is trace 1 (if on); the other traces are lines
+            let main: &[f32] = match &p.sa {
+                Some(_) if self.tr_modes[0] != TraceMode::Off && self.traces[0].len() == n => {
+                    &self.traces[0]
+                }
+                Some(_) => &[],
+                None => &self.latest,
+            };
+            let pts = if main.is_empty() {
+                Vec::new()
+            } else {
+                curve(main)
+            };
+            let line_col = if dark {
+                Color32::from_rgb(120, 200, 255)
+            } else {
+                Color32::from_rgb(20, 90, 180)
+            };
+            if p.fill && !pts.is_empty() {
                 // filled area under the curve as a triangle strip: for each point a vertex on
                 // the curve (index 2i) and one at the bottom (2i+1); two triangles per column
                 let mut mesh = Mesh::default();
-                let top_col = if dark { Color32::from_rgba_unmultiplied(80, 160, 230, 120) } else { Color32::from_rgba_unmultiplied(40, 110, 200, 90) };
+                let top_col = if dark {
+                    Color32::from_rgba_unmultiplied(80, 160, 230, 120)
+                } else {
+                    Color32::from_rgba_unmultiplied(40, 110, 200, 90)
+                };
                 let bot_col = Color32::from_rgba_unmultiplied(40, 80, 140, 10);
                 for (i, pt) in pts.iter().enumerate() {
                     mesh.colored_vertex(*pt, top_col);
@@ -249,10 +598,25 @@ impl SpectrumView {
                 }
                 painter.add(Shape::mesh(mesh));
             }
-            painter.add(Shape::line(pts, Stroke::new(1.2, line_col)));
+            if !pts.is_empty() {
+                painter.add(Shape::line(pts, Stroke::new(1.2, line_col)));
+            }
+            if p.sa.is_some() {
+                for i in 1..3 {
+                    if self.tr_modes[i] != TraceMode::Off && self.traces[i].len() == n {
+                        painter.add(Shape::line(
+                            curve(&self.traces[i]),
+                            Stroke::new(1.2, TRACE_COLORS[i]),
+                        ));
+                    }
+                }
+            }
             if p.peak_hold && self.peak.len() == n {
                 let pk = curve(&self.peak);
-                painter.add(Shape::line(pk, Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 200, 60, 160))));
+                painter.add(Shape::line(
+                    pk,
+                    Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 200, 60, 160)),
+                ));
             }
 
             // waterfall
@@ -264,36 +628,134 @@ impl SpectrumView {
                 let r = self.wf_row as f32 / WF_ROWS as f32;
                 let h1 = wf.height() * (1.0 - r);
                 let top = Rect::from_min_max(wf.min, pos2(wf.right(), wf.top() + h1));
-                painter.image(tex.id(), top, Rect::from_min_max(pos2(u0, r), pos2(u1, 1.0)), Color32::WHITE);
+                painter.image(
+                    tex.id(),
+                    top,
+                    Rect::from_min_max(pos2(u0, r), pos2(u1, 1.0)),
+                    Color32::WHITE,
+                );
                 if r > 0.0 {
                     let bottom = Rect::from_min_max(pos2(wf.left(), wf.top() + h1), wf.max);
-                    painter.image(tex.id(), bottom, Rect::from_min_max(pos2(u0, 0.0), pos2(u1, r)), Color32::WHITE);
+                    painter.image(
+                        tex.id(),
+                        bottom,
+                        Rect::from_min_max(pos2(u0, 0.0), pos2(u1, r)),
+                        Color32::WHITE,
+                    );
                 }
             }
         } else {
-            painter.text(spec.center(), egui::Align2::CENTER_CENTER, "Press Start (or F5) to begin", egui::FontId::proportional(22.0), text_col);
+            painter.text(
+                spec.center(),
+                egui::Align2::CENTER_CENTER,
+                "Press Start (or F5) to begin",
+                egui::FontId::proportional(22.0),
+                text_col,
+            );
+        }
+
+        // SA overlays: bands, limit line, markers
+        if let Some(sa) = &p.sa {
+            if zero_span.is_none() {
+                for &(a, b, col) in &sa.bands {
+                    let r = Rect::from_min_max(
+                        pos2(x_of(a), spec.top()),
+                        pos2(x_of(b).max(x_of(a) + 1.0), spec.bottom()),
+                    );
+                    painter.rect_filled(r.intersect(spec), 0.0, col);
+                }
+            }
+            if let Some(l) = sa.limit {
+                let y = y_of(l);
+                if y > spec.top() && y < spec.bottom() {
+                    painter.line_segment(
+                        [pos2(spec.left(), y), pos2(spec.right(), y)],
+                        Stroke::new(1.5, Color32::from_rgb(230, 70, 70)),
+                    );
+                }
+            }
+            if zero_span.is_none() && self.has_frame && !self.latest.is_empty() {
+                let data = self.measure_trace();
+                let n = data.len();
+                for &(k, f, active) in &sa.markers {
+                    let x = x_of(f);
+                    if x < plot.left() - 1.0 || x > plot.right() + 1.0 {
+                        continue;
+                    }
+                    let bi = self.bin_of_freq(f).round().clamp(0.0, n as f64 - 1.0) as usize;
+                    let y = y_of(data[bi]).clamp(spec.top(), spec.bottom());
+                    let col = MARKER_COLORS[k % 4];
+                    // a downward triangle on the trace, the number above it
+                    let pts = vec![
+                        pos2(x - 6.0, y - 11.0),
+                        pos2(x + 6.0, y - 11.0),
+                        pos2(x, y - 1.0),
+                    ];
+                    painter.add(Shape::convex_polygon(
+                        pts,
+                        if active {
+                            col
+                        } else {
+                            col.gamma_multiply(0.55)
+                        },
+                        Stroke::new(1.0, Color32::BLACK),
+                    ));
+                    painter.text(
+                        pos2(x, y - 13.0),
+                        egui::Align2::CENTER_BOTTOM,
+                        format!("{}", k + 1),
+                        egui::FontId::proportional(13.0),
+                        col,
+                    );
+                    if active {
+                        painter.line_segment(
+                            [pos2(x, wf.top()), pos2(x, wf.bottom())],
+                            Stroke::new(1.0, col.gamma_multiply(0.5)),
+                        );
+                    }
+                }
+            }
         }
 
         // channel overlay
-        if p.mode != Mode::Off {
+        if p.mode != Mode::Off && p.sa.is_none() {
             let (lo, hi) = p.mode.passband(p.width);
             let ch = p.channel as f64;
             let xa = x_of(ch + lo);
             let xb = x_of(ch + hi);
             let xc = x_of(ch);
-            let band = Rect::from_min_max(pos2(xa.min(xb - 2.0), spec.top()), pos2(xb.max(xa + 2.0), wf.bottom()));
-            painter.rect_filled(band.intersect(plot), 0.0, Color32::from_rgba_unmultiplied(255, 255, 255, if dark { 22 } else { 40 }));
+            let band = Rect::from_min_max(
+                pos2(xa.min(xb - 2.0), spec.top()),
+                pos2(xb.max(xa + 2.0), wf.bottom()),
+            );
+            painter.rect_filled(
+                band.intersect(plot),
+                0.0,
+                Color32::from_rgba_unmultiplied(255, 255, 255, if dark { 22 } else { 40 }),
+            );
             if xc >= plot.left() && xc <= plot.right() {
-                painter.line_segment([pos2(xc, spec.top()), pos2(xc, wf.bottom())], Stroke::new(1.5, Color32::from_rgb(230, 60, 60)));
+                painter.line_segment(
+                    [pos2(xc, spec.top()), pos2(xc, wf.bottom())],
+                    Stroke::new(1.5, Color32::from_rgb(230, 60, 60)),
+                );
             }
             if let Some(sq) = p.squelch_db {
                 let y = y_of(sq);
                 if y > spec.top() && y < spec.bottom() {
-                    painter.line_segment([pos2(xa.max(plot.left()), y), pos2(xb.min(plot.right()), y)], Stroke::new(1.5, Color32::from_rgb(250, 180, 40)));
+                    painter.line_segment(
+                        [pos2(xa.max(plot.left()), y), pos2(xb.min(plot.right()), y)],
+                        Stroke::new(1.5, Color32::from_rgb(250, 180, 40)),
+                    );
                 }
             }
             if let Some(label) = &p.dab_label {
-                painter.text(pos2(xc + 6.0, spec.top() + 6.0), egui::Align2::LEFT_TOP, label, egui::FontId::proportional(14.0), Color32::from_rgb(240, 240, 240));
+                painter.text(
+                    pos2(xc + 6.0, spec.top() + 6.0),
+                    egui::Align2::LEFT_TOP,
+                    label,
+                    egui::FontId::proportional(14.0),
+                    Color32::from_rgb(240, 240, 240),
+                );
             }
         }
 
@@ -306,12 +768,25 @@ impl SpectrumView {
                     let dbv = p.db_max - (pos.y - spec.top()) / spec.height() * db_range;
                     text += &format!("   {dbv:.1} dB");
                 }
-                painter.line_segment([pos2(pos.x, plot.top()), pos2(pos.x, plot.bottom())], Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 40)));
-                painter.text(pos2(spec.right() - 8.0, spec.top() + 6.0), egui::Align2::RIGHT_TOP, text, egui::FontId::monospace(14.0), text_col);
+                painter.line_segment(
+                    [pos2(pos.x, plot.top()), pos2(pos.x, plot.bottom())],
+                    Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 40)),
+                );
+                painter.text(
+                    pos2(spec.right() - 8.0, spec.top() + 6.0),
+                    egui::Align2::RIGHT_TOP,
+                    text,
+                    egui::FontId::monospace(14.0),
+                    text_col,
+                );
             }
         }
 
         // ---- interaction
+        if let Some(sa) = &p.sa {
+            self.sa_input(ui, &resp, sa, p, plot, spec, db_axis, &mut actions);
+            return actions;
+        }
         let snap = |f: f64| {
             let s = p.step.max(1) as f64;
             ((f / s).round() * s).max(0.0) as u64
@@ -362,7 +837,7 @@ impl SpectrumView {
                     let ddb = d.y / spec.height() * db_range;
                     actions.push(Action::SetDbRange(p.db_min + ddb, p.db_max + ddb));
                 }
-                Drag::None => {}
+                Drag::None | Drag::Marker(_) => {}
             }
         }
         if resp.drag_stopped() {
@@ -382,7 +857,13 @@ impl SpectrumView {
             let (zoom, notches, pos) = ui.input(|i| {
                 let mut notches = 0f32;
                 for e in &i.events {
-                    if let egui::Event::MouseWheel { unit, delta, modifiers, .. } = e {
+                    if let egui::Event::MouseWheel {
+                        unit,
+                        delta,
+                        modifiers,
+                        ..
+                    } = e
+                    {
                         if modifiers.ctrl || modifiers.command {
                             continue;
                         }
@@ -401,13 +882,20 @@ impl SpectrumView {
                         // scale the dB range around the pointer
                         let at = p.db_max - (pos.y - spec.top()) / spec.height() * db_range;
                         let k = 1.0 / zoom;
-                        actions.push(Action::SetDbRange(at - (at - p.db_min) * k, at + (p.db_max - at) * k));
+                        actions.push(Action::SetDbRange(
+                            at - (at - p.db_min) * k,
+                            at + (p.db_max - at) * k,
+                        ));
                     } else {
                         // zoom around the pointer: keep the frequency under it at the same x
                         let at = f_of(pos.x);
                         let new_span = (span / zoom as f64).clamp(self.rate / 512.0, self.rate);
                         let frac = ((pos.x - plot.left()) / plot.width()) as f64;
-                        self.view_span = if new_span >= self.rate - 1.0 { None } else { Some(new_span) };
+                        self.view_span = if new_span >= self.rate - 1.0 {
+                            None
+                        } else {
+                            Some(new_span)
+                        };
                         self.view_center = Some(at - (frac - 0.5) * new_span);
                     }
                 } else if notches.abs() >= 0.5 && plot.contains(pos) && p.mode != Mode::Off {
@@ -430,6 +918,124 @@ impl SpectrumView {
         }
         let _ = vec2(0.0, 0.0);
         actions
+    }
+}
+
+impl SpectrumView {
+    /// SA mode mouse handling: click places the active marker, dragging a marker moves it,
+    /// dragging elsewhere moves the centre, Ctrl+wheel changes the span around the pointer,
+    /// the wheel steps the centre; the dB axis drags/zooms the reference level as usual.
+    #[allow(clippy::too_many_arguments)]
+    fn sa_input(
+        &mut self,
+        ui: &Ui,
+        resp: &egui::Response,
+        sa: &SaView,
+        p: &ViewParams,
+        plot: Rect,
+        spec: Rect,
+        db_axis: Rect,
+        actions: &mut Vec<Action>,
+    ) {
+        let (vc, span) = self.view();
+        let f_lo = vc - span / 2.0;
+        let x_of = |f: f64| plot.left() + ((f - f_lo) / span) as f32 * plot.width();
+        let f_of = |x: f32| f_lo + ((x - plot.left()) / plot.width()) as f64 * span;
+        let db_range = (p.db_max - p.db_min).max(1.0);
+        let zero = sa.span <= 0.0;
+        if resp.drag_started() {
+            if let Some(pos) = resp.interact_pointer_pos() {
+                self.drag = if db_axis.contains(pos) {
+                    Drag::Axis
+                } else if let Some(&(k, _, _)) = sa
+                    .markers
+                    .iter()
+                    .filter(|_| !zero)
+                    .find(|m| (x_of(m.1) - pos.x).abs() < 8.0)
+                {
+                    Drag::Marker(k)
+                } else {
+                    Drag::Pan
+                };
+            }
+        }
+        if resp.dragged() {
+            let d = resp.drag_delta();
+            match self.drag {
+                Drag::Pan if !zero => actions.push(Action::SaCenter(
+                    sa.center - d.x as f64 / plot.width() as f64 * sa.span,
+                )),
+                Drag::Marker(k) => {
+                    if let Some(pos) = resp.interact_pointer_pos() {
+                        actions.push(Action::Marker(
+                            k,
+                            f_of(pos.x.clamp(plot.left(), plot.right())),
+                        ));
+                    }
+                }
+                Drag::Axis => {
+                    let ddb = d.y / spec.height() * db_range;
+                    actions.push(Action::SetDbRange(p.db_min + ddb, p.db_max + ddb));
+                }
+                _ => {}
+            }
+        }
+        if resp.drag_stopped() {
+            self.drag = Drag::None;
+        }
+        if resp.clicked() && !zero {
+            if let Some(pos) = resp.interact_pointer_pos() {
+                if plot.contains(pos) {
+                    actions.push(Action::Marker(sa.active_marker, f_of(pos.x)));
+                }
+            }
+        }
+        if !resp.hovered() {
+            return;
+        }
+        let (zoom, notches, pos) = ui.input(|i| {
+            let mut notches = 0f32;
+            for e in &i.events {
+                if let egui::Event::MouseWheel {
+                    unit,
+                    delta,
+                    modifiers,
+                    ..
+                } = e
+                {
+                    if modifiers.ctrl || modifiers.command {
+                        continue;
+                    }
+                    notches += match unit {
+                        egui::MouseWheelUnit::Line => delta.y,
+                        egui::MouseWheelUnit::Page => delta.y * 3.0,
+                        egui::MouseWheelUnit::Point => delta.y / 50.0,
+                    };
+                }
+            }
+            (i.zoom_delta(), notches, i.pointer.hover_pos())
+        });
+        let Some(pos) = pos else { return };
+        if (zoom - 1.0).abs() > 1e-3 {
+            if db_axis.contains(pos) {
+                let at = p.db_max - (pos.y - spec.top()) / spec.height() * db_range;
+                let k = 1.0 / zoom;
+                actions.push(Action::SetDbRange(
+                    at - (at - p.db_min) * k,
+                    at + (p.db_max - at) * k,
+                ));
+            } else if !zero && plot.contains(pos) {
+                let at = f_of(pos.x);
+                let frac = ((pos.x - plot.left()) / plot.width()) as f64;
+                let new_span = (sa.span / zoom as f64).clamp(100.0, 7e9);
+                actions.push(Action::SaSpan(at - (frac - 0.5) * new_span, new_span));
+            }
+        } else if notches.abs() >= 0.5 && plot.contains(pos) {
+            actions.push(Action::StepChannel(notches.round() as i32));
+        } else if notches.abs() >= 0.5 && db_axis.contains(pos) {
+            let ddb = notches * 5.0;
+            actions.push(Action::SetDbRange(p.db_min + ddb, p.db_max + ddb));
+        }
     }
 }
 

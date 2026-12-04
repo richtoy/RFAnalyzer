@@ -37,13 +37,23 @@ impl SpectrumProcessor {
         let mut window: Vec<f32> = (0..size)
             .map(|i| {
                 let x = 2.0 * std::f64::consts::PI * i as f64 / (n - 1.0);
-                (0.35875 - 0.48829 * x.cos() + 0.14128 * (2.0 * x).cos() - 0.01168 * (3.0 * x).cos()) as f32
+                (0.35875 - 0.48829 * x.cos() + 0.14128 * (2.0 * x).cos()
+                    - 0.01168 * (3.0 * x).cos()) as f32
             })
             .collect();
         let sum: f32 = window.iter().sum();
         window.iter_mut().for_each(|w| *w /= sum);
         let scratch = vec![C32::new(0.0, 0.0); fft.get_inplace_scratch_len()];
-        Self { size, fft, window, buf: vec![C32::new(0.0, 0.0); size], scratch, avg: vec![-150.0; size], averaging: averaging.max(1), have_avg: false }
+        Self {
+            size,
+            fft,
+            window,
+            buf: vec![C32::new(0.0, 0.0); size],
+            scratch,
+            avg: vec![-150.0; size],
+            averaging: averaging.max(1),
+            have_avg: false,
+        }
     }
 
     /// Computes the spectrum of the last `size` samples; output is FFT-shifted (lowest frequency first), in dB.
@@ -53,9 +63,14 @@ impl SpectrumProcessor {
         let start = samples.len().saturating_sub(n);
         let s = &samples[start..];
         for i in 0..n {
-            self.buf[i] = if i < s.len() { s[i] * self.window[i] } else { C32::new(0.0, 0.0) };
+            self.buf[i] = if i < s.len() {
+                s[i] * self.window[i]
+            } else {
+                C32::new(0.0, 0.0)
+            };
         }
-        self.fft.process_with_scratch(&mut self.buf, &mut self.scratch);
+        self.fft
+            .process_with_scratch(&mut self.buf, &mut self.scratch);
         let alpha = 1.0 / self.averaging as f32;
         for i in 0..n {
             // FFT shift: output i comes from bin j. Bins n/2..n are the negative frequencies,
@@ -92,7 +107,11 @@ mod tests {
             })
             .collect();
         let out = sp.compute(&s).to_vec();
-        let (imax, vmax) = out.iter().enumerate().fold((0, -999.0f32), |a, (i, &v)| if v > a.1 { (i, v) } else { a });
+        let (imax, vmax) =
+            out.iter().enumerate().fold(
+                (0, -999.0f32),
+                |a, (i, &v)| if v > a.1 { (i, v) } else { a },
+            );
         assert_eq!(imax, n / 2 + f_bin);
         assert!(vmax.abs() < 0.5, "peak {vmax}");
     }

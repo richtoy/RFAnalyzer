@@ -6,10 +6,10 @@
 //! pointer to a heap-allocated [`RxCtx`] that this struct keeps alive until `stop`.
 
 #[allow(unused_imports)]
-use super::{convert_i8, hw_freq, load_library, IqBlock, SendPtr, Source};
+use super::{IqBlock, SendPtr, Source, convert_i8, hw_freq, load_library};
 use crate::settings::{FileFormat, SourceConfig};
 use crossbeam_channel::Sender;
-use std::ffi::{c_char, c_double, c_int, c_void, CStr};
+use std::ffi::{CStr, c_char, c_double, c_int, c_void};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
@@ -113,11 +113,17 @@ fn api() -> Result<&'static Api, String> {
 fn api() -> Result<&'static Api, String> {
     static API: OnceLock<Result<Api, String>> = OnceLock::new();
     API.get_or_init(|| {
-        let lib = load_library(&["hackrf.dll", "libhackrf.dll", "libhackrf.so.0", "libhackrf.so"])?;
+        let lib = load_library(&[
+            "hackrf.dll",
+            "libhackrf.dll",
+            "libhackrf.so.0",
+            "libhackrf.so",
+        ])?;
         unsafe {
             macro_rules! sym {
                 ($name:literal) => {
-                    *lib.get(concat!($name, "\0").as_bytes()).map_err(|e| format!("hackrf.dll: missing {}: {e}", $name))?
+                    *lib.get(concat!($name, "\0").as_bytes())
+                        .map_err(|e| format!("hackrf.dll: missing {}: {e}", $name))?
                 };
             }
             let init: unsafe extern "C" fn() -> c_int = sym!("hackrf_init");
@@ -173,7 +179,12 @@ unsafe extern "C" fn rx_callback(t: *mut HackrfTransfer) -> c_int {
         let raw = std::slice::from_raw_parts(t.buffer, t.valid_length.max(0) as usize).to_vec();
         let mut samples = Vec::new();
         convert_i8(&raw, &mut samples);
-        let blk = IqBlock { samples, raw, frequency: ctx.freq.load(Ordering::Relaxed), rate: ctx.rate.load(Ordering::Relaxed) };
+        let blk = IqBlock {
+            samples,
+            raw,
+            frequency: ctx.freq.load(Ordering::Relaxed),
+            rate: ctx.rate.load(Ordering::Relaxed),
+        };
         if ctx.tx.send(blk).is_err() {
             ctx.ok.store(false, Ordering::Relaxed);
             return -1;
@@ -201,7 +212,9 @@ impl HackRfSource {
             let r = (a.open)(&mut dev);
             if r != 0 || dev.is_null() {
                 let name = CStr::from_ptr((a.error_name)(r)).to_string_lossy();
-                return Err(format!("Could not open the HackRF: {name}. Is it plugged in and not used by another program?"));
+                return Err(format!(
+                    "Could not open the HackRF: {name}. Is it plugged in and not used by another program?"
+                ));
             }
             let mut board = 0u8;
             (a.board_id_read)(dev, &mut board);
@@ -248,7 +261,12 @@ impl HackRfSource {
 impl Source for HackRfSource {
     fn start(&mut self, tx: Sender<IqBlock>) -> Result<(), String> {
         let a = api()?;
-        let ctx = Box::new(RxCtx { tx, freq: self.freq.clone(), rate: self.rate.clone(), ok: AtomicBool::new(true) });
+        let ctx = Box::new(RxCtx {
+            tx,
+            freq: self.freq.clone(),
+            rate: self.rate.clone(),
+            ok: AtomicBool::new(true),
+        });
         // pointer to the boxed value (not the Box); moving the Box into self.ctx below
         // doesn't move the heap allocation, so the pointer stays valid
         let ptr = &*ctx as *const RxCtx as *mut c_void;

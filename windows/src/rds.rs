@@ -17,7 +17,7 @@
 //!
 //! [`RdsDecoder`] chains them; the engine calls `process` with each MPX buffer.
 
-use crate::dsp::filters::{lowpass_taps, PushFirC};
+use crate::dsp::filters::{PushFirC, lowpass_taps};
 use crate::dsp::sincos::SinCos;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::f64::consts::PI;
@@ -152,7 +152,8 @@ impl RdsDemodulator {
         // BPSK Costas error: I·Q is zero when the symbols lie on the real axis (either sign),
         // positive/negative when rotated one way or the other. Normalised by power.
         let err = ((vr * vi) / (self.power_avg + 1e-12)).clamp(-1.0, 1.0) as f64;
-        self.costas_freq = (self.costas_freq + self.costas_ki * err).clamp(-10.0 / self.rate2, 10.0 / self.rate2);
+        self.costas_freq =
+            (self.costas_freq + self.costas_ki * err).clamp(-10.0 / self.rate2, 10.0 / self.rate2);
         self.costas_phase += self.costas_freq + self.costas_kp * err;
         // keep the phase in [0,1)
         self.costas_phase -= self.costas_phase.floor();
@@ -324,7 +325,13 @@ impl BlockSync {
         // patterns share a syndrome.
         let mut correction = HashMap::new();
         for len in 1..=MAX_BURST {
-            let patterns: Vec<u32> = if len == 1 { vec![1] } else { (0..(1u32 << (len - 2))).map(|m| (1 << (len - 1)) | (m << 1) | 1).collect() };
+            let patterns: Vec<u32> = if len == 1 {
+                vec![1]
+            } else {
+                (0..(1u32 << (len - 2)))
+                    .map(|m| (1 << (len - 1)) | (m << 1) | 1)
+                    .collect()
+            };
             for pat in patterns {
                 for sh in 0..=(26 - len) {
                     let e = pat << sh;
@@ -381,7 +388,10 @@ impl BlockSync {
                         // e.g. a B found 26 bits after an A, or a D found 52 bits after a B.
                         let dist = self.bit_count - self.last_found_bit;
                         let last_pos = position_of(self.last_found_offset) as i64;
-                        if dist % 26 == 0 && dist <= 26 * 6 && (last_pos + dist / 26) % 4 == pos as i64 {
+                        if dist % 26 == 0
+                            && dist <= 26 * 6
+                            && (last_pos + dist / 26) % 4 == pos as i64
+                        {
                             self.synced = true;
                             self.since_sync_checked = false;
                             self.bad_in_window = 0;
@@ -467,7 +477,14 @@ impl BlockSync {
 
     /// Records one block (good or bad) at position `pos` and emits the group after block D if
     /// all four blocks were valid. Groups with any bad block are dropped.
-    fn accept(&mut self, pos: usize, data: u16, ok: bool, corrected: bool, groups: &mut Vec<[u16; 4]>) {
+    fn accept(
+        &mut self,
+        pos: usize,
+        data: u16,
+        ok: bool,
+        corrected: bool,
+        groups: &mut Vec<[u16; 4]>,
+    ) {
         self.blocks_total += 1;
         if !ok {
             self.blocks_failed += 1;
@@ -498,17 +515,73 @@ impl BlockSync {
 // ---------------------------------------------------------------- parser / station state
 
 pub const PTY_RDS: [&str; 32] = [
-    "None", "News", "Current Affairs", "Information", "Sport", "Education", "Drama", "Culture", "Science", "Varied", "Pop Music",
-    "Rock Music", "Easy Listening", "Light Classical", "Serious Classical", "Other Music", "Weather", "Finance", "Children's",
-    "Social Affairs", "Religion", "Phone-In", "Travel", "Leisure", "Jazz Music", "Country Music", "National Music", "Oldies Music",
-    "Folk Music", "Documentary", "Alarm Test", "Alarm",
+    "None",
+    "News",
+    "Current Affairs",
+    "Information",
+    "Sport",
+    "Education",
+    "Drama",
+    "Culture",
+    "Science",
+    "Varied",
+    "Pop Music",
+    "Rock Music",
+    "Easy Listening",
+    "Light Classical",
+    "Serious Classical",
+    "Other Music",
+    "Weather",
+    "Finance",
+    "Children's",
+    "Social Affairs",
+    "Religion",
+    "Phone-In",
+    "Travel",
+    "Leisure",
+    "Jazz Music",
+    "Country Music",
+    "National Music",
+    "Oldies Music",
+    "Folk Music",
+    "Documentary",
+    "Alarm Test",
+    "Alarm",
 ];
 
 pub const PTY_RBDS: [&str; 32] = [
-    "None", "News", "Information", "Sports", "Talk", "Rock", "Classic Rock", "Adult Hits", "Soft Rock", "Top 40", "Country",
-    "Oldies", "Soft", "Nostalgia", "Jazz", "Classical", "Rhythm and Blues", "Soft R&B", "Language", "Religious Music",
-    "Religious Talk", "Personality", "Public", "College", "Spanish Talk", "Spanish Music", "Hip Hop", "", "", "Weather",
-    "Emergency Test", "Emergency",
+    "None",
+    "News",
+    "Information",
+    "Sports",
+    "Talk",
+    "Rock",
+    "Classic Rock",
+    "Adult Hits",
+    "Soft Rock",
+    "Top 40",
+    "Country",
+    "Oldies",
+    "Soft",
+    "Nostalgia",
+    "Jazz",
+    "Classical",
+    "Rhythm and Blues",
+    "Soft R&B",
+    "Language",
+    "Religious Music",
+    "Religious Talk",
+    "Personality",
+    "Public",
+    "College",
+    "Spanish Talk",
+    "Spanish Music",
+    "Hip Hop",
+    "",
+    "",
+    "Weather",
+    "Emergency Test",
+    "Emergency",
 ];
 
 /// Another station announced through Enhanced Other Networks (group 14), keyed by its PI.
@@ -639,19 +712,31 @@ fn country(ecc: u8, cc: u8) -> Option<&'static str> {
         (0xE1, 0x9) => "Denmark",
         (0xE3, 0xF) => "Norway",
         (0xE3, 0xE) => "Sweden",
-        (0xA0, 0x1) | (0xA0, 0x2) | (0xA0, 0x3) | (0xA0, 0x4) | (0xA0, 0x5) | (0xA0, 0x6) | (0xA0, 0x7) | (0xA0, 0x8) | (0xA0, 0x9) | (0xA0, 0xA) | (0xA0, 0xB) | (0xA0, 0xD) | (0xA0, 0xE) => {
-            "USA"
-        }
+        (0xA0, 0x1)
+        | (0xA0, 0x2)
+        | (0xA0, 0x3)
+        | (0xA0, 0x4)
+        | (0xA0, 0x5)
+        | (0xA0, 0x6)
+        | (0xA0, 0x7)
+        | (0xA0, 0x8)
+        | (0xA0, 0x9)
+        | (0xA0, 0xA)
+        | (0xA0, 0xB)
+        | (0xA0, 0xD)
+        | (0xA0, 0xE) => "USA",
         _ => return None,
     })
 }
 
 const CHARSET_HIGH: [char; 128] = [
-    'á', 'à', 'é', 'è', 'í', 'ì', 'ó', 'ò', 'ú', 'ù', 'Ñ', 'Ç', 'Ş', 'β', '¡', 'Ĳ', 'â', 'ä', 'ê', 'ë', 'î', 'ï', 'ô', 'ö', 'û', 'ü', 'ñ', 'ç', 'ş',
-    'ğ', 'ı', 'ĳ', 'ª', 'α', '©', '‰', 'Ğ', 'ě', 'ň', 'ő', 'π', '€', '£', '$', '←', '↑', '→', '↓', 'º', '¹', '²', '³', '±', 'İ', 'ń', 'ű', 'µ',
-    '¿', '÷', '°', '¼', '½', '¾', '§', 'Á', 'À', 'É', 'È', 'Í', 'Ì', 'Ó', 'Ò', 'Ú', 'Ù', 'Ř', 'Č', 'Š', 'Ž', 'Đ', 'Ŀ', 'Â', 'Ä', 'Ê', 'Ë', 'Î',
-    'Ï', 'Ô', 'Ö', 'Û', 'Ü', 'ř', 'č', 'š', 'ž', 'đ', 'ŀ', 'Ã', 'Å', 'Æ', 'Œ', 'ŷ', 'Ý', 'Õ', 'Ø', 'Þ', 'Ŋ', 'Ŕ', 'Ć', 'Ś', 'Ź', 'Ŧ', 'ð', 'ã',
-    'å', 'æ', 'œ', 'ŵ', 'ý', 'õ', 'ø', 'þ', 'ŋ', 'ŕ', 'ć', 'ś', 'ź', 'ŧ', ' ',
+    'á', 'à', 'é', 'è', 'í', 'ì', 'ó', 'ò', 'ú', 'ù', 'Ñ', 'Ç', 'Ş', 'β', '¡', 'Ĳ', 'â', 'ä', 'ê',
+    'ë', 'î', 'ï', 'ô', 'ö', 'û', 'ü', 'ñ', 'ç', 'ş', 'ğ', 'ı', 'ĳ', 'ª', 'α', '©', '‰', 'Ğ', 'ě',
+    'ň', 'ő', 'π', '€', '£', '$', '←', '↑', '→', '↓', 'º', '¹', '²', '³', '±', 'İ', 'ń', 'ű', 'µ',
+    '¿', '÷', '°', '¼', '½', '¾', '§', 'Á', 'À', 'É', 'È', 'Í', 'Ì', 'Ó', 'Ò', 'Ú', 'Ù', 'Ř', 'Č',
+    'Š', 'Ž', 'Đ', 'Ŀ', 'Â', 'Ä', 'Ê', 'Ë', 'Î', 'Ï', 'Ô', 'Ö', 'Û', 'Ü', 'ř', 'č', 'š', 'ž', 'đ',
+    'ŀ', 'Ã', 'Å', 'Æ', 'Œ', 'ŷ', 'Ý', 'Õ', 'Ø', 'Þ', 'Ŋ', 'Ŕ', 'Ć', 'Ś', 'Ź', 'Ŧ', 'ð', 'ã', 'å',
+    'æ', 'œ', 'ŵ', 'ý', 'õ', 'ø', 'þ', 'ŋ', 'ŕ', 'ć', 'ś', 'ź', 'ŧ', ' ',
 ];
 
 /// RDS character set (IEC 62106 Annex E): ASCII for 0x20..0x7D, a fixed table above 0x7F.
@@ -667,7 +752,11 @@ pub fn rds_char(code: u16) -> char {
 
 /// AF code 1..204 → 87.6..107.9 MHz in 100 kHz steps (rounded to one decimal).
 fn af_freq(code: u16) -> Option<f64> {
-    if (1..=204).contains(&code) { Some(((87.5 + code as f64 * 0.1) * 10.0).round() / 10.0) } else { None }
+    if (1..=204).contains(&code) {
+        Some(((87.5 + code as f64 * 0.1) * 10.0).round() / 10.0)
+    } else {
+        None
+    }
 }
 
 /// Groups → [`RdsStation`].
@@ -871,7 +960,11 @@ impl GroupParser {
             self.rt_ab = ab;
             self.rt_is_b = !version_a;
         }
-        let chars: Vec<u16> = if version_a { vec![c >> 8, c & 0xFF, d >> 8, d & 0xFF] } else { vec![d >> 8, d & 0xFF] };
+        let chars: Vec<u16> = if version_a {
+            vec![c >> 8, c & 0xFF, d >> 8, d & 0xFF]
+        } else {
+            vec![d >> 8, d & 0xFF]
+        };
         // segment n starts at char n·(chars per segment)
         let base = seg * chars.len();
         for (k, &code) in chars.iter().enumerate() {
@@ -892,11 +985,23 @@ impl GroupParser {
         // needs segments 0..needed-1, i.e. the low `needed` bits of rt_mask all set.
         let seg_len = if self.rt_is_b { 2 } else { 4 };
         let max_len = 16 * seg_len;
-        let len = if self.rt_end >= 0 && (self.rt_end as usize) < max_len { self.rt_end as usize } else { max_len };
+        let len = if self.rt_end >= 0 && (self.rt_end as usize) < max_len {
+            self.rt_end as usize
+        } else {
+            max_len
+        };
         let needed = len.div_ceil(seg_len);
-        let need_mask = if needed >= 64 { u64::MAX } else { (1u64 << needed) - 1 };
+        let need_mask = if needed >= 64 {
+            u64::MAX
+        } else {
+            (1u64 << needed) - 1
+        };
         if needed > 0 && self.rt_mask & need_mask == need_mask {
-            let text: String = self.rt[..len].iter().collect::<String>().trim_end().to_string();
+            let text: String = self.rt[..len]
+                .iter()
+                .collect::<String>()
+                .trim_end()
+                .to_string();
             if !text.is_empty() && text != self.st.rt {
                 // move-to-front history: drop an older copy, insert at 0, keep 20
                 self.st.rt = text.clone();
@@ -922,7 +1027,9 @@ impl GroupParser {
             0x6552 => "Enhanced RadioText",
             _ => "ODA",
         };
-        self.st.oda.insert(format!("{label} ({aid:04X}) in {gname}"), aid);
+        self.st
+            .oda
+            .insert(format!("{label} ({aid:04X}) in {gname}"), aid);
         match aid {
             0xCD46 | 0xCD47 => {
                 if app_group != 0 {
@@ -992,8 +1099,13 @@ impl GroupParser {
         let end = self.long_ps.iter().position(|&x| x == 0x0D).unwrap_or(32);
         // same completeness test as RadioText: the low `needed` mask bits must all be set
         let needed = end.div_ceil(4);
-        if needed > 0 && (self.long_ps_mask as u32 & ((1u32 << needed) - 1)) == (1u32 << needed) - 1 {
-            self.st.long_ps = Some(String::from_utf8_lossy(&self.long_ps[..end]).trim().to_string());
+        if needed > 0 && (self.long_ps_mask as u32 & ((1u32 << needed) - 1)) == (1u32 << needed) - 1
+        {
+            self.st.long_ps = Some(
+                String::from_utf8_lossy(&self.long_ps[..end])
+                    .trim()
+                    .to_string(),
+            );
         }
     }
 
@@ -1044,10 +1156,26 @@ impl GroupParser {
         let extent = ((c >> 11) & 7) as u8;
         let event = c & 0x7FF;
         let location = d;
-        if let Some(m) = self.st.tmc.iter_mut().find(|m| m.event == event && m.location == location && m.direction == direction) {
+        if let Some(m) = self
+            .st
+            .tmc
+            .iter_mut()
+            .find(|m| m.event == event && m.location == location && m.direction == direction)
+        {
             m.seen += 1;
         } else {
-            self.st.tmc.insert(0, TmcMessage { event, location, extent, direction, single_group: f_flag == 1, optional_fields: 0, seen: 1 });
+            self.st.tmc.insert(
+                0,
+                TmcMessage {
+                    event,
+                    location,
+                    extent,
+                    direction,
+                    single_group: f_flag == 1,
+                    optional_fields: 0,
+                    seen: 1,
+                },
+            );
             self.st.tmc.truncate(200);
         }
     }
@@ -1060,7 +1188,10 @@ impl GroupParser {
             return;
         }
         // find or create the entry for that PI (`..Default::default()` fills other fields)
-        let e = self.st.eon.entry(pi_on).or_insert_with(|| EonStation { pi: pi_on, ..Default::default() });
+        let e = self.st.eon.entry(pi_on).or_insert_with(|| EonStation {
+            pi: pi_on,
+            ..Default::default()
+        });
         e.tp = Some((b >> 4) & 1 == 1);
         if !version_a {
             e.ta = Some((b >> 3) & 1 == 1);
@@ -1125,7 +1256,13 @@ pub struct RdsDecoder {
 
 impl RdsDecoder {
     pub fn new(rate: f64) -> Self {
-        Self { demod: RdsDemodulator::new(rate), sync: BlockSync::new(), parser: GroupParser::new(), bits: Vec::new(), groups: Vec::new() }
+        Self {
+            demod: RdsDemodulator::new(rate),
+            sync: BlockSync::new(),
+            parser: GroupParser::new(),
+            bits: Vec::new(),
+            groups: Vec::new(),
+        }
     }
     /// Decodes one MPX buffer; returns the number of bits demodulated.
     pub fn process(&mut self, mpx: &[f32]) -> usize {
@@ -1173,7 +1310,16 @@ mod tests {
 
     fn ps_groups(pi: u16, ps: &str) -> Vec<[u16; 4]> {
         let b: Vec<u8> = ps.bytes().collect();
-        (0..4).map(|seg| [pi, (0 << 12) | (10 << 5) | seg as u16, 0xE0CD, ((b[seg * 2] as u16) << 8) | b[seg * 2 + 1] as u16]).collect()
+        (0..4)
+            .map(|seg| {
+                [
+                    pi,
+                    (0 << 12) | (10 << 5) | seg as u16,
+                    0xE0CD,
+                    ((b[seg * 2] as u16) << 8) | b[seg * 2 + 1] as u16,
+                ]
+            })
+            .collect()
     }
 
     #[test]
@@ -1200,7 +1346,10 @@ mod tests {
     #[test]
     fn single_wrong_pi_is_ignored() {
         let mut parser = GroupParser::new();
-        for g in ps_groups(0x8201, "NPO R1  ").into_iter().chain(ps_groups(0x8201, "NPO R1  ")) {
+        for g in ps_groups(0x8201, "NPO R1  ")
+            .into_iter()
+            .chain(ps_groups(0x8201, "NPO R1  "))
+        {
             parser.parse(g);
         }
         assert_eq!(parser.st.pi, Some(0x8201));
@@ -1261,7 +1410,11 @@ mod tests {
                 let t = i as f64 / rate;
                 let bitpos = i as f64 / spb;
                 let k = bitpos as usize;
-                let sym = if enc[k.min(enc.len() - 1)] == 1 { 1.0 } else { -1.0 };
+                let sym = if enc[k.min(enc.len() - 1)] == 1 {
+                    1.0
+                } else {
+                    -1.0
+                };
                 // biphase: + first half, - second half
                 let half = if bitpos - (k as f64) < 0.5 { 1.0 } else { -1.0 };
                 let carrier = (2.0 * PI * 57_000.0 * t).sin();
@@ -1273,6 +1426,10 @@ mod tests {
         for chunk in mpx.chunks(8192) {
             dec.process(chunk);
         }
-        assert_eq!(dec.parser.st.ps, "SKY RADI", "synced {} groups {}", dec.sync.synced, dec.sync.groups_total);
+        assert_eq!(
+            dec.parser.st.ps, "SKY RADI",
+            "synced {} groups {}",
+            dec.sync.synced, dec.sync.groups_total
+        );
     }
 }

@@ -171,7 +171,14 @@ impl WifiReceiver {
         // samples of history are kept), and the noise tracking runs a quarter as often.
         let n = x.len();
         let ng = n / G;
-        let gs: Vec<f32> = (0..ng).map(|j| x[j * G..j * G + G].iter().map(|&v| (v - dc).norm_sqr()).sum()).collect();
+        let gs: Vec<f32> = (0..ng)
+            .map(|j| {
+                x[j * G..j * G + G]
+                    .iter()
+                    .map(|&v| (v - dc).norm_sqr())
+                    .sum()
+            })
+            .collect();
         let mut psum = self.psum;
         let mut ring_i = self.ring_i;
         let mut noise = self.noise;
@@ -223,7 +230,11 @@ impl WifiReceiver {
                         // block, or the end of the previous one
                         let e = i + G; // one past this group
                         for k in (1..=PRE).rev() {
-                            let v = if e >= k { x[e - k] - dc } else { self.pre[(self.pre_i + PRE - (k - e)) % PRE] };
+                            let v = if e >= k {
+                                x[e - k] - dc
+                            } else {
+                                self.pre[(self.pre_i + PRE - (k - e)) % PRE]
+                            };
                             self.burst.push(v);
                         }
                         self.burst_noise = noise;
@@ -285,7 +296,9 @@ impl WifiReceiver {
             // so the ones that rise above it are still found; the floor falls back quickly
             // when it stops.
             let mid = self.levels.len() / 2;
-            let (_, med, _) = self.levels.select_nth_unstable_by(mid, |a, b| a.total_cmp(b));
+            let (_, med, _) = self
+                .levels
+                .select_nth_unstable_by(mid, |a, b| a.total_cmp(b));
             self.noise = self.noise.max(*med);
         }
         // the start is where the power crossed the threshold (PRE samples of history before it,
@@ -299,7 +312,11 @@ impl WifiReceiver {
             return;
         }
         self.busy += core_len as u64;
-        let p: f32 = self.burst[lead..core_end].iter().map(|c| c.norm_sqr()).sum::<f32>() / core_len as f32;
+        let p: f32 = self.burst[lead..core_end]
+            .iter()
+            .map(|c| c.norm_sqr())
+            .sum::<f32>()
+            / core_len as f32;
         let x = &self.burst[..core_end.min(total)];
         #[cfg(test)]
         if self.capture {
@@ -389,7 +406,9 @@ impl BitSrc<'_> {
         let d = self.syms[self.pos] * self.syms[self.pos - 1].conj();
         self.pos += 1;
         let a = d.im.atan2(d.re);
-        let mut k = (((a + std::f32::consts::FRAC_PI_4).rem_euclid(std::f32::consts::TAU)) / std::f32::consts::FRAC_PI_2) as u8 % 4;
+        let mut k = (((a + std::f32::consts::FRAC_PI_4).rem_euclid(std::f32::consts::TAU))
+            / std::f32::consts::FRAC_PI_2) as u8
+            % 4;
         if self.mirror {
             k = (4 - k) % 4;
         }
@@ -438,7 +457,11 @@ pub fn crc32(data: &[u8]) -> u32 {
     for &b in data {
         c ^= b as u32;
         for _ in 0..8 {
-            c = if c & 1 != 0 { (c >> 1) ^ 0xEDB8_8320 } else { c >> 1 };
+            c = if c & 1 != 0 {
+                (c >> 1) ^ 0xEDB8_8320
+            } else {
+                c >> 1
+            };
         }
     }
     !c
@@ -488,7 +511,11 @@ fn acquire(y: &[C32]) -> Option<usize> {
             *a += barker_corr(&c, a0 + ph + 22 * i).norm();
         }
     }
-    let (ph, &peak) = acc.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).unwrap();
+    let (ph, &peak) = acc
+        .iter()
+        .enumerate()
+        .max_by(|a, b| a.1.total_cmp(b.1))
+        .unwrap();
     let mean = acc.iter().sum::<f32>() / 22.0;
     (peak >= 2.0 * mean).then_some(ph)
 }
@@ -501,7 +528,9 @@ pub fn dsss_demod(x: &[C32]) -> DsssResult {
     }
     // acquisition on the first ~75 µs only, so long bursts that are not DSSS cost little
     let head = &x[..x.len().min(1500)];
-    let Some(ph) = acquire(&resample_22(head)) else { return DsssResult::None };
+    let Some(ph) = acquire(&resample_22(head)) else {
+        return DsssResult::None;
+    };
     // a DSSS burst: resample the whole of it
     let y = resample_22(x);
     let c: Vec<C32> = y.windows(2).map(|w| w[0] + w[1]).collect();
@@ -532,7 +561,12 @@ pub fn dsss_demod(x: &[C32]) -> DsssResult {
         m += 22;
     }
     // start-of-frame delimiter: long (after 1s) or short (after 0s), both sent at 1 Mbit/s
-    let mut src = BitSrc { syms: &syms, pos: 1, ds: Descrambler::default(), mirror: false };
+    let mut src = BitSrc {
+        syms: &syms,
+        pos: 1,
+        ds: Descrambler::default(),
+        mirror: false,
+    };
     let mut w: u16 = 0;
     let mut hist: u64 = 0;
     let mut n = 0;
@@ -553,7 +587,9 @@ pub fn dsss_demod(x: &[C32]) -> DsssResult {
             }
         }
     }
-    let Some((pos, ds, short)) = found else { return DsssResult::NoSfd };
+    let Some((pos, ds, short)) = found else {
+        return DsssResult::NoSfd;
+    };
     let first = after_sfd(&syms, pos, ds, short, false);
     let retry = match &first {
         DsssResult::Frame(f) => !f.fcs_ok && (short || f.rate_kbps == 2000),
@@ -571,17 +607,26 @@ pub fn dsss_demod(x: &[C32]) -> DsssResult {
 }
 
 fn after_sfd(syms: &[C32], pos: usize, ds: Descrambler, short: bool, mirror: bool) -> DsssResult {
-    let mut src = BitSrc { syms, pos, ds, mirror };
+    let mut src = BitSrc {
+        syms,
+        pos,
+        ds,
+        mirror,
+    };
     let mut bits = [0u8; 48];
     if short {
         for k in 0..24 {
-            let Some((a, b)) = src.dqpsk() else { return DsssResult::BadHeader };
+            let Some((a, b)) = src.dqpsk() else {
+                return DsssResult::BadHeader;
+            };
             bits[2 * k] = a;
             bits[2 * k + 1] = b;
         }
     } else {
         for b in bits.iter_mut() {
-            let Some(v) = src.dbpsk() else { return DsssResult::BadHeader };
+            let Some(v) = src.dbpsk() else {
+                return DsssResult::BadHeader;
+            };
             *b = v;
         }
     }
@@ -596,7 +641,10 @@ fn after_sfd(syms: &[C32], pos: usize, ds: Descrambler, short: bool, mirror: boo
         0x0A => (1000, length_us / 8),
         0x14 => (2000, length_us / 4),
         0x37 => (5500, length_us * 11 / 16),
-        0x6E => (11000, (length_us * 11 / 8).saturating_sub((service >> 7) & 1)),
+        0x6E => (
+            11000,
+            (length_us * 11 / 8).saturating_sub((service >> 7) & 1),
+        ),
         _ => return DsssResult::BadHeader,
     };
     if !(10..=2400).contains(&nbytes) {
@@ -613,7 +661,13 @@ fn after_sfd(syms: &[C32], pos: usize, ds: Descrambler, short: bool, mirror: boo
         }
     }
     let fcs = psdu.len() == nbytes as usize && fcs_ok(&psdu);
-    DsssResult::Frame(DsssFrame { rate_kbps, short_preamble: short, length_us: length_us as u16, psdu, fcs_ok: fcs })
+    DsssResult::Frame(DsssFrame {
+        rate_kbps,
+        short_preamble: short,
+        length_us: length_us as u16,
+        psdu,
+        fcs_ok: fcs,
+    })
 }
 
 // ------------------------------------------------------------------ MAC layer
@@ -716,7 +770,11 @@ pub fn parse_mac_header(b: &[u8]) -> Option<MacInfo> {
         }
     }
     if ftype == 0 && (subtype == 8 || subtype == 5 || subtype == 4) && !m.protected {
-        let (ies_at, fixed) = if subtype == 4 { (24, false) } else { (36, true) };
+        let (ies_at, fixed) = if subtype == 4 {
+            (24, false)
+        } else {
+            (36, true)
+        };
         let mut privacy = false;
         if fixed && b.len() >= 36 {
             m.interval_tu = Some(u16::from_le_bytes([b[32], b[33]]));
@@ -728,10 +786,16 @@ pub fn parse_mac_header(b: &[u8]) -> Option<MacInfo> {
         while i + 2 <= b.len() {
             let id = b[i];
             let len = b[i + 1] as usize;
-            let Some(v) = b.get(i + 2..i + 2 + len) else { break };
+            let Some(v) = b.get(i + 2..i + 2 + len) else {
+                break;
+            };
             match id {
                 0 => {
-                    let name = if v.iter().all(|&c| c == 0) { String::new() } else { String::from_utf8_lossy(v).into_owned() };
+                    let name = if v.iter().all(|&c| c == 0) {
+                        String::new()
+                    } else {
+                        String::from_utf8_lossy(v).into_owned()
+                    };
                     m.ssid = Some(name);
                 }
                 3 if len == 1 => m.channel = Some(v[0]),
@@ -756,7 +820,10 @@ pub fn parse_mac_header(b: &[u8]) -> Option<MacInfo> {
 /// WPA2 / WPA3 / mixed, from the RSN element's key-management suites.
 fn rsn_kind(v: &[u8]) -> &'static str {
     // version(2) group(4) pairwise count(2) + 4n, AKM count(2) + 4m
-    let get = |i: usize| v.get(i..i + 2).map(|s| u16::from_le_bytes([s[0], s[1]]) as usize);
+    let get = |i: usize| {
+        v.get(i..i + 2)
+            .map(|s| u16::from_le_bytes([s[0], s[1]]) as usize)
+    };
     let Some(np) = get(6) else { return "WPA2" };
     let akm_at = 8 + 4 * np;
     let Some(na) = get(akm_at) else { return "WPA2" };
@@ -780,7 +847,10 @@ fn rsn_kind(v: &[u8]) -> &'static str {
 }
 
 pub fn fmt_mac(a: &[u8; 6]) -> String {
-    format!("{:02X}:{:02X}:{:02X}:{:02X}:{:02X}:{:02X}", a[0], a[1], a[2], a[3], a[4], a[5])
+    format!(
+        "{:02X}:{:02X}:{:02X}:{:02X}:{:02X}:{:02X}",
+        a[0], a[1], a[2], a[3], a[4], a[5]
+    )
 }
 
 /// Channel centre: 2.4 GHz channels 1–13 (14 is Japan's 2484 MHz), 5 GHz channels 32–177.
@@ -797,7 +867,10 @@ pub const CHANNELS_24: [u8; 13] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13];
 /// 5 GHz 20 MHz channels allowed in Europe: U-NII-1/2 (36–64, indoor; 52–64 with radar
 /// detection), U-NII-2C (100–140, radar detection) and 149–165 (short-range devices, 25 mW in
 /// many countries).
-pub const CHANNELS_5: [u8; 24] = [36, 40, 44, 48, 52, 56, 60, 64, 100, 104, 108, 112, 116, 120, 124, 128, 132, 136, 140, 149, 153, 157, 161, 165];
+pub const CHANNELS_5: [u8; 24] = [
+    36, 40, 44, 48, 52, 56, 60, 64, 100, 104, 108, 112, 116, 120, 124, 128, 132, 136, 140, 149,
+    153, 157, 161, 165,
+];
 
 pub fn band_channels(band5: bool) -> &'static [u8] {
     if band5 { &CHANNELS_5 } else { &CHANNELS_24 }
@@ -805,7 +878,12 @@ pub fn band_channels(band5: bool) -> &'static [u8] {
 
 /// Channel number whose centre is `f` (0 if none).
 pub fn channel_of(f: u64) -> u8 {
-    CHANNELS_24.iter().chain(CHANNELS_5.iter()).copied().find(|&c| channel_freq(c) == f).unwrap_or(0)
+    CHANNELS_24
+        .iter()
+        .chain(CHANNELS_5.iter())
+        .copied()
+        .find(|&c| channel_freq(c) == f)
+        .unwrap_or(0)
 }
 
 // ------------------------------------------------------------------ tests
@@ -839,7 +917,10 @@ pub mod tests {
         f.extend_from_slice(&[1, 4, 0x82, 0x84, 0x8B, 0x96]);
         f.extend_from_slice(&[3, 1, channel]);
         // RSN: WPA2-PSK
-        f.extend_from_slice(&[48, 20, 1, 0, 0x00, 0x0F, 0xAC, 4, 1, 0, 0x00, 0x0F, 0xAC, 4, 1, 0, 0x00, 0x0F, 0xAC, 2, 0, 0]);
+        f.extend_from_slice(&[
+            48, 20, 1, 0, 0x00, 0x0F, 0xAC, 4, 1, 0, 0x00, 0x0F, 0xAC, 4, 1, 0, 0x00, 0x0F, 0xAC,
+            2, 0, 0,
+        ]);
         let crc = crc32(&f);
         f.extend_from_slice(&crc.to_le_bytes());
         f
@@ -864,11 +945,22 @@ pub mod tests {
 
     /// A 1 or 2 Mbit/s long-preamble DSSS packet at 20 MS/s, with carrier offset `cfo_hz`,
     /// a fractional start delay, noise at `snr_db` (per sample, over 20 MHz) and silence around.
-    pub fn dsss_packet(psdu: &[u8], rate2: bool, cfo_hz: f64, snr_db: f64, delay: f64, seed: u64) -> Vec<C32> {
+    pub fn dsss_packet(
+        psdu: &[u8],
+        rate2: bool,
+        cfo_hz: f64,
+        snr_db: f64,
+        delay: f64,
+        seed: u64,
+    ) -> Vec<C32> {
         let mut bits: Vec<u8> = vec![1; 128];
         bits.extend((0..16).map(|k| ((0xF3A0u16 >> k) & 1) as u8));
         let signal = if rate2 { 0x14 } else { 0x0A };
-        let len_us = if rate2 { psdu.len() * 4 } else { psdu.len() * 8 } as u16;
+        let len_us = if rate2 {
+            psdu.len() * 4
+        } else {
+            psdu.len() * 8
+        } as u16;
         bits.extend(header_bits(signal, 0, len_us));
         let hdr_end = bits.len();
         for &byte in psdu {
@@ -901,12 +993,19 @@ pub mod tests {
         let mut rng = seed;
         let mut noise = || {
             // Box-Muller from a small LCG
-            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            rng = rng
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
             let u1 = ((rng >> 11) as f64 / (1u64 << 53) as f64).max(1e-12);
-            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            rng = rng
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
             let u2 = (rng >> 11) as f64 / (1u64 << 53) as f64;
             let r = (-2.0 * u1.ln()).sqrt();
-            (r * (std::f64::consts::TAU * u2).cos(), r * (std::f64::consts::TAU * u2).sin())
+            (
+                r * (std::f64::consts::TAU * u2).cos(),
+                r * (std::f64::consts::TAU * u2).sin(),
+            )
         };
         let amp = 0.3;
         let sigma = amp * 10f64.powf(-snr_db / 20.0) / std::f64::consts::SQRT_2;
@@ -951,7 +1050,9 @@ pub mod tests {
         let b = run(&x);
         assert_eq!(b.len(), 1, "{b:?}");
         assert_eq!(b[0].kind, BurstKind::Dsss);
-        let DsssResult::Frame(f) = &b[0].dsss else { panic!("{:?}", b[0].dsss) };
+        let DsssResult::Frame(f) = &b[0].dsss else {
+            panic!("{:?}", b[0].dsss)
+        };
         assert!(f.fcs_ok);
         assert_eq!(f.rate_kbps, 1000);
         assert_eq!(f.psdu, psdu);
@@ -963,9 +1064,17 @@ pub mod tests {
         assert_eq!(m.interval_tu, Some(100));
         assert_eq!(m.addr2, Some([0x02, 0x11, 0x22, 0x33, 0x44, 0x55]));
         // timing: starts at the 2000-sample lead, lasts (192 µs + 8 µs/byte)
-        assert!((b[0].start as i64 - 2000).abs() < 30, "start {}", b[0].start);
+        assert!(
+            (b[0].start as i64 - 2000).abs() < 30,
+            "start {}",
+            b[0].start
+        );
         let want = (192 + 8 * psdu.len()) as f64 * 20.0;
-        assert!((b[0].len as f64 - want).abs() < 60.0, "len {} want {want}", b[0].len);
+        assert!(
+            (b[0].len as f64 - want).abs() < 60.0,
+            "len {} want {want}",
+            b[0].len
+        );
     }
 
     #[test]
@@ -974,7 +1083,9 @@ pub mod tests {
         let x = dsss_packet(&psdu, true, -45_000.0, 18.0, 0.81, 7);
         let b = run(&x);
         assert_eq!(b.len(), 1);
-        let DsssResult::Frame(f) = &b[0].dsss else { panic!("{:?}", b[0].dsss) };
+        let DsssResult::Frame(f) = &b[0].dsss else {
+            panic!("{:?}", b[0].dsss)
+        };
         assert_eq!(f.rate_kbps, 2000);
         assert!(f.fcs_ok);
         assert_eq!(parse_mac(&f.psdu).unwrap().ssid.as_deref(), Some("two-meg"));
@@ -985,10 +1096,20 @@ pub mod tests {
         let mut x = Vec::new();
         for k in 0..5 {
             let psdu = beacon_psdu(&format!("net{k}"), [2, 0, 0, 0, 0, k as u8], 1);
-            x.extend(dsss_packet(&psdu, false, 10_000.0 * k as f64, 12.0, 0.2 * k as f64, 100 + k as u64));
+            x.extend(dsss_packet(
+                &psdu,
+                false,
+                10_000.0 * k as f64,
+                12.0,
+                0.2 * k as f64,
+                100 + k as u64,
+            ));
         }
         let b = run(&x);
-        let ok = b.iter().filter(|b| matches!(&b.dsss, DsssResult::Frame(f) if f.fcs_ok)).count();
+        let ok = b
+            .iter()
+            .filter(|b| matches!(&b.dsss, DsssResult::Frame(f) if f.fcs_ok))
+            .count();
         assert_eq!(ok, 5, "{:?}", b.iter().map(|b| &b.dsss).collect::<Vec<_>>());
     }
 
@@ -996,7 +1117,9 @@ pub mod tests {
     fn ofdm_preamble_is_recognised() {
         // a 0.8 µs periodic preamble (as the short training field) followed by noise-like data
         let mut x = vec![C32::new(0.0, 0.0); 2000];
-        let stf: Vec<C32> = (0..16).map(|k| C32::from_polar(0.3, k as f32 * 1.3 + (k * k) as f32 * 0.7)).collect();
+        let stf: Vec<C32> = (0..16)
+            .map(|k| C32::from_polar(0.3, k as f32 * 1.3 + (k * k) as f32 * 0.7))
+            .collect();
         for n in 0..160 {
             x.push(stf[n % 16]);
         }
@@ -1027,7 +1150,15 @@ mod micro {
     #[ignore]
     fn detector_parts() {
         let mut s = 1u32;
-        let x: Vec<C32> = (0..20_000_000).map(|_| { s = s.wrapping_mul(1103515245).wrapping_add(12345); C32::new(((s >> 9) & 0xFF) as f32 / 1280.0 - 0.1, ((s >> 17) & 0xFF) as f32 / 1280.0 - 0.1) }).collect();
+        let x: Vec<C32> = (0..20_000_000)
+            .map(|_| {
+                s = s.wrapping_mul(1103515245).wrapping_add(12345);
+                C32::new(
+                    ((s >> 9) & 0xFF) as f32 / 1280.0 - 0.1,
+                    ((s >> 17) & 0xFF) as f32 / 1280.0 - 0.1,
+                )
+            })
+            .collect();
         let t = std::time::Instant::now();
         let mut acc = 0f32;
         for blk in x.chunks(131_072) {
@@ -1038,7 +1169,9 @@ mod micro {
         let t = std::time::Instant::now();
         let mut rx = WifiReceiver::new(8.0);
         let mut out = Vec::new();
-        for blk in x.chunks(131_072) { rx.process(blk, &mut out); }
+        for blk in x.chunks(131_072) {
+            rx.process(blk, &mut out);
+        }
         eprintln!("receiver: {:?}, {} bursts", t.elapsed(), out.len());
         let t = std::time::Instant::now();
         let v: Vec<C32> = x.iter().map(|c| *c).collect();

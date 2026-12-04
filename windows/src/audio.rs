@@ -5,8 +5,8 @@
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use parking_lot::Mutex;
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 pub const IN_RATE: f64 = 48_000.0;
 
@@ -81,21 +81,30 @@ pub struct AudioOut {
 
 pub fn output_device_names() -> Vec<String> {
     // on its own thread for the same COM reason as AudioOut::open
-    std::thread::spawn(device_names_here).join().unwrap_or_default()
+    std::thread::spawn(device_names_here)
+        .join()
+        .unwrap_or_default()
 }
 
 /// Name of the current default output endpoint (queried on its own thread, see above).
 pub fn default_device_name() -> Option<String> {
-    std::thread::spawn(|| cpal::default_host().default_output_device().and_then(|d| d.description().ok().map(|x| x.name().to_string())))
-        .join()
-        .ok()
-        .flatten()
+    std::thread::spawn(|| {
+        cpal::default_host()
+            .default_output_device()
+            .and_then(|d| d.description().ok().map(|x| x.name().to_string()))
+    })
+    .join()
+    .ok()
+    .flatten()
 }
 
 fn device_names_here() -> Vec<String> {
     let host = cpal::default_host();
     host.output_devices()
-        .map(|it| it.filter_map(|d| d.description().ok().map(|x| x.name().to_string())).collect())
+        .map(|it| {
+            it.filter_map(|d| d.description().ok().map(|x| x.name().to_string()))
+                .collect()
+        })
         .unwrap_or_default()
 }
 
@@ -122,20 +131,28 @@ impl AudioOut {
             })
             .map_err(|e| format!("audio: {e}"))?;
         match res_rx.recv_timeout(std::time::Duration::from_secs(5)) {
-            Ok(Ok((device_name, device_rate))) => Ok(AudioOut { _stop: stop_tx, device_name, device_rate }),
+            Ok(Ok((device_name, device_rate))) => Ok(AudioOut {
+                _stop: stop_tx,
+                device_name,
+                device_rate,
+            }),
             Ok(Err(e)) => Err(e),
             Err(_) => Err("audio: the output device did not respond".into()),
         }
     }
 
-    fn open_here(shared: Arc<AudioShared>, wanted: &str) -> Result<(cpal::Stream, String, u32), String> {
+    fn open_here(
+        shared: Arc<AudioShared>,
+        wanted: &str,
+    ) -> Result<(cpal::Stream, String, u32), String> {
         let host = cpal::default_host();
         let mut device = None;
         // "System default": open the concrete endpoint that is currently the default. cpal's virtual
         // default device activates asynchronously, which keeps failing with RPC_E_CHANGED_MODE after
         // sleep/wake, while activating the named endpoint works.
         let default_name = if wanted.is_empty() {
-            host.default_output_device().and_then(|d| d.description().ok().map(|x| x.name().to_string()))
+            host.default_output_device()
+                .and_then(|d| d.description().ok().map(|x| x.name().to_string()))
         } else {
             None
         };
@@ -152,10 +169,17 @@ impl AudioOut {
         }
         let device = match device {
             Some(d) => d,
-            None => host.default_output_device().ok_or("No audio output device")?,
+            None => host
+                .default_output_device()
+                .ok_or("No audio output device")?,
         };
-        let name = device.description().map(|d| d.name().to_string()).unwrap_or_else(|_| "audio".into());
-        let supported = device.default_output_config().map_err(|e| format!("audio: {e}"))?;
+        let name = device
+            .description()
+            .map(|d| d.name().to_string())
+            .unwrap_or_else(|_| "audio".into());
+        let supported = device
+            .default_output_config()
+            .map_err(|e| format!("audio: {e}"))?;
         let format = supported.sample_format();
         let config: cpal::StreamConfig = supported.into();
         let rate = config.sample_rate;
@@ -173,19 +197,25 @@ impl AudioOut {
         let stream = match format {
             cpal::SampleFormat::F32 => device.build_output_stream(
                 config,
-                move |data: &mut [f32], _: &cpal::OutputCallbackInfo| state.fill(&sh, data, channels, |x| x),
+                move |data: &mut [f32], _: &cpal::OutputCallbackInfo| {
+                    state.fill(&sh, data, channels, |x| x)
+                },
                 err_fn,
                 None,
             ),
             cpal::SampleFormat::I16 => device.build_output_stream(
                 config,
-                move |data: &mut [i16], _: &cpal::OutputCallbackInfo| state.fill(&sh, data, channels, |x| (x * 32767.0) as i16),
+                move |data: &mut [i16], _: &cpal::OutputCallbackInfo| {
+                    state.fill(&sh, data, channels, |x| (x * 32767.0) as i16)
+                },
                 err_fn,
                 None,
             ),
             cpal::SampleFormat::I32 => device.build_output_stream(
                 config,
-                move |data: &mut [i32], _: &cpal::OutputCallbackInfo| state.fill(&sh, data, channels, |x| (x as f64 * 2147483647.0) as i32),
+                move |data: &mut [i32], _: &cpal::OutputCallbackInfo| {
+                    state.fill(&sh, data, channels, |x| (x as f64 * 2147483647.0) as i32)
+                },
                 err_fn,
                 None,
             ),
@@ -217,14 +247,30 @@ struct Resampler {
 
 impl Resampler {
     fn new(nominal: f64) -> Self {
-        Self { nominal, pos: 0.0, prev: [0.0; 2], cur: [0.0; 2], primed: false }
+        Self {
+            nominal,
+            pos: 0.0,
+            prev: [0.0; 2],
+            cur: [0.0; 2],
+            primed: false,
+        }
     }
 
     /// Fills one device buffer. `data` is interleaved: frame f, channel c is at
     /// `data[f * channels + c]`.
-    fn fill<T: Copy>(&mut self, sh: &AudioShared, data: &mut [T], channels: usize, conv: impl Fn(f32) -> T) {
+    fn fill<T: Copy>(
+        &mut self,
+        sh: &AudioShared,
+        data: &mut [T],
+        channels: usize,
+        conv: impl Fn(f32) -> T,
+    ) {
         sh.callbacks.fetch_add(1, Ordering::Relaxed);
-        let vol = if sh.muted.load(Ordering::Relaxed) { 0.0 } else { f32::from_bits(sh.volume.load(Ordering::Relaxed)) };
+        let vol = if sh.muted.load(Ordering::Relaxed) {
+            0.0
+        } else {
+            f32::from_bits(sh.volume.load(Ordering::Relaxed))
+        };
         let mut q = sh.queue.lock();
         let frames = data.len() / channels.max(1);
         // target ~100 ms queued; wait until that much is there before (re)starting

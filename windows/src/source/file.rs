@@ -1,12 +1,12 @@
 //! IQ file playback in real time (cu8, cs8, cs16, cf32), optionally looping.
 
-use super::{convert, IqBlock, Source};
+use super::{IqBlock, Source, convert};
 use crate::settings::{FileFormat, SourceConfig};
 use crossbeam_channel::Sender;
 use std::fs::File;
 use std::io::{BufReader, Read, Seek, SeekFrom};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -21,7 +21,10 @@ pub struct FileSource {
 /// or SDR# / gqrx style names (`..._97000000Hz_...`, `..._2400000sps...` / `..._2.4MSPS...`).
 pub fn parse_file_name(name: &str) -> (Option<u64>, Option<u32>, Option<FileFormat>) {
     let lower = name.to_ascii_lowercase();
-    let fmt = std::path::Path::new(&lower).extension().and_then(|e| e.to_str()).and_then(FileFormat::from_ext);
+    let fmt = std::path::Path::new(&lower)
+        .extension()
+        .and_then(|e| e.to_str())
+        .and_then(FileFormat::from_ext);
     let mut freq = None;
     let mut rate = None;
     // split the name into tokens and recognise "<number>[k|m]hz" and "<number>[k|m]sps"
@@ -51,7 +54,11 @@ impl FileSource {
             return Err("Choose an IQ file first (Source panel).".into());
         }
         File::open(&cfg.file_path).map_err(|e| format!("Could not open {}: {e}", cfg.file_path))?;
-        Ok(Self { cfg: cfg.clone(), running: Arc::new(AtomicBool::new(false)), thread: None })
+        Ok(Self {
+            cfg: cfg.clone(),
+            running: Arc::new(AtomicBool::new(false)),
+            thread: None,
+        })
     }
 }
 
@@ -99,7 +106,15 @@ impl Source for FileSource {
                         let mut samples = Vec::new();
                         convert(fmt, &raw, &mut samples);
                         sent += samples.len() as u64;
-                        if tx.send(IqBlock { samples, raw, frequency: freq, rate }).is_err() {
+                        if tx
+                            .send(IqBlock {
+                                samples,
+                                raw,
+                                frequency: freq,
+                                rate,
+                            })
+                            .is_err()
+                        {
                             break;
                         }
                         // pace to real time: sleep until wall-clock time catches up with the
@@ -133,7 +148,10 @@ impl Source for FileSource {
     }
 
     fn description(&self) -> String {
-        let name = std::path::Path::new(&self.cfg.file_path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let name = std::path::Path::new(&self.cfg.file_path)
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
         format!("File {name}")
     }
 

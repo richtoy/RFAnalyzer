@@ -19,8 +19,8 @@
 //! measurements (carrier offset, tone levels, estimated symbol rate, SNR). Everything the UI
 //! needs is copied into [`LabStatus`].
 
-use super::filters::{design_lowpass, DecimFirC};
 use super::C32;
+use super::filters::{DecimFirC, design_lowpass};
 use std::collections::VecDeque;
 use std::f32::consts::PI;
 
@@ -34,7 +34,13 @@ pub enum LabMod {
     Morse,
 }
 impl LabMod {
-    pub const ALL: [LabMod; 5] = [LabMod::Fsk2, LabMod::Fsk4, LabMod::Ook, LabMod::Ask4, LabMod::Morse];
+    pub const ALL: [LabMod; 5] = [
+        LabMod::Fsk2,
+        LabMod::Fsk4,
+        LabMod::Ook,
+        LabMod::Ask4,
+        LabMod::Morse,
+    ];
     pub fn name(self) -> &'static str {
         match self {
             LabMod::Fsk2 => "2-FSK",
@@ -144,7 +150,11 @@ pub fn crc16_ccitt_false(d: &[u8]) -> u16 {
     for &b in d {
         c ^= (b as u16) << 8;
         for _ in 0..8 {
-            c = if c & 0x8000 != 0 { (c << 1) ^ 0x1021 } else { c << 1 };
+            c = if c & 0x8000 != 0 {
+                (c << 1) ^ 0x1021
+            } else {
+                c << 1
+            };
         }
     }
     c
@@ -160,7 +170,9 @@ impl Framer {
             0 => {
                 self.shift = (self.shift << 1) | b as u32;
                 // preamble tail (at least 8 bits of 1010...) + sync word
-                if self.shift & 0xFF_FFFF == 0xAA_2DD4 || self.shift & 0xFFFF == 0x2DD4 && (self.shift >> 16) & 0xF == 0xA {
+                if self.shift & 0xFF_FFFF == 0xAA_2DD4
+                    || self.shift & 0xFFFF == 0x2DD4 && (self.shift >> 16) & 0xF == 0xA
+                {
                     self.state = 1;
                     self.cur = 0;
                     self.nbits = 0;
@@ -201,31 +213,77 @@ impl Framer {
 /// Morse timing decoder working on keyed on/off durations.
 #[derive(Default)]
 struct MorseDec {
-    dot: f32,     // estimated dot length, seconds
-    sym: String,  // dits/dahs of the current character
+    dot: f32,    // estimated dot length, seconds
+    sym: String, // dits/dahs of the current character
     text: String,
     on: bool,
-    run: f32,     // length of the current on/off run, s
+    run: f32, // length of the current on/off run, s
     flushed: bool,
 }
 
 fn morse_char(s: &str) -> char {
     const T: [(&str, char); 44] = [
-        (".-", 'A'), ("-...", 'B'), ("-.-.", 'C'), ("-..", 'D'), (".", 'E'), ("..-.", 'F'), ("--.", 'G'), ("....", 'H'),
-        ("..", 'I'), (".---", 'J'), ("-.-", 'K'), (".-..", 'L'), ("--", 'M'), ("-.", 'N'), ("---", 'O'), (".--.", 'P'),
-        ("--.-", 'Q'), (".-.", 'R'), ("...", 'S'), ("-", 'T'), ("..-", 'U'), ("...-", 'V'), (".--", 'W'), ("-..-", 'X'),
-        ("-.--", 'Y'), ("--..", 'Z'), ("-----", '0'), (".----", '1'), ("..---", '2'), ("...--", '3'), ("....-", '4'),
-        (".....", '5'), ("-....", '6'), ("--...", '7'), ("---..", '8'), ("----.", '9'), ("-..-.", '/'), ("..--..", '?'),
-        (".-.-.-", '.'), ("--..--", ','), ("-...-", '='), (".-.-.", '+'), ("-....-", '-'), ("---...", ':'),
+        (".-", 'A'),
+        ("-...", 'B'),
+        ("-.-.", 'C'),
+        ("-..", 'D'),
+        (".", 'E'),
+        ("..-.", 'F'),
+        ("--.", 'G'),
+        ("....", 'H'),
+        ("..", 'I'),
+        (".---", 'J'),
+        ("-.-", 'K'),
+        (".-..", 'L'),
+        ("--", 'M'),
+        ("-.", 'N'),
+        ("---", 'O'),
+        (".--.", 'P'),
+        ("--.-", 'Q'),
+        (".-.", 'R'),
+        ("...", 'S'),
+        ("-", 'T'),
+        ("..-", 'U'),
+        ("...-", 'V'),
+        (".--", 'W'),
+        ("-..-", 'X'),
+        ("-.--", 'Y'),
+        ("--..", 'Z'),
+        ("-----", '0'),
+        (".----", '1'),
+        ("..---", '2'),
+        ("...--", '3'),
+        ("....-", '4'),
+        (".....", '5'),
+        ("-....", '6'),
+        ("--...", '7'),
+        ("---..", '8'),
+        ("----.", '9'),
+        ("-..-.", '/'),
+        ("..--..", '?'),
+        (".-.-.-", '.'),
+        ("--..--", ','),
+        ("-...-", '='),
+        (".-.-.", '+'),
+        ("-....-", '-'),
+        ("---...", ':'),
     ];
-    T.iter().find(|(k, _)| *k == s).map(|(_, c)| *c).unwrap_or('*')
+    T.iter()
+        .find(|(k, _)| *k == s)
+        .map(|(_, c)| *c)
+        .unwrap_or('*')
 }
 
 impl MorseDec {
     fn push_text(&mut self, c: char) {
         self.text.push(c);
         if self.text.chars().count() > 400 {
-            let cut = self.text.char_indices().nth(100).map(|(i, _)| i).unwrap_or(0);
+            let cut = self
+                .text
+                .char_indices()
+                .nth(100)
+                .map(|(i, _)| i)
+                .unwrap_or(0);
             self.text.drain(..cut);
         }
     }
@@ -455,7 +513,11 @@ impl LabAnalyzer {
     }
 
     fn sps(&self) -> f32 {
-        let baud = if self.params.baud_auto && self.baud_est > 0.0 { self.baud_est } else { self.params.baud };
+        let baud = if self.params.baud_auto && self.baud_est > 0.0 {
+            self.baud_est
+        } else {
+            self.params.baud
+        };
         (self.rate / baud.max(1.0)).max(2.0)
     }
 
@@ -465,7 +527,10 @@ impl LabAnalyzer {
             let w = self.params.width as f32;
             (-w, w)
         } else {
-            (self.noise_db - 3.0, self.peak_db.max(self.noise_db + 10.0) + 3.0)
+            (
+                self.noise_db - 3.0,
+                self.peak_db.max(self.noise_db + 10.0) + 3.0,
+            )
         }
     }
 
@@ -517,10 +582,16 @@ impl LabAnalyzer {
             }
             let thr = self.noise_db + 0.5 * (self.peak_db - self.noise_db).max(6.0);
             // nothing counts as signal until the first 50 ms noise block has been measured
-            let keyed = !self.blk_mins.is_empty() && self.env_db > thr && self.peak_db - self.noise_db > 8.0;
+            let keyed = !self.blk_mins.is_empty()
+                && self.env_db > thr
+                && self.peak_db - self.noise_db > 8.0;
 
             // ---- burst detection: ends after 20 symbols (Morse: 2 s) without signal
-            let hang = if self.params.modulation == LabMod::Morse { (2.0 * self.rate) as usize } else { (20.0 * sps) as usize };
+            let hang = if self.params.modulation == LabMod::Morse {
+                (2.0 * self.rate) as usize
+            } else {
+                (20.0 * sps) as usize
+            };
             if keyed {
                 self.quiet_samples = 0;
                 if !self.in_burst {
@@ -539,7 +610,8 @@ impl LabAnalyzer {
                 self.quiet_samples += 1;
                 if self.quiet_samples > hang {
                     self.in_burst = false;
-                    self.last_burst_ms = (self.burst_samples as f32 - self.quiet_samples as f32) * dt * 1000.0;
+                    self.last_burst_ms =
+                        (self.burst_samples as f32 - self.quiet_samples as f32) * dt * 1000.0;
                     if self.params.modulation.uses_freq() && self.lvl_init {
                         self.offset_hz = 0.5 * (self.lvl_lo + self.lvl_hi);
                     } else if self.burst_freq_n > 0 {
@@ -590,7 +662,11 @@ impl LabAnalyzer {
             let fsk = self.params.modulation.uses_freq();
             // FSK: frequency; OOK/ASK: linear amplitude (averaged, then converted to dB below),
             // not the smoothed envelope, whose slow release would stretch every "on" pulse
-            let dv = if fsk { if keyed { f } else { mid } } else { p.sqrt() };
+            let dv = if fsk {
+                if keyed { f } else { mid }
+            } else {
+                p.sqrt()
+            };
             self.box_buf.push_back(dv);
             self.box_sum += dv;
             while self.box_buf.len() > boxlen {
@@ -603,7 +679,11 @@ impl LabAnalyzer {
                 self.box_sum = self.box_buf.iter().sum();
             }
             let ym = self.box_sum / self.box_buf.len() as f32;
-            let y = if fsk { ym } else { 20.0 * ym.max(1e-10).log10() };
+            let y = if fsk {
+                ym
+            } else {
+                20.0 * ym.max(1e-10).log10()
+            };
             self.dvec.push_back(y);
             let eye_len = (2.0 * sps) as usize + 1;
             while self.dvec.len() > eye_len {
@@ -626,7 +706,8 @@ impl LabAnalyzer {
                         self.intervals.pop_front();
                     }
                 }
-                self.edges.push_back((self.t, self.prev_bin, bin, self.bursts));
+                self.edges
+                    .push_back((self.t, self.prev_bin, bin, self.bursts));
                 if self.edges.len() > 600 {
                     self.edges.pop_front();
                 }
@@ -647,7 +728,11 @@ impl LabAnalyzer {
     /// between `lvl_lo` and `lvl_hi`.
     /// Smallest believable distance between the outer levels.
     fn min_span(&self) -> f32 {
-        if self.params.modulation.uses_freq() { (self.params.width as f32 * 0.05).max(200.0) } else { 4.0 }
+        if self.params.modulation.uses_freq() {
+            (self.params.width as f32 * 0.05).max(200.0)
+        } else {
+            4.0
+        }
     }
 
     fn slice(&self, y: f32) -> i32 {
@@ -678,7 +763,9 @@ impl LabAnalyzer {
     pub fn thresholds(&self) -> Vec<f32> {
         let n = self.params.modulation.levels();
         let step = (self.lvl_hi - self.lvl_lo) / (n - 1) as f32;
-        (0..n - 1).map(|i| self.lvl_lo + step * (i as f32 + 0.5)).collect()
+        (0..n - 1)
+            .map(|i| self.lvl_lo + step * (i as f32 + 0.5))
+            .collect()
     }
 
     /// Learns the outer level centres as the 5th / 95th percentiles of the last 256 good
@@ -707,7 +794,11 @@ impl LabAnalyzer {
             self.learn_levels(y.max(self.noise_db));
             self.lvl_lo = self.noise_db;
         } else if keyed_now
-            && if m.uses_freq() { y.abs() < self.params.width as f32 } else { y > self.noise_db + 0.5 * (self.peak_db - self.noise_db) }
+            && if m.uses_freq() {
+                y.abs() < self.params.width as f32
+            } else {
+                y > self.noise_db + 0.5 * (self.peak_db - self.noise_db)
+            }
         {
             self.learn_levels(y);
         }
@@ -733,7 +824,9 @@ impl LabAnalyzer {
         }
         // eye trace: the last 2 symbols, resampled to EYE_POINTS
         if self.dvec.len() > 4 {
-            let v: Vec<f32> = (0..EYE_POINTS).map(|i| self.dvec[i * (self.dvec.len() - 1) / (EYE_POINTS - 1)]).collect();
+            let v: Vec<f32> = (0..EYE_POINTS)
+                .map(|i| self.dvec[i * (self.dvec.len() - 1) / (EYE_POINTS - 1)])
+                .collect();
             self.eye.push_back(v);
             if self.eye.len() > EYE_KEEP {
                 self.eye.pop_front();
@@ -742,7 +835,13 @@ impl LabAnalyzer {
         self.symbols += 1;
         // bits: Gray dibits for 4 levels
         let bits: &[u8] = match (n, idx) {
-            (2, i) => if i == 1 { &[1] } else { &[0] },
+            (2, i) => {
+                if i == 1 {
+                    &[1]
+                } else {
+                    &[0]
+                }
+            }
             (_, 0) => &[0, 0],
             (_, 1) => &[0, 1],
             (_, 2) => &[1, 1],
@@ -755,9 +854,27 @@ impl LabAnalyzer {
             }
             if let Some((bytes, ok)) = self.framer.bit(b) {
                 let payload = &bytes[1..bytes.len().saturating_sub(2)];
-                let text: String = payload.iter().map(|&c| if (32..127).contains(&c) { c as char } else { '·' }).collect();
-                if ok { self.frames_ok += 1 } else { self.frames_bad += 1 }
-                self.frames.push_back(LabFrame { text, bytes, crc_ok: ok, t: self.t });
+                let text: String = payload
+                    .iter()
+                    .map(|&c| {
+                        if (32..127).contains(&c) {
+                            c as char
+                        } else {
+                            '·'
+                        }
+                    })
+                    .collect();
+                if ok {
+                    self.frames_ok += 1
+                } else {
+                    self.frames_bad += 1
+                }
+                self.frames.push_back(LabFrame {
+                    text,
+                    bytes,
+                    crc_ok: ok,
+                    t: self.t,
+                });
                 if self.frames.len() > 50 {
                     self.frames.pop_front();
                 }
@@ -778,12 +895,21 @@ impl LabAnalyzer {
             let k = (i as f32 / b).round();
             (1.0..=8.0).contains(&k) && (i as f32 / b - k).abs() < 0.2
         };
-        let score = |b: f32| v.iter().filter(|&&i| fits(b, i)).map(|&i| i as f32).sum::<f32>();
+        let score = |b: f32| {
+            v.iter()
+                .filter(|&&i| fits(b, i))
+                .map(|&i| i as f32)
+                .sum::<f32>()
+        };
         let mut cands: Vec<usize> = v.clone();
         cands.dedup();
         let scores: Vec<(f32, f32)> = cands.iter().map(|&c| (c as f32, score(c as f32))).collect();
         let best = scores.iter().map(|x| x.1).fold(0.0, f32::max);
-        let base = scores.iter().filter(|x| x.1 >= 0.9 * best).map(|x| x.0).fold(1.0, f32::max);
+        let base = scores
+            .iter()
+            .filter(|x| x.1 >= 0.9 * best)
+            .map(|x| x.0)
+            .fold(1.0, f32::max);
         // runs much shorter than a symbol (a 4-level signal passing through a middle level,
         // a glitch) belong to the neighbouring run: merge them, in time order, before refining
         let mut merged: Vec<usize> = Vec::with_capacity(self.intervals.len());
@@ -818,14 +944,18 @@ impl LabAnalyzer {
         self.baud_due = self.t + 0.5;
         let edges: Vec<(f64, i32, i32, u64)> = self.edges.iter().copied().collect();
         let coherence = |tsym: f64| -> f64 {
-            let mut acc: std::collections::HashMap<(u64, i32, i32), (f64, f64)> = Default::default();
+            let mut acc: std::collections::HashMap<(u64, i32, i32), (f64, f64)> =
+                Default::default();
             for &(t, a, b, k) in &edges {
                 let ph = 2.0 * std::f64::consts::PI * t / tsym;
                 let e = acc.entry((k, a, b)).or_insert((0.0, 0.0));
                 e.0 += ph.cos();
                 e.1 += ph.sin();
             }
-            acc.values().map(|(c, s)| (c * c + s * s).sqrt()).sum::<f64>() / edges.len() as f64
+            acc.values()
+                .map(|(c, s)| (c * c + s * s).sqrt())
+                .sum::<f64>()
+                / edges.len() as f64
         };
         let mut grid: Vec<(f64, f64)> = Vec::new();
         let mut ts = t0 as f64 * 0.4;
@@ -838,7 +968,11 @@ impl LabAnalyzer {
             self.baud_est = 1.0 / t0;
             return;
         }
-        let pick = grid.iter().filter(|g| g.1 >= 0.85 * best).map(|g| g.0).fold(0.0, f64::max);
+        let pick = grid
+            .iter()
+            .filter(|g| g.1 >= 0.85 * best)
+            .map(|g| g.0)
+            .fold(0.0, f64::max);
         // fine search around the pick
         let (mut bt, mut bc) = (pick, 0.0);
         let mut ts = pick * 0.994;
@@ -879,16 +1013,23 @@ impl LabAnalyzer {
         } else {
             let n = self.hist_f.len();
             let s = n.saturating_sub(win);
-            (self.hist_f.range(s..).copied().collect(), self.hist_a.range(s..).copied().collect(), None)
+            (
+                self.hist_f.range(s..).copied().collect(),
+                self.hist_a.range(s..).copied().collect(),
+                None,
+            )
         };
         // decimate to max_points with min/max preserved alternately so short spikes survive
         let step = (f.len() / max_points.max(1)).max(1);
         let pick = |v: &Vec<f32>| -> Vec<f32> {
-            v.chunks(step).enumerate().map(|(i, c)| {
-                let mx = c.iter().copied().fold(f32::MIN, f32::max);
-                let mn = c.iter().copied().fold(f32::MAX, f32::min);
-                if i % 2 == 0 { mx } else { mn }
-            }).collect()
+            v.chunks(step)
+                .enumerate()
+                .map(|(i, c)| {
+                    let mx = c.iter().copied().fold(f32::MIN, f32::max);
+                    let mn = c.iter().copied().fold(f32::MAX, f32::min);
+                    if i % 2 == 0 { mx } else { mn }
+                })
+                .collect()
         };
         let levels: Vec<f32> = (0..self.params.modulation.levels())
             .filter(|&i| self.level_vals[i].len() >= 3)
@@ -904,7 +1045,11 @@ impl LabAnalyzer {
             0.0
         };
         let (lo, hi) = self.hist_range();
-        let bits: String = self.bits.iter().map(|&b| if b == 1 { '1' } else { '0' }).collect();
+        let bits: String = self
+            .bits
+            .iter()
+            .map(|&b| if b == 1 { '1' } else { '0' })
+            .collect();
         LabStatus {
             serial: self.serial,
             modulation: self.params.modulation,
@@ -915,7 +1060,11 @@ impl LabAnalyzer {
             eye: self.eye.iter().cloned().collect(),
             thresholds: self.thresholds(),
             levels,
-            unit: if self.params.modulation.uses_freq() { "Hz" } else { "dB" },
+            unit: if self.params.modulation.uses_freq() {
+                "Hz"
+            } else {
+                "dB"
+            },
             hist: self.hist.clone(),
             hist_lo: lo,
             hist_hi: hi,
@@ -933,7 +1082,11 @@ impl LabAnalyzer {
             last_burst_ms: self.last_burst_ms,
             bits,
             morse: self.morse.text.clone(),
-            morse_wpm: if self.morse.dot > 0.0 { 1.2 / self.morse.dot } else { 0.0 },
+            morse_wpm: if self.morse.dot > 0.0 {
+                1.2 / self.morse.dot
+            } else {
+                0.0
+            },
         }
     }
 }
@@ -949,23 +1102,50 @@ mod tests_support {
         let c = crc16_ccitt_false(&bytes[6..]);
         bytes.push((c >> 8) as u8);
         bytes.push(c as u8);
-        bytes.iter().flat_map(|b| (0..8).rev().map(move |i| (b >> i) & 1)).collect()
+        bytes
+            .iter()
+            .flat_map(|b| (0..8).rev().map(move |i| (b >> i) & 1))
+            .collect()
     }
 
     /// Symbols → IQ with a little noise and a PLL-like first-order frequency glide.
-    pub fn synth(symbols: &[u8], m: LabMod, baud: f64, spacing: f64, offset: f64, gap_s: f64) -> Vec<C32> {
+    pub fn synth(
+        symbols: &[u8],
+        m: LabMod,
+        baud: f64,
+        spacing: f64,
+        offset: f64,
+        gap_s: f64,
+    ) -> Vec<C32> {
         synth_n(symbols, m, baud, spacing, offset, gap_s, 0.02)
     }
 
     /// `nl`: peak-to-peak of the uniform noise added to I and Q (signal amplitude 1)
-    pub fn synth_n(symbols: &[u8], m: LabMod, baud: f64, spacing: f64, offset: f64, gap_s: f64, nl: f32) -> Vec<C32> {
+    pub fn synth_n(
+        symbols: &[u8],
+        m: LabMod,
+        baud: f64,
+        spacing: f64,
+        offset: f64,
+        gap_s: f64,
+        nl: f32,
+    ) -> Vec<C32> {
         synth_g(symbols, m, baud, spacing, offset, gap_s, nl, false)
     }
 
     /// `glitch`: model the ADF4351 losing lock at each FSK retune: for 0.5 ms the output
     /// jumps 20 kHz low at a third of the amplitude (what the bench shows)
     #[allow(clippy::too_many_arguments)]
-    pub fn synth_g(symbols: &[u8], m: LabMod, baud: f64, spacing: f64, offset: f64, gap_s: f64, nl: f32, glitch: bool) -> Vec<C32> {
+    pub fn synth_g(
+        symbols: &[u8],
+        m: LabMod,
+        baud: f64,
+        spacing: f64,
+        offset: f64,
+        gap_s: f64,
+        nl: f32,
+        glitch: bool,
+    ) -> Vec<C32> {
         let sps = RATE / baud;
         let mut out = Vec::new();
         let mut ph = 0f64;
@@ -983,7 +1163,15 @@ mod tests_support {
         let mut f_now = offset;
         for (k, &s) in symbols.iter().enumerate() {
             let (f_target, amp) = match m {
-                LabMod::Fsk2 => (offset + if s == 1 { spacing / 2.0 } else { -spacing / 2.0 }, 1.0f32),
+                LabMod::Fsk2 => (
+                    offset
+                        + if s == 1 {
+                            spacing / 2.0
+                        } else {
+                            -spacing / 2.0
+                        },
+                    1.0f32,
+                ),
                 LabMod::Fsk4 => (offset + [-1.5, -0.5, 0.5, 1.5][s as usize] * spacing, 1.0),
                 LabMod::Ook => (offset, if s == 1 { 1.0 } else { 0.0 }),
                 LabMod::Ask4 => (offset, [0.63f32, 0.89, 1.26, 1.78][s as usize] * 0.5),
@@ -993,9 +1181,16 @@ mod tests_support {
             let retune = glitch && m.uses_freq() && k > 0 && symbols[k - 1] != s;
             for i in 0..n {
                 f_now += 0.05 * (f_target - f_now); // glide like a PLL settling
-                let (fg, ag) = if retune && i < (0.0005 * RATE) as usize { (-20_000.0, 0.3f32) } else { (0.0, 1.0) };
+                let (fg, ag) = if retune && i < (0.0005 * RATE) as usize {
+                    (-20_000.0, 0.3f32)
+                } else {
+                    (0.0, 1.0)
+                };
                 ph += 2.0 * std::f64::consts::PI * (f_now + fg) / RATE;
-                out.push(C32::new(ag * amp * ph.cos() as f32 + noise(), ag * amp * ph.sin() as f32 + noise()));
+                out.push(C32::new(
+                    ag * amp * ph.cos() as f32 + noise(),
+                    ag * amp * ph.sin() as f32 + noise(),
+                ));
             }
         }
         for _ in 0..gap {
@@ -1008,9 +1203,15 @@ mod tests_support {
         if m.levels() == 2 {
             return bits.to_vec();
         }
-        bits.chunks(2).map(|d| match (d[0], d[1]) { (0, 0) => 0, (0, 1) => 1, (1, 1) => 2, _ => 3 }).collect()
+        bits.chunks(2)
+            .map(|d| match (d[0], d[1]) {
+                (0, 0) => 0,
+                (0, 1) => 1,
+                (1, 1) => 2,
+                _ => 3,
+            })
+            .collect()
     }
-
 }
 
 #[cfg(test)]
@@ -1020,7 +1221,14 @@ mod tests {
     use super::tests_support::*;
     const RATE: f64 = 192_000.0;
     fn run(m: LabMod, baud: f32, spacing: f64, offset: f64, auto: bool) -> LabStatus {
-        let p = LabParams { modulation: m, baud, baud_auto: auto, window_s: 0.05, trigger: false, width: 40_000 };
+        let p = LabParams {
+            modulation: m,
+            baud,
+            baud_auto: auto,
+            window_s: 0.05,
+            trigger: false,
+            width: 40_000,
+        };
         let mut a = LabAnalyzer::new(RATE, p);
         let syms = symbols_for(&frame_bits("HELLO FROM ADF LAB"), m);
         let one = synth(&syms, m, baud as f64, spacing, offset, 0.05);
@@ -1035,7 +1243,14 @@ mod tests {
     /// Like the bench: 100 Bd, 1 s between frames, carrier ~25 dB above the noise in the
     /// channel, at 192 kS/s.
     fn run_real(m: LabMod, spacing: f64) -> LabStatus {
-        let p = LabParams { modulation: m, baud: 100.0, baud_auto: false, window_s: 0.2, trigger: true, width: 40_000 };
+        let p = LabParams {
+            modulation: m,
+            baud: 100.0,
+            baud_auto: false,
+            window_s: 0.2,
+            trigger: true,
+            width: 40_000,
+        };
         let mut a = LabAnalyzer::new(RATE, p);
         let syms = symbols_for(&frame_bits("HELLO FROM ADF LAB"), m);
         let one = synth_g(&syms, m, 100.0, spacing, -150.0, 0.5, 0.3, true);
@@ -1049,14 +1264,42 @@ mod tests {
 
     #[test]
     fn bench_like() {
-        for (m, sp) in [(LabMod::Fsk2, 5000.0), (LabMod::Fsk4, 5000.0), (LabMod::Ook, 0.0), (LabMod::Ask4, 0.0)] {
+        for (m, sp) in [
+            (LabMod::Fsk2, 5000.0),
+            (LabMod::Fsk4, 5000.0),
+            (LabMod::Ook, 0.0),
+            (LabMod::Ask4, 0.0),
+        ] {
             let s = run_real(m, sp);
-            eprintln!("{m:?}: ok {} bad {} levels {:?} thr {:?} noise {:.1} peak {:.1} baud {:.1} sp {:.0}", s.frames_ok, s.frames_bad, s.levels, s.thresholds, s.noise_db, s.signal_db, s.baud_est, s.spacing_hz);
-            assert!(s.frames_ok >= 10 && s.frames_bad == 0, "{m:?} ok {} bad {}", s.frames_ok, s.frames_bad);
+            eprintln!(
+                "{m:?}: ok {} bad {} levels {:?} thr {:?} noise {:.1} peak {:.1} baud {:.1} sp {:.0}",
+                s.frames_ok,
+                s.frames_bad,
+                s.levels,
+                s.thresholds,
+                s.noise_db,
+                s.signal_db,
+                s.baud_est,
+                s.spacing_hz
+            );
+            assert!(
+                s.frames_ok >= 10 && s.frames_bad == 0,
+                "{m:?} ok {} bad {}",
+                s.frames_ok,
+                s.frames_bad
+            );
             if sp > 0.0 {
-                assert!((s.spacing_hz - sp as f32).abs() < 250.0, "{m:?} spacing {}", s.spacing_hz);
+                assert!(
+                    (s.spacing_hz - sp as f32).abs() < 250.0,
+                    "{m:?} spacing {}",
+                    s.spacing_hz
+                );
             }
-            assert!((s.baud_est - 100.0).abs() < 3.0, "{m:?} baud {}", s.baud_est);
+            assert!(
+                (s.baud_est - 100.0).abs() < 3.0,
+                "{m:?} baud {}",
+                s.baud_est
+            );
         }
     }
 
@@ -1065,10 +1308,32 @@ mod tests {
     #[test]
     #[ignore]
     fn recorded() {
-        let Ok(raw) = std::fs::read("/tmp/bb.c64") else { return };
-        let iq: Vec<C32> = raw.chunks_exact(8).map(|c| C32::new(f32::from_le_bytes(c[0..4].try_into().unwrap()), f32::from_le_bytes(c[4..8].try_into().unwrap()))).collect();
-        let m = match std::env::var("LABMOD").as_deref() { Ok("2fsk") => LabMod::Fsk2, Ok("ook") => LabMod::Ook, Ok("4ask") => LabMod::Ask4, _ => LabMod::Fsk4 };
-        let p = LabParams { modulation: m, baud: 100.0, baud_auto: false, window_s: 0.2, trigger: false, width: 40_000 };
+        let Ok(raw) = std::fs::read("/tmp/bb.c64") else {
+            return;
+        };
+        let iq: Vec<C32> = raw
+            .chunks_exact(8)
+            .map(|c| {
+                C32::new(
+                    f32::from_le_bytes(c[0..4].try_into().unwrap()),
+                    f32::from_le_bytes(c[4..8].try_into().unwrap()),
+                )
+            })
+            .collect();
+        let m = match std::env::var("LABMOD").as_deref() {
+            Ok("2fsk") => LabMod::Fsk2,
+            Ok("ook") => LabMod::Ook,
+            Ok("4ask") => LabMod::Ask4,
+            _ => LabMod::Fsk4,
+        };
+        let p = LabParams {
+            modulation: m,
+            baud: 100.0,
+            baud_auto: false,
+            window_s: 0.2,
+            trigger: false,
+            width: 40_000,
+        };
         let mut a = LabAnalyzer::new(RATE, p);
         for chunk in iq.chunks(4096) {
             a.process(chunk);
@@ -1077,26 +1342,61 @@ mod tests {
         for f in &s.frames {
             eprintln!("{} {}", if f.crc_ok { "OK " } else { "BAD" }, f.text);
         }
-        eprintln!("ok {} bad {} levels {:?} thr {:?} baud {:.1} offset {:.0}", s.frames_ok, s.frames_bad, s.levels, s.thresholds, s.baud_est, s.offset_hz);
+        eprintln!(
+            "ok {} bad {} levels {:?} thr {:?} baud {:.1} offset {:.0}",
+            s.frames_ok, s.frames_bad, s.levels, s.thresholds, s.baud_est, s.offset_hz
+        );
     }
 
     #[test]
     fn switch_fsk_to_ook() {
-        let p = LabParams { modulation: LabMod::Fsk2, baud: 100.0, baud_auto: false, window_s: 0.2, trigger: true, width: 40_000 };
+        let p = LabParams {
+            modulation: LabMod::Fsk2,
+            baud: 100.0,
+            baud_auto: false,
+            window_s: 0.2,
+            trigger: true,
+            width: 40_000,
+        };
         let mut a = LabAnalyzer::new(RATE, p.clone());
-        let fsk = synth_n(&symbols_for(&frame_bits("HELLO FROM ADF LAB"), LabMod::Fsk2), LabMod::Fsk2, 100.0, 5000.0, 2500.0, 0.5, 0.3);
+        let fsk = synth_n(
+            &symbols_for(&frame_bits("HELLO FROM ADF LAB"), LabMod::Fsk2),
+            LabMod::Fsk2,
+            100.0,
+            5000.0,
+            2500.0,
+            0.5,
+            0.3,
+        );
         for chunk in fsk.chunks(4096) {
             a.process(chunk);
         }
-        a.set_params(LabParams { modulation: LabMod::Ook, ..p });
-        let ook = synth_n(&symbols_for(&frame_bits("HELLO FROM ADF LAB"), LabMod::Ook), LabMod::Ook, 100.0, 0.0, 0.0, 0.5, 0.3);
+        a.set_params(LabParams {
+            modulation: LabMod::Ook,
+            ..p
+        });
+        let ook = synth_n(
+            &symbols_for(&frame_bits("HELLO FROM ADF LAB"), LabMod::Ook),
+            LabMod::Ook,
+            100.0,
+            0.0,
+            0.0,
+            0.5,
+            0.3,
+        );
         for _ in 0..3 {
             for chunk in ook.chunks(4096) {
                 a.process(chunk);
             }
         }
         let s = a.status(1000);
-        assert!(s.frames_ok >= 2, "ok {} bad {} levels {:?}", s.frames_ok, s.frames_bad, s.levels);
+        assert!(
+            s.frames_ok >= 2,
+            "ok {} bad {} levels {:?}",
+            s.frames_ok,
+            s.frames_bad,
+            s.levels
+        );
     }
 
     #[test]
@@ -1107,27 +1407,56 @@ mod tests {
     #[test]
     fn decodes_2fsk() {
         let s = run(LabMod::Fsk2, 1000.0, 5000.0, 1200.0, false);
-        assert!(s.frames_ok >= 3, "ok {} bad {} offset {}", s.frames_ok, s.frames_bad, s.offset_hz);
+        assert!(
+            s.frames_ok >= 3,
+            "ok {} bad {} offset {}",
+            s.frames_ok,
+            s.frames_bad,
+            s.offset_hz
+        );
         assert_eq!(s.frames.last().unwrap().text, "HELLO FROM ADF LAB");
-        assert!((s.offset_hz - 1200.0).abs() < 400.0, "offset {}", s.offset_hz);
+        assert!(
+            (s.offset_hz - 1200.0).abs() < 400.0,
+            "offset {}",
+            s.offset_hz
+        );
     }
 
     #[test]
     fn decodes_4fsk() {
         let s = run(LabMod::Fsk4, 500.0, 5000.0, -800.0, false);
-        assert!(s.frames_ok >= 3, "ok {} bad {} levels {:?}", s.frames_ok, s.frames_bad, s.levels);
+        assert!(
+            s.frames_ok >= 3,
+            "ok {} bad {} levels {:?}",
+            s.frames_ok,
+            s.frames_bad,
+            s.levels
+        );
     }
 
     #[test]
     fn decodes_ook() {
         let s = run(LabMod::Ook, 500.0, 0.0, 0.0, false);
-        assert!(s.frames_ok >= 3, "ok {} bad {} th {:?}", s.frames_ok, s.frames_bad, s.thresholds);
+        assert!(
+            s.frames_ok >= 3,
+            "ok {} bad {} th {:?}",
+            s.frames_ok,
+            s.frames_bad,
+            s.thresholds
+        );
     }
 
     #[test]
     fn decodes_4ask() {
         let s = run(LabMod::Ask4, 500.0, 0.0, 0.0, false);
-        assert!(s.frames_ok >= 3, "ok {} bad {} th {:?} lv {:?}", s.frames_ok, s.frames_bad, s.thresholds, s.levels);
+        assert!(
+            s.frames_ok >= 3,
+            "ok {} bad {} th {:?} lv {:?}",
+            s.frames_ok,
+            s.frames_bad,
+            s.thresholds,
+            s.levels
+        );
     }
 
     #[test]
@@ -1141,30 +1470,59 @@ mod tests {
     fn decodes_morse() {
         // "VVV DE ADF" at 20 WPM: unit 60 ms
         let text = "VVV DE ADF";
-        let table = |c: char| match c { 'V' => "...-", 'D' => "-..", 'E' => ".", 'A' => ".-", 'F' => "..-.", _ => "" };
+        let table = |c: char| match c {
+            'V' => "...-",
+            'D' => "-..",
+            'E' => ".",
+            'A' => ".-",
+            'F' => "..-.",
+            _ => "",
+        };
         let mut units = Vec::new();
         for c in text.chars() {
-            if c == ' ' { units.extend([0u8; 4]); continue; }
+            if c == ' ' {
+                units.extend([0u8; 4]);
+                continue;
+            }
             for e in table(c).chars() {
                 units.extend(std::iter::repeat(1u8).take(if e == '-' { 3 } else { 1 }));
                 units.push(0);
             }
             units.extend([0u8; 2]);
         }
-        let p = LabParams { modulation: LabMod::Morse, baud: 100.0, baud_auto: false, window_s: 0.05, trigger: false, width: 2000 };
+        let p = LabParams {
+            modulation: LabMod::Morse,
+            baud: 100.0,
+            baud_auto: false,
+            window_s: 0.05,
+            trigger: false,
+            width: 2000,
+        };
         let mut a = LabAnalyzer::new(RATE, p);
         let iq = synth(&units, LabMod::Morse, 1.0 / 0.060, 0.0, 300.0, 0.3);
         for c in iq.chunks(4096) {
             a.process(c);
         }
         let s = a.status(100);
-        assert!(s.morse.contains("VVV DE ADF"), "got {:?}, wpm {}", s.morse, s.morse_wpm);
+        assert!(
+            s.morse.contains("VVV DE ADF"),
+            "got {:?}, wpm {}",
+            s.morse,
+            s.morse_wpm
+        );
         assert!((s.morse_wpm - 20.0).abs() < 3.0, "wpm {}", s.morse_wpm);
     }
 
     #[test]
     fn trigger_freezes_burst() {
-        let p = LabParams { modulation: LabMod::Fsk2, baud: 1000.0, baud_auto: false, window_s: 0.02, trigger: true, width: 40_000 };
+        let p = LabParams {
+            modulation: LabMod::Fsk2,
+            baud: 1000.0,
+            baud_auto: false,
+            window_s: 0.02,
+            trigger: true,
+            width: 40_000,
+        };
         let mut a = LabAnalyzer::new(RATE, p);
         let iq = synth(&frame_bits("X"), LabMod::Fsk2, 1000.0, 5000.0, 0.0, 0.05);
         for c in iq.chunks(2048) {
@@ -1183,18 +1541,58 @@ mod debug_tests {
     #[ignore]
     fn dump() {
         for m in [LabMod::Fsk2, LabMod::Ask4] {
-            let p = LabParams { modulation: m, baud: if m == LabMod::Fsk2 { 1200.0 } else { 500.0 }, baud_auto: m == LabMod::Fsk2, window_s: 0.05, trigger: false, width: 40_000 };
+            let p = LabParams {
+                modulation: m,
+                baud: if m == LabMod::Fsk2 { 1200.0 } else { 500.0 },
+                baud_auto: m == LabMod::Fsk2,
+                window_s: 0.05,
+                trigger: false,
+                width: 40_000,
+            };
             let mut a = LabAnalyzer::new(192_000.0, p);
             let syms = symbols_for(&frame_bits("HELLO"), m);
-            let one = synth(&syms, m, if m == LabMod::Fsk2 { 1200.0 } else { 500.0 }, 6000.0, 1000.0, 0.08);
+            let one = synth(
+                &syms,
+                m,
+                if m == LabMod::Fsk2 { 1200.0 } else { 500.0 },
+                6000.0,
+                1000.0,
+                0.08,
+            );
             for rep in 0..3 {
-                for c in one.chunks(4096) { a.process(c); }
-                for f in &a.frames { print!("[{} {}] ", f.crc_ok, f.text); } println!();
+                for c in one.chunks(4096) {
+                    a.process(c);
+                }
+                for f in &a.frames {
+                    print!("[{} {}] ", f.crc_ok, f.text);
+                }
+                println!();
                 let s = a.status(100);
-                let mut iv: Vec<usize> = a.intervals.iter().copied().collect(); iv.sort_unstable();
-                println!("intervals n={} p05={:?} p10={:?} p25={:?} p50={:?}", iv.len(), iv.get(iv.len()/20), iv.get(iv.len()/10), iv.get(iv.len()/4), iv.get(iv.len()/2));
+                let mut iv: Vec<usize> = a.intervals.iter().copied().collect();
+                iv.sort_unstable();
+                println!(
+                    "intervals n={} p05={:?} p10={:?} p25={:?} p50={:?}",
+                    iv.len(),
+                    iv.get(iv.len() / 20),
+                    iv.get(iv.len() / 10),
+                    iv.get(iv.len() / 4),
+                    iv.get(iv.len() / 2)
+                );
                 println!("est {:.1}", a.baud_est);
-                println!("{:?} rep{} noise {:.1} peak {:.1} bursts {} syms {} lo {:.1} hi {:.1} ok {} bad {} bits {}", m, rep, s.noise_db, s.signal_db, s.bursts, s.symbols, a.lvl_lo, a.lvl_hi, s.frames_ok, s.frames_bad, s.bits);
+                println!(
+                    "{:?} rep{} noise {:.1} peak {:.1} bursts {} syms {} lo {:.1} hi {:.1} ok {} bad {} bits {}",
+                    m,
+                    rep,
+                    s.noise_db,
+                    s.signal_db,
+                    s.bursts,
+                    s.symbols,
+                    a.lvl_lo,
+                    a.lvl_hi,
+                    s.frames_ok,
+                    s.frames_bad,
+                    s.bits
+                );
             }
         }
     }

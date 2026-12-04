@@ -22,15 +22,15 @@
 use crate::audio::AudioShared;
 use crate::dab::model::DabState;
 use crate::dab::receiver::{DabReceiver, INPUT_RATE as DAB_RATE};
+use crate::dsp::C32;
 use crate::dsp::demod::Demod;
 use crate::dsp::lab::{LabAnalyzer, LabParams, LabStatus};
 use crate::dsp::resampler::Channelizer;
 use crate::dsp::spectrum::SpectrumProcessor;
-use crate::dsp::C32;
 use crate::rds::{RdsDecoder, RdsStation};
 use crate::settings::{FileFormat, Mode, SourceConfig};
 use crate::source::{self, IqBlock, Source};
-use crossbeam_channel::{bounded, Receiver, RecvTimeoutError, Sender};
+use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, bounded};
 use parking_lot::Mutex;
 use std::collections::{HashMap, VecDeque};
 use std::io::Write;
@@ -57,10 +57,22 @@ pub enum Cmd {
     /// Apply changed settings (frequency, gain...) to the running source without restarting.
     Source(SourceConfig),
     Demod(DemodParams),
-    Display { fft_size: usize, averaging: usize, frame_rate: u32 },
-    Squelch { enabled: bool, db: f32 },
+    Display {
+        fft_size: usize,
+        averaging: usize,
+        frame_rate: u32,
+    },
+    Squelch {
+        enabled: bool,
+        db: f32,
+    },
     /// Write raw IQ to `path`; stop after `stop_bytes`/`stop_secs` if non-zero.
-    StartRecording { path: String, only_squelch: bool, stop_bytes: u64, stop_secs: u64 },
+    StartRecording {
+        path: String,
+        only_squelch: bool,
+        stop_bytes: u64,
+        stop_secs: u64,
+    },
     StopRecording,
     /// Play this DAB service id.
     DabSelect(u32),
@@ -76,6 +88,8 @@ pub enum Cmd {
     Wireless(crate::wireless::WirelessParams),
     /// Clear the WIFI / BT tables.
     WirelessReset,
+    /// SA (spectrum analyser) mode settings.
+    Analyzer(crate::sa::SaParams),
 }
 
 /// One FFT line for the spectrum/waterfall. The UI drains these from `Status::frames`.
@@ -85,6 +99,8 @@ pub struct SpectrumFrame {
     /// displayed centre frequency and sample rate of this frame
     pub center: f64,
     pub rate: f64,
+    /// false for the partial frames of an analyser sweep (plot only, no waterfall row)
+    pub complete: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -152,6 +168,9 @@ pub struct Status {
     /// WIFI / BT mode tables, refreshed 4 times a second by the wireless thread.
     pub wifi: Option<crate::wireless::WifiStatus>,
     pub ble: Option<crate::wireless::BleStatus>,
+    /// SA mode: what the analyser is doing, and the latest zero-span trace
+    pub sa_info: Option<crate::sa::SaInfo>,
+    pub sa_time: Option<crate::sa::TimeTrace>,
     /// Snapshot of the RDS station state; None until a PI has been decoded.
     pub rds: Option<RdsStation>,
     pub rds_stats: RdsStats,
@@ -228,6 +247,9 @@ struct Worker {
     wl_step: usize,
     wl_since: Instant,
     chan_key: (u32, Mode),
+    /// SA mode analyser (created on first block in SA mode) and its settings
+    sa: Option<crate::sa::Analyzer>,
+    sa_params: Option<crate::sa::SaParams>,
     /// Created lazily in WFM when RDS is on; dropped (= reset) on station change.
     rds: Option<RdsDecoder>,
     dab: DabReceiver,
@@ -264,7 +286,12 @@ struct Worker {
 }
 
 impl Worker {
-    fn new(rx: Receiver<Cmd>, status: Arc<Mutex<Status>>, audio: Arc<AudioShared>, repaint: Box<dyn Fn() + Send>) -> Self {
+    fn new(
+        rx: Receiver<Cmd>,
+        status: Arc<Mutex<Status>>,
+        audio: Arc<AudioShared>,
+        repaint: Box<dyn Fn() + Send>,
+    ) -> Self {
         Self {
             rx,
             status,
@@ -273,7 +300,14 @@ impl Worker {
             source: None,
             iq_rx: None,
             cfg: SourceConfig::default(),
-            demod_params: DemodParams { mode: Mode::Off, width: 0, channel_freq: 0, stereo: true, deemphasis_us: 50.0, rds: true },
+            demod_params: DemodParams {
+                mode: Mode::Off,
+                width: 0,
+                channel_freq: 0,
+                stereo: true,
+                deemphasis_us: 50.0,
+                rds: true,
+            },
             demod: Demod::Off,
             channelizer: None,
             lab: None,
@@ -284,6 +318,8 @@ impl Worker {
             wl_step: 0,
             wl_since: Instant::now(),
             chan_key: (0, Mode::Off),
+            sa: None,
+            sa_params: None,
             rds: None,
             dab: DabReceiver::new(),
             spectrum: SpectrumProcessor::new(8192, 3),
@@ -331,7 +367,9 @@ impl Worker {
                 self.handle(cmd);
             }
             // Receiver clone is cheap (an Arc); it avoids borrowing self while process() runs
-            let Some(iq_rx) = self.iq_rx.clone() else { continue };
+            let Some(iq_rx) = self.iq_rx.clone() else {
+                continue;
+            };
             match iq_rx.recv_timeout(Duration::from_millis(100)) {
                 Ok(blk) => {
                     let backlog = iq_rx.len();
@@ -348,7 +386,9 @@ impl Worker {
                 Err(RecvTimeoutError::Disconnected) => {
                     self.stop_source();
                     let mut st = self.status.lock();
-                    st.error = Some("The source stopped (unplugged, end of file or connection lost).".into());
+                    st.error = Some(
+                        "The source stopped (unplugged, end of file or connection lost).".into(),
+                    );
                     drop(st);
                     (self.repaint)();
                 }
@@ -393,7 +433,11 @@ impl Worker {
                 self.stop_source();
                 (self.repaint)();
             }
-            Cmd::Source(cfg) => {
+            Cmd::Source(mut cfg) => {
+                // SA mode: the analyser owns the tuning
+                if self.demod_params.mode == Mode::Sa && self.sa.is_some() {
+                    cfg.frequency = self.cfg.frequency;
+                }
                 if let Some(src) = self.source.as_mut() {
                     if let Err(e) = src.apply(&cfg) {
                         self.status.lock().error = Some(e);
@@ -428,14 +472,20 @@ impl Worker {
                     self.status.lock().rds = None;
                 }
                 // a new station: forget the old RDS data
-                if p.mode == Mode::Wfm && p.channel_freq.abs_diff(self.demod_params.channel_freq) >= 50_000 {
+                if p.mode == Mode::Wfm
+                    && p.channel_freq.abs_diff(self.demod_params.channel_freq) >= 50_000
+                {
                     self.rds = None;
                     self.bler_history.clear();
                     self.status.lock().rds = None;
                 }
                 self.demod_params = p;
             }
-            Cmd::Display { fft_size, averaging, frame_rate } => {
+            Cmd::Display {
+                fft_size,
+                averaging,
+                frame_rate,
+            } => {
                 if fft_size != self.spectrum.size {
                     self.spectrum = SpectrumProcessor::new(fft_size, averaging);
                 } else {
@@ -444,21 +494,33 @@ impl Worker {
                 self.frame_rate = frame_rate.clamp(1, 120);
             }
             Cmd::Squelch { enabled, db } => self.squelch = (enabled, db),
-            Cmd::StartRecording { path, only_squelch, stop_bytes, stop_secs } => {
+            Cmd::StartRecording {
+                path,
+                only_squelch,
+                stop_bytes,
+                stop_secs,
+            } => {
                 self.finish_recording();
                 match std::fs::File::create(&path) {
                     Ok(f) => {
                         let format = self.source.as_ref().map(|s| s.raw_format());
                         self.recorder = Some(Recorder {
                             file: std::io::BufWriter::with_capacity(4 << 20, f),
-                            info: RecordingInfo { path, bytes: 0, seconds: 0.0, format },
+                            info: RecordingInfo {
+                                path,
+                                bytes: 0,
+                                seconds: 0.0,
+                                format,
+                            },
                             only_squelch,
                             stop_bytes,
                             stop_secs,
                             rate: self.cfg.sample_rate,
                         });
                     }
-                    Err(e) => self.status.lock().error = Some(format!("Could not create {path}: {e}")),
+                    Err(e) => {
+                        self.status.lock().error = Some(format!("Could not create {path}: {e}"))
+                    }
                 }
             }
             Cmd::StopRecording => self.finish_recording(),
@@ -477,7 +539,11 @@ impl Worker {
                 }
             }
             Cmd::Wireless(p) => {
-                let restart_scan = self.wl_params.as_ref().map(|o| (o.mode, o.scanning(), o.wifi_channel, o.ble_channel)) != Some((p.mode, p.scanning(), p.wifi_channel, p.ble_channel));
+                let restart_scan = self
+                    .wl_params
+                    .as_ref()
+                    .map(|o| (o.mode, o.scanning(), o.wifi_channel, o.ble_channel))
+                    != Some((p.mode, p.scanning(), p.wifi_channel, p.ble_channel));
                 if restart_scan {
                     self.wl_step = 0;
                     self.wl_since = Instant::now();
@@ -491,6 +557,12 @@ impl Worker {
                 if let Some(w) = &self.wireless {
                     w.reset();
                 }
+            }
+            Cmd::Analyzer(p) => {
+                if let Some(a) = self.sa.as_mut() {
+                    a.set_params(p.clone(), self.frame_rate);
+                }
+                self.sa_params = Some(p);
             }
         }
     }
@@ -528,6 +600,28 @@ impl Worker {
         // displayed centre = hardware frequency + user offset (e.g. an upconverter)
         let center = blk.frequency as f64 + self.cfg.freq_offset as f64;
 
+        // ---- SA mode: the analyser makes its own spectra and drives the tuning
+        if self.demod_params.mode == Mode::Sa {
+            if let Some(sp) = self.sa_params.clone() {
+                self.process_sa(&blk, center, rate, sp);
+            }
+            self.load_acc += t0.elapsed().as_secs_f64();
+            self.time_acc += n as f64 / rate;
+            if self.last_stat.elapsed() >= Duration::from_millis(500) {
+                let load = (self.load_acc / self.time_acc.max(1e-6)) as f32;
+                self.load_acc = 0.0;
+                self.time_acc = 0.0;
+                self.publish_fm_stats(load);
+                self.last_stat = Instant::now();
+            }
+            return;
+        } else if self.sa.is_some() {
+            self.sa = None;
+            let mut st = self.status.lock();
+            st.sa_info = None;
+            st.sa_time = None;
+        }
+
         // ---- spectrum
         // keep the newest fft_n samples in fft_tail: replace it outright if this block alone
         // is big enough, otherwise append and trim the oldest from the front
@@ -550,14 +644,25 @@ impl Worker {
             self.channel_db = self.measure_channel(&db, center, rate);
             let input_db = {
                 // mean |IQ|² over every 4th sample of the tail (cheap estimate), in dB
-                let p: f32 = self.fft_tail.iter().step_by(4).map(|c| c.norm_sqr()).sum::<f32>() / (fft_n / 4) as f32;
+                let p: f32 = self
+                    .fft_tail
+                    .iter()
+                    .step_by(4)
+                    .map(|c| c.norm_sqr())
+                    .sum::<f32>()
+                    / (fft_n / 4) as f32;
                 10.0 * p.max(1e-20).log10()
             };
             let mut st = self.status.lock();
             if st.frames.len() >= 16 {
                 st.frames.pop_front();
             }
-            st.frames.push_back(SpectrumFrame { db, center, rate });
+            st.frames.push_back(SpectrumFrame {
+                db,
+                center,
+                rate,
+                complete: true,
+            });
             st.channel_db = self.channel_db;
             st.squelch_open = self.squelch_open;
             st.sample_rate = blk.rate;
@@ -578,7 +683,8 @@ impl Worker {
                     r.info.seconds = r.info.bytes as f64 / bps / r.rate.max(1) as f64;
                 }
             }
-            let done = (r.stop_bytes > 0 && r.info.bytes >= r.stop_bytes) || (r.stop_secs > 0 && r.info.seconds >= r.stop_secs as f64);
+            let done = (r.stop_bytes > 0 && r.info.bytes >= r.stop_bytes)
+                || (r.stop_secs > 0 && r.info.seconds >= r.stop_secs as f64);
             let info = r.info.clone();
             self.status.lock().recording = Some(info);
             if done {
@@ -606,7 +712,12 @@ impl Worker {
                         self.wl_since = Instant::now();
                     }
                     let want = wp.tune_freq(wp.channel_at(self.wl_step));
-                    if self.cfg.frequency != want && self.source.as_ref().is_some_and(|s| s.fixed_tuning().is_none()) {
+                    if self.cfg.frequency != want
+                        && self
+                            .source
+                            .as_ref()
+                            .is_some_and(|s| s.fixed_tuning().is_none())
+                    {
                         let mut cfg = self.cfg.clone();
                         cfg.frequency = want;
                         if let Some(src) = self.source.as_mut() {
@@ -617,7 +728,9 @@ impl Worker {
                         self.cfg = cfg;
                     }
                     let status = self.status.clone();
-                    let w = self.wireless.get_or_insert_with(|| crate::wireless::Worker::spawn(status, wp.clone()));
+                    let w = self
+                        .wireless
+                        .get_or_insert_with(|| crate::wireless::Worker::spawn(status, wp.clone()));
                     w.block(std::mem::take(&mut blk.samples), center as u64, blk.rate);
                 }
             }
@@ -629,7 +742,8 @@ impl Worker {
                     // channel outside the received band
                 } else if blk.rate == DAB_RATE && offset.abs() < 1.0 {
                     // normal case: source already at 2.048 Msps and centred, feed it directly
-                    self.dab.process(&blk.samples, blk.rate, p.channel_freq, &mut self.audio_buf);
+                    self.dab
+                        .process(&blk.samples, blk.rate, p.channel_freq, &mut self.audio_buf);
                 } else {
                     let key = (blk.rate, Mode::Dab);
                     if self.channelizer.is_none() || self.chan_key != key {
@@ -643,7 +757,8 @@ impl Worker {
                     // take bb out of self so we can pass &bb and &mut self.audio_buf together
                     // (two borrows of different parts of self through a method call)
                     let bb = std::mem::take(&mut self.bb);
-                    self.dab.process(&bb, DAB_RATE, p.channel_freq, &mut self.audio_buf);
+                    self.dab
+                        .process(&bb, DAB_RATE, p.channel_freq, &mut self.audio_buf);
                     self.bb = bb;
                 }
                 if !self.audio_buf.is_empty() {
@@ -682,7 +797,9 @@ impl Worker {
                 // LAB: test-signal analysis on the same baseband
                 if mode == Mode::Lab {
                     if let Some(lp) = &self.lab_params {
-                        let lab = self.lab.get_or_insert_with(|| LabAnalyzer::new(out_rate as f64, lp.clone()));
+                        let lab = self
+                            .lab
+                            .get_or_insert_with(|| LabAnalyzer::new(out_rate as f64, lp.clone()));
                         if in_band {
                             lab.process(&self.bb);
                         }
@@ -701,7 +818,9 @@ impl Worker {
                     let mpx = &w.mpx.mpx;
                     if p.rds {
                         // create the decoder on first use (it is set to None to reset it)
-                        let rds = self.rds.get_or_insert_with(|| RdsDecoder::new(crate::dsp::mpx::MPX_RATE as f64));
+                        let rds = self.rds.get_or_insert_with(|| {
+                            RdsDecoder::new(crate::dsp::mpx::MPX_RATE as f64)
+                        });
                         rds.process(mpx);
                     }
                     if self.mpx_view {
@@ -765,7 +884,8 @@ impl Worker {
             let gps = (groups - self.rds_last_groups) as f32 / 0.5;
             self.rds_last_groups = groups;
             let bler = r.sync.bler_recent();
-            self.bler_history.push(if r.sync.synced { bler } else { 1.0 });
+            self.bler_history
+                .push(if r.sync.synced { bler } else { 1.0 });
             if self.bler_history.len() > 120 {
                 self.bler_history.remove(0);
             }
@@ -798,6 +918,77 @@ impl Worker {
         (self.repaint)();
     }
 
+    /// SA mode: run the analyser on a block, publish its output and retune if it asks to.
+    fn process_sa(&mut self, blk: &IqBlock, center: f64, rate: f64, sp: crate::sa::SaParams) {
+        let fr = self.frame_rate;
+        let a = self
+            .sa
+            .get_or_insert_with(|| crate::sa::Analyzer::new(sp.clone(), rate, fr));
+        a.set_params(sp, fr);
+        if self
+            .source
+            .as_ref()
+            .is_some_and(|s| s.fixed_tuning().is_some())
+        {
+            // IQ file: it can't retune, so analyse whatever band it has
+            a.tune = center.round();
+        }
+        a.process(&blk.samples, center, rate);
+        let frames = std::mem::take(&mut a.frames);
+        let trace = a.time_trace.take();
+        let info = a.info.clone();
+        let want = a.tune.max(0.0).round() as u64;
+        if self.cfg.frequency != want
+            && self
+                .source
+                .as_ref()
+                .is_some_and(|s| s.fixed_tuning().is_none())
+        {
+            let mut cfg = self.cfg.clone();
+            cfg.frequency = want;
+            if let Some(src) = self.source.as_mut() {
+                if let Err(e) = src.apply(&cfg) {
+                    self.status.lock().error = Some(e);
+                }
+            }
+            self.cfg = cfg;
+        }
+        let input_db = {
+            let p: f32 = blk
+                .samples
+                .iter()
+                .step_by(8)
+                .map(|c| c.norm_sqr())
+                .sum::<f32>()
+                / (blk.samples.len() / 8).max(1) as f32;
+            10.0 * p.max(1e-20).log10()
+        };
+        let mut st = self.status.lock();
+        let had = !frames.is_empty() || trace.is_some();
+        for f in frames {
+            if st.frames.len() >= 16 {
+                st.frames.pop_front();
+            }
+            st.frames.push_back(SpectrumFrame {
+                db: f.db,
+                center: f.center,
+                rate: f.rate,
+                complete: f.complete,
+            });
+        }
+        if trace.is_some() {
+            st.sa_time = trace;
+        }
+        st.sa_info = Some(info);
+        st.sample_rate = blk.rate;
+        st.hw_frequency = blk.frequency;
+        st.input_level_db = input_db;
+        drop(st);
+        if had {
+            (self.repaint)();
+        }
+    }
+
     /// Mean power over the channel's passband, from the spectrum (dBFS per bin).
     fn measure_channel(&self, db: &[f32], center: f64, rate: f64) -> f32 {
         let p = &self.demod_params;
@@ -816,9 +1007,12 @@ impl Worker {
             return db[a];
         }
         // dB → linear power for each bin in a..=b, then average (adding dB values is wrong)
-        let mean_p: f64 = db[a..=b.min(db.len() - 1)].iter().map(|&d| 10f64.powf(d as f64 / 10.0)).sum::<f64>() / (b - a + 1) as f64;
+        let mean_p: f64 = db[a..=b.min(db.len() - 1)]
+            .iter()
+            .map(|&d| 10f64.powf(d as f64 / 10.0))
+            .sum::<f64>()
+            / (b - a + 1) as f64;
         // total channel power: sum over the bins
         (10.0 * (mean_p * (b - a + 1) as f64).max(1e-20).log10()) as f32
     }
 }
-

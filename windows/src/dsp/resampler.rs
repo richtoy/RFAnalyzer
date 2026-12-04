@@ -11,8 +11,8 @@
 //! 3. [`FracResampler`] covers the remaining non-integer ratio (e.g. 300 kHz -> 192 kHz).
 #![allow(dead_code)]
 
-use super::filters::{design_lowpass, DecimFirC};
 use super::C32;
+use super::filters::{DecimFirC, design_lowpass};
 use std::f64::consts::PI;
 
 /// Complex oscillator that shifts a signal by `-offset_hz` (moves `offset_hz` to 0 Hz).
@@ -34,7 +34,11 @@ impl FreqShifter {
     pub fn new(sample_rate: f64, offset_hz: f64) -> Self {
         // ω in radians per sample; negative so that +offset_hz moves down to 0 Hz.
         let w = -2.0 * PI * offset_hz / sample_rate;
-        Self { phase: C32::new(1.0, 0.0), step: C32::new(w.cos() as f32, w.sin() as f32), count: 0 }
+        Self {
+            phase: C32::new(1.0, 0.0),
+            step: C32::new(w.cos() as f32, w.sin() as f32),
+            count: 0,
+        }
     }
     /// Retune: only the rotation changes; the running phase is kept so there is no click.
     pub fn set(&mut self, sample_rate: f64, offset_hz: f64) {
@@ -112,10 +116,18 @@ impl FracResampler {
             // position in input samples
             let x = k as f64 / phases as f64 - m;
             // ideal low-pass impulse response sin(2π·fc·x)/(π·x), with its limit 2·fc at x = 0
-            let sinc = if x.abs() < 1e-12 { 2.0 * cutoff } else { (2.0 * PI * cutoff * x).sin() / (PI * x) };
+            let sinc = if x.abs() < 1e-12 {
+                2.0 * cutoff
+            } else {
+                (2.0 * PI * cutoff * x).sin() / (PI * x)
+            };
             // Blackman window over the whole prototype length (0 beyond it)
             let wx = (k as f64) / (total as f64);
-            let w = if wx <= 1.0 { 0.42 - 0.5 * (2.0 * PI * wx).cos() + 0.08 * (4.0 * PI * wx).cos() } else { 0.0 };
+            let w = if wx <= 1.0 {
+                0.42 - 0.5 * (2.0 * PI * wx).cos() + 0.08 * (4.0 * PI * wx).cos()
+            } else {
+                0.0
+            };
             *p = sinc * w;
         }
         // table[ph][j] = proto[j*phases + ph]: pick every `phases`-th prototype value starting
@@ -131,7 +143,8 @@ impl FracResampler {
             }
             for j in 0..taps_per_phase {
                 let idx = j * phases + ph;
-                table[ph * taps_per_phase + j] = (proto.get(idx).copied().unwrap_or(0.0) / sum.max(1e-9)) as f32;
+                table[ph * taps_per_phase + j] =
+                    (proto.get(idx).copied().unwrap_or(0.0) / sum.max(1e-9)) as f32;
             }
         }
         Self {
@@ -251,7 +264,11 @@ impl Channelizer {
             rate = next;
         }
         // only add the fractional stage if the integer stages didn't already land exactly
-        let frac = if (rate - out_rate).abs() > 0.5 { Some(FracResampler::new(rate, out_rate)) } else { None };
+        let frac = if (rate - out_rate).abs() > 0.5 {
+            Some(FracResampler::new(rate, out_rate))
+        } else {
+            None
+        };
         Self {
             in_rate,
             out_rate,

@@ -13,20 +13,40 @@ use crate::dsp::ble::fmt_addr;
 use crate::dsp::wifi::{band_channels, channel_freq, fmt_mac};
 use crate::settings::SourceKind;
 use crate::wireless::{BleStatus, WifiStatus};
-use eframe::egui::{self, pos2, vec2, Color32, RichText, Sense, Stroke};
+use eframe::egui::{self, Color32, RichText, Sense, Stroke, pos2, vec2};
 
 const GOOD: Color32 = Color32::from_rgb(46, 157, 87);
 const WARN: Color32 = Color32::from_rgb(208, 138, 0);
 const BAD: Color32 = Color32::from_rgb(192, 57, 43);
 const GRID: Color32 = Color32::from_gray(45);
 /// burst kinds on the timing strip: decoded 802.11b, other DSSS, OFDM, other
-const KIND_COL: [Color32; 4] = [Color32::from_rgb(70, 200, 110), Color32::from_rgb(230, 190, 60), Color32::from_rgb(90, 160, 255), Color32::from_gray(140)];
-const KIND_NAME: [&str; 4] = ["decoded", "802.11b, not decoded", "OFDM, not decoded", "other"];
-const BLE_COL: [Color32; 3] = [Color32::from_rgb(90, 160, 255), Color32::from_rgb(70, 200, 110), Color32::from_rgb(230, 150, 60)];
+const KIND_COL: [Color32; 4] = [
+    Color32::from_rgb(70, 200, 110),
+    Color32::from_rgb(230, 190, 60),
+    Color32::from_rgb(90, 160, 255),
+    Color32::from_gray(140),
+];
+const KIND_NAME: [&str; 4] = [
+    "decoded",
+    "802.11b, not decoded",
+    "OFDM, not decoded",
+    "other",
+];
+const BLE_COL: [Color32; 3] = [
+    Color32::from_rgb(90, 160, 255),
+    Color32::from_rgb(70, 200, 110),
+    Color32::from_rgb(230, 150, 60),
+];
 
 fn ago(now: f64, t: f64) -> String {
     let d = (now - t).max(0.0);
-    if d < 1.0 { "now".into() } else if d < 120.0 { format!("{d:.0} s") } else { format!("{:.0} min", d / 60.0) }
+    if d < 1.0 {
+        "now".into()
+    } else if d < 120.0 {
+        format!("{d:.0} s")
+    } else {
+        format!("{:.0} min", d / 60.0)
+    }
 }
 
 fn hdr(ui: &mut egui::Ui, cols: &[&str]) {
@@ -48,10 +68,21 @@ impl RfaApp {
         if !self.running {
             ui.label(RichText::new("Press Start to listen.").color(WARN));
         } else if !rate_ok {
-            ui.label(RichText::new("Needs 20 Msps (the sample rate is set automatically for a live HackRF).").color(BAD));
+            ui.label(
+                RichText::new(
+                    "Needs 20 Msps (the sample rate is set automatically for a live HackRF).",
+                )
+                .color(BAD),
+            );
         }
         if dropped > 0 {
-            ui.label(RichText::new(format!("Decoder fell behind: {dropped} blocks skipped (load {:.0} %)", load * 100.0)).color(WARN));
+            ui.label(
+                RichText::new(format!(
+                    "Decoder fell behind: {dropped} blocks skipped (load {:.0} %)",
+                    load * 100.0
+                ))
+                .color(WARN),
+            );
         }
     }
 
@@ -67,7 +98,15 @@ impl RfaApp {
             if s.scanning {
                 ui.label(RichText::new("scanning").color(WARN));
             }
-            ui.label(RichText::new(format!("noise {:.0} dBFS · {:.0} bursts/s · load {:.0} %", s.noise_db, s.bursts_per_s, s.load * 100.0)).weak());
+            ui.label(
+                RichText::new(format!(
+                    "noise {:.0} dBFS · {:.0} bursts/s · load {:.0} %",
+                    s.noise_db,
+                    s.bursts_per_s,
+                    s.load * 100.0
+                ))
+                .weak(),
+            );
         });
         ui.label(RichText::new(format!(
             "Decoded: {} 802.11b + {} OFDM frames, {} failed · {} networks · {} devices",
@@ -85,7 +124,12 @@ impl RfaApp {
         }
         self.wireless_warnings(ui, s.rate_ok, s.dropped_blocks, s.load);
         if s.reduced {
-            ui.label(RichText::new("Busy channel: reading packet headers only until the decoder catches up").color(WARN));
+            ui.label(
+                RichText::new(
+                    "Busy channel: reading packet headers only until the decoder catches up",
+                )
+                .color(WARN),
+            );
         }
         ui.separator();
 
@@ -151,102 +195,201 @@ impl RfaApp {
         // ---- networks
         ui.label(RichText::new(format!("Networks ({})", s.networks.len())).strong()).on_hover_text("From beacons and probe responses, 802.11b (1–2 Mbit/s) or OFDM (usually 6 Mbit/s; always OFDM on 5 GHz).");
         if s.networks.is_empty() {
-            ui.label(RichText::new("None yet. Beacons arrive about 10 times a second per network.").weak());
+            ui.label(
+                RichText::new("None yet. Beacons arrive about 10 times a second per network.")
+                    .weak(),
+            );
         } else {
-            egui::Grid::new("wifinets").striped(true).num_columns(9).spacing([10.0, 2.0]).show(ui, |ui| {
-                hdr(ui, &["Name (SSID)", "BSSID", "Ch", "Security", "Signal", "Beacons", "Interval", "Rate", "Seen"]);
-                for n in &s.networks {
-                    let name = if n.ssid.is_empty() { RichText::new("(hidden)").italics().weak() } else { RichText::new(&n.ssid).strong() };
-                    ui.label(name);
-                    ui.label(mono(fmt_mac(&n.bssid)));
-                    ui.label(if n.channel > 0 { n.channel.to_string() } else { n.heard_on.to_string() });
-                    let sec_col = match n.security.as_str() {
-                        "Open" | "WEP" => BAD,
-                        "WPA" => WARN,
-                        _ => GOOD,
-                    };
-                    ui.label(RichText::new(&n.security).color(sec_col));
-                    ui.label(format!("{:.0} dB", n.rssi_db));
-                    ui.label(format!("{}", n.beacons + n.probe_responses));
-                    let iv = match (n.nominal_ms > 0.0, n.measured_ms > 0.0) {
-                        (true, true) => format!("{:.0} / {:.0} ms", n.nominal_ms, n.measured_ms),
-                        (true, false) => format!("{:.0} ms", n.nominal_ms),
-                        _ => "—".into(),
-                    };
-                    ui.label(iv).on_hover_text("Announced beacon interval / measured between beacons heard");
-                    ui.label(format!("{} M", n.rate_kbps as f32 / 1000.0)).on_hover_text("Rate of its beacons: 1 or 2 = 802.11b, 6 and up = OFDM");
-                    ui.label(ago(s.now, n.last_s));
-                    ui.end_row();
-                }
-            });
+            egui::Grid::new("wifinets")
+                .striped(true)
+                .num_columns(9)
+                .spacing([10.0, 2.0])
+                .show(ui, |ui| {
+                    hdr(
+                        ui,
+                        &[
+                            "Name (SSID)",
+                            "BSSID",
+                            "Ch",
+                            "Security",
+                            "Signal",
+                            "Beacons",
+                            "Interval",
+                            "Rate",
+                            "Seen",
+                        ],
+                    );
+                    for n in &s.networks {
+                        let name = if n.ssid.is_empty() {
+                            RichText::new("(hidden)").italics().weak()
+                        } else {
+                            RichText::new(&n.ssid).strong()
+                        };
+                        ui.label(name);
+                        ui.label(mono(fmt_mac(&n.bssid)));
+                        ui.label(if n.channel > 0 {
+                            n.channel.to_string()
+                        } else {
+                            n.heard_on.to_string()
+                        });
+                        let sec_col = match n.security.as_str() {
+                            "Open" | "WEP" => BAD,
+                            "WPA" => WARN,
+                            _ => GOOD,
+                        };
+                        ui.label(RichText::new(&n.security).color(sec_col));
+                        ui.label(format!("{:.0} dB", n.rssi_db));
+                        ui.label(format!("{}", n.beacons + n.probe_responses));
+                        let iv = match (n.nominal_ms > 0.0, n.measured_ms > 0.0) {
+                            (true, true) => {
+                                format!("{:.0} / {:.0} ms", n.nominal_ms, n.measured_ms)
+                            }
+                            (true, false) => format!("{:.0} ms", n.nominal_ms),
+                            _ => "—".into(),
+                        };
+                        ui.label(iv).on_hover_text(
+                            "Announced beacon interval / measured between beacons heard",
+                        );
+                        ui.label(format!("{} M", n.rate_kbps as f32 / 1000.0))
+                            .on_hover_text(
+                                "Rate of its beacons: 1 or 2 = 802.11b, 6 and up = OFDM",
+                            );
+                        ui.label(ago(s.now, n.last_s));
+                        ui.end_row();
+                    }
+                });
         }
         ui.add_space(4.0);
 
         // ---- probing devices
         if !s.clients.is_empty() {
             ui.label(RichText::new(format!("Devices looking for networks ({})", s.clients.len())).strong()).on_hover_text("Phones and laptops send probe requests to find networks. Most use a random address that changes.");
-            egui::Grid::new("wificlients").striped(true).num_columns(5).spacing([10.0, 2.0]).show(ui, |ui| {
-                hdr(ui, &["Address", "Asked for", "Signal", "Probes", "Seen"]);
-                for c in s.clients.iter().take(40) {
-                    let random = c.mac[0] & 0x02 != 0;
-                    ui.label(mono(fmt_mac(&c.mac))).on_hover_text(if random { "Locally administered (random) address" } else { "Manufacturer address" });
-                    let asked: Vec<String> = c.probes.iter().map(|p| if p.is_empty() { "any".to_string() } else { p.clone() }).collect();
-                    ui.label(asked.join(", "));
-                    ui.label(format!("{:.0} dB", c.rssi_db));
-                    ui.label(c.frames.to_string());
-                    ui.label(ago(s.now, c.last_s));
-                    ui.end_row();
-                }
-            });
+            egui::Grid::new("wificlients")
+                .striped(true)
+                .num_columns(5)
+                .spacing([10.0, 2.0])
+                .show(ui, |ui| {
+                    hdr(ui, &["Address", "Asked for", "Signal", "Probes", "Seen"]);
+                    for c in s.clients.iter().take(40) {
+                        let random = c.mac[0] & 0x02 != 0;
+                        ui.label(mono(fmt_mac(&c.mac))).on_hover_text(if random {
+                            "Locally administered (random) address"
+                        } else {
+                            "Manufacturer address"
+                        });
+                        let asked: Vec<String> = c
+                            .probes
+                            .iter()
+                            .map(|p| {
+                                if p.is_empty() {
+                                    "any".to_string()
+                                } else {
+                                    p.clone()
+                                }
+                            })
+                            .collect();
+                        ui.label(asked.join(", "));
+                        ui.label(format!("{:.0} dB", c.rssi_db));
+                        ui.label(c.frames.to_string());
+                        ui.label(ago(s.now, c.last_s));
+                        ui.end_row();
+                    }
+                });
             ui.add_space(4.0);
         }
 
         // ---- stations
         if !s.stations.is_empty() {
             ui.label(RichText::new(format!("Devices sending data ({})", s.stations.len())).strong()).on_hover_text("Stations seen sending data frames to an access point, from frame headers (the data itself is encrypted). Only 802.11b and 802.11a/g frames can be read; 802.11n/ac/ax devices show up when they send legacy frames.");
-            let names: std::collections::HashMap<[u8; 6], String> = s.networks.iter().map(|n| (n.bssid, n.ssid.clone())).collect();
-            egui::Grid::new("wifista").striped(true).num_columns(6).spacing([10.0, 2.0]).show(ui, |ui| {
-                hdr(ui, &["Address", "Network", "Frames", "Max rate", "Signal", "Seen"]);
-                for st in s.stations.iter().take(40) {
-                    ui.label(mono(fmt_mac(&st.mac)));
-                    match names.get(&st.bssid) {
-                        Some(n) if !n.is_empty() => ui.label(n.as_str()),
-                        _ => ui.label(mono(fmt_mac(&st.bssid)).weak()),
-                    };
-                    ui.label(st.frames.to_string());
-                    ui.label(format!("{} M", st.max_rate));
-                    ui.label(format!("{:.0} dB", st.rssi_db));
-                    ui.label(ago(s.now, st.last_s));
-                    ui.end_row();
-                }
-            });
+            let names: std::collections::HashMap<[u8; 6], String> = s
+                .networks
+                .iter()
+                .map(|n| (n.bssid, n.ssid.clone()))
+                .collect();
+            egui::Grid::new("wifista")
+                .striped(true)
+                .num_columns(6)
+                .spacing([10.0, 2.0])
+                .show(ui, |ui| {
+                    hdr(
+                        ui,
+                        &["Address", "Network", "Frames", "Max rate", "Signal", "Seen"],
+                    );
+                    for st in s.stations.iter().take(40) {
+                        ui.label(mono(fmt_mac(&st.mac)));
+                        match names.get(&st.bssid) {
+                            Some(n) if !n.is_empty() => ui.label(n.as_str()),
+                            _ => ui.label(mono(fmt_mac(&st.bssid)).weak()),
+                        };
+                        ui.label(st.frames.to_string());
+                        ui.label(format!("{} M", st.max_rate));
+                        ui.label(format!("{:.0} dB", st.rssi_db));
+                        ui.label(ago(s.now, st.last_s));
+                        ui.end_row();
+                    }
+                });
             ui.add_space(4.0);
         }
 
         // ---- frames
         ui.label(RichText::new("Latest packets").strong());
-        egui::Grid::new("wififrames").striped(true).num_columns(9).spacing([8.0, 1.0]).show(ui, |ui| {
-            hdr(ui, &["Time", "Ch", "Type", "Rate", "From", "To", "Length", "Gap", "Signal"]);
-            for f in s.frames.iter().take(60) {
-                ui.label(mono(format!("{:9.3}", f.t)));
-                ui.label(f.channel.to_string());
-                let mut ty = RichText::new(f.name);
-                if !f.fcs_ok && f.rate_kbps > 0 && f.rate_kbps <= 2000 {
-                    ty = ty.color(BAD);
+        egui::Grid::new("wififrames")
+            .striped(true)
+            .num_columns(9)
+            .spacing([8.0, 1.0])
+            .show(ui, |ui| {
+                hdr(
+                    ui,
+                    &[
+                        "Time", "Ch", "Type", "Rate", "From", "To", "Length", "Gap", "Signal",
+                    ],
+                );
+                for f in s.frames.iter().take(60) {
+                    ui.label(mono(format!("{:9.3}", f.t)));
+                    ui.label(f.channel.to_string());
+                    let mut ty = RichText::new(f.name);
+                    if !f.fcs_ok && f.rate_kbps > 0 && f.rate_kbps <= 2000 {
+                        ty = ty.color(BAD);
+                    }
+                    let r = ui.label(ty);
+                    if let Some(ss) = &f.ssid {
+                        r.on_hover_text(if ss.is_empty() {
+                            "network: any / hidden".to_string()
+                        } else {
+                            format!("network: {ss}")
+                        });
+                    }
+                    ui.label(if f.rate_kbps > 0 {
+                        format!("{} M", f.rate_kbps as f32 / 1000.0)
+                    } else {
+                        "".into()
+                    });
+                    ui.label(mono(f.src.map(|a| fmt_mac(&a)).unwrap_or_default()));
+                    ui.label(mono(
+                        f.dst
+                            .map(|a| {
+                                if a == [0xFF; 6] {
+                                    "broadcast".to_string()
+                                } else {
+                                    fmt_mac(&a)
+                                }
+                            })
+                            .unwrap_or_default(),
+                    ));
+                    ui.label(if f.bytes > 0 {
+                        format!("{} B, {:.0} µs", f.bytes, f.dur_us)
+                    } else {
+                        format!("{:.0} µs", f.dur_us)
+                    });
+                    ui.label(if f.gap_us < 1e6 {
+                        format!("{:.0} µs", f.gap_us)
+                    } else {
+                        "".into()
+                    });
+                    ui.label(format!("{:.0} dB", f.rssi_db));
+                    ui.end_row();
                 }
-                let r = ui.label(ty);
-                if let Some(ss) = &f.ssid {
-                    r.on_hover_text(if ss.is_empty() { "network: any / hidden".to_string() } else { format!("network: {ss}") });
-                }
-                ui.label(if f.rate_kbps > 0 { format!("{} M", f.rate_kbps as f32 / 1000.0) } else { "".into() });
-                ui.label(mono(f.src.map(|a| fmt_mac(&a)).unwrap_or_default()));
-                ui.label(mono(f.dst.map(|a| if a == [0xFF; 6] { "broadcast".to_string() } else { fmt_mac(&a) }).unwrap_or_default()));
-                ui.label(if f.bytes > 0 { format!("{} B, {:.0} µs", f.bytes, f.dur_us) } else { format!("{:.0} µs", f.dur_us) });
-                ui.label(if f.gap_us < 1e6 { format!("{:.0} µs", f.gap_us) } else { "".into() });
-                ui.label(format!("{:.0} dB", f.rssi_db));
-                ui.end_row();
-            }
-        });
+            });
     }
 
     // ------------------------------------------------------------------ BLE
@@ -257,7 +400,13 @@ impl RfaApp {
         let ch = self.ble_channel_now();
         ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new(format!("Channel {ch}")).size(18.0).strong());
-            ui.label(RichText::new(format!("{:.0} MHz", crate::dsp::ble::adv_freq(ch) as f64 / 1e6)).weak());
+            ui.label(
+                RichText::new(format!(
+                    "{:.0} MHz",
+                    crate::dsp::ble::adv_freq(ch) as f64 / 1e6
+                ))
+                .weak(),
+            );
             if s.cycling {
                 ui.label(RichText::new("cycling 37/38/39").color(WARN));
             }
@@ -265,7 +414,13 @@ impl RfaApp {
         });
         let good: u64 = s.per_channel.iter().map(|c| c.0).sum();
         let bad: u64 = s.per_channel.iter().map(|c| c.1).sum();
-        ui.label(RichText::new(format!("{good} packets, {bad} CRC errors · {} devices", s.devices.len())).weak());
+        ui.label(
+            RichText::new(format!(
+                "{good} packets, {bad} CRC errors · {} devices",
+                s.devices.len()
+            ))
+            .weak(),
+        );
         self.wireless_warnings(ui, s.rate_ok, s.dropped_blocks, s.load);
         ui.separator();
 
@@ -278,9 +433,19 @@ impl RfaApp {
                     ui.selectable_value(&mut w.ble_channel, c, name);
                 }
                 if w.ble_channel == 0 {
-                    ui.add(egui::DragValue::new(&mut w.ble_dwell_ms).range(200..=20_000).speed(20.0).suffix(" ms")).on_hover_text("Time on each channel");
+                    ui.add(
+                        egui::DragValue::new(&mut w.ble_dwell_ms)
+                            .range(200..=20_000)
+                            .speed(20.0)
+                            .suffix(" ms"),
+                    )
+                    .on_hover_text("Time on each channel");
                 }
-                if ui.small_button("Reset").on_hover_text("Clear the tables and counters").clicked() {
+                if ui
+                    .small_button("Reset")
+                    .on_hover_text("Clear the tables and counters")
+                    .clicked()
+                {
                     reset = true;
                 }
             });
@@ -292,16 +457,30 @@ impl RfaApp {
         ui.add_space(4.0);
 
         // per channel
-        egui::Grid::new("blech").num_columns(4).spacing([14.0, 2.0]).show(ui, |ui| {
-            hdr(ui, &["Channel", "Packets", "CRC errors", "Packets/s"]);
-            for (i, c) in s.per_channel.iter().enumerate() {
-                ui.label(RichText::new(format!("{} ({} MHz)", 37 + i, crate::dsp::ble::adv_freq(37 + i as u8) / 1_000_000)).color(BLE_COL[i]));
-                ui.label(c.0.to_string());
-                ui.label(c.1.to_string());
-                ui.label(if c.2 > 0.5 { format!("{:.1}", c.0 as f64 / c.2) } else { "—".into() });
-                ui.end_row();
-            }
-        });
+        egui::Grid::new("blech")
+            .num_columns(4)
+            .spacing([14.0, 2.0])
+            .show(ui, |ui| {
+                hdr(ui, &["Channel", "Packets", "CRC errors", "Packets/s"]);
+                for (i, c) in s.per_channel.iter().enumerate() {
+                    ui.label(
+                        RichText::new(format!(
+                            "{} ({} MHz)",
+                            37 + i,
+                            crate::dsp::ble::adv_freq(37 + i as u8) / 1_000_000
+                        ))
+                        .color(BLE_COL[i]),
+                    );
+                    ui.label(c.0.to_string());
+                    ui.label(c.1.to_string());
+                    ui.label(if c.2 > 0.5 {
+                        format!("{:.1}", c.0 as f64 / c.2)
+                    } else {
+                        "—".into()
+                    });
+                    ui.end_row();
+                }
+            });
         ui.add_space(4.0);
         ui.label(RichText::new("Packets over the last 10 s").strong()).on_hover_text("One mark per packet, in the row of its channel; brighter = stronger. Regular rows of marks are devices advertising at a fixed interval.");
         ble_timeline(ui, &s);
@@ -311,47 +490,90 @@ impl RfaApp {
         if s.devices.is_empty() {
             ui.label(RichText::new("None yet.").weak());
         } else {
-            egui::Grid::new("bledev").striped(true).num_columns(8).spacing([10.0, 2.0]).show(ui, |ui| {
-                hdr(ui, &["Address", "Name", "Maker", "Signal", "Packets", "Interval", "Seen", "Kind"]);
-                for d in s.devices.iter().take(80) {
-                    let r = ui.label(mono(format!("{} {}", fmt_addr(&d.addr), if d.random { "R" } else { "P" })));
-                    r.on_hover_text(format!(
-                        "{} address\nfrequency error {:+.1} kHz{}{}",
-                        if d.random { "Random" } else { "Public" },
-                        d.cfo_khz,
-                        d.tx_power.map(|p| format!("\nTX power {p} dBm")).unwrap_or_default(),
-                        if d.services.is_empty() { String::new() } else { format!("\nservices: {}", d.services.join(", ")) }
-                    ));
-                    ui.label(d.name.clone().map(RichText::new).unwrap_or(RichText::new("—").weak()));
-                    ui.label(d.company.clone().unwrap_or_default());
-                    ui.label(format!("{:.0} dB", d.rssi_db));
-                    ui.label(d.count.to_string()).on_hover_text(format!("37: {}  38: {}  39: {}", d.per_ch[0], d.per_ch[1], d.per_ch[2]));
-                    ui.label(if d.interval_ms > 0.0 { format!("{:.0} ms", d.interval_ms) } else { "—".into() });
-                    ui.label(ago(s.now, d.last_s));
-                    ui.label(RichText::new(d.kinds.join(" ")).small());
-                    ui.end_row();
-                }
-            });
+            egui::Grid::new("bledev")
+                .striped(true)
+                .num_columns(8)
+                .spacing([10.0, 2.0])
+                .show(ui, |ui| {
+                    hdr(
+                        ui,
+                        &[
+                            "Address", "Name", "Maker", "Signal", "Packets", "Interval", "Seen",
+                            "Kind",
+                        ],
+                    );
+                    for d in s.devices.iter().take(80) {
+                        let r = ui.label(mono(format!(
+                            "{} {}",
+                            fmt_addr(&d.addr),
+                            if d.random { "R" } else { "P" }
+                        )));
+                        r.on_hover_text(format!(
+                            "{} address\nfrequency error {:+.1} kHz{}{}",
+                            if d.random { "Random" } else { "Public" },
+                            d.cfo_khz,
+                            d.tx_power
+                                .map(|p| format!("\nTX power {p} dBm"))
+                                .unwrap_or_default(),
+                            if d.services.is_empty() {
+                                String::new()
+                            } else {
+                                format!("\nservices: {}", d.services.join(", "))
+                            }
+                        ));
+                        ui.label(
+                            d.name
+                                .clone()
+                                .map(RichText::new)
+                                .unwrap_or(RichText::new("—").weak()),
+                        );
+                        ui.label(d.company.clone().unwrap_or_default());
+                        ui.label(format!("{:.0} dB", d.rssi_db));
+                        ui.label(d.count.to_string()).on_hover_text(format!(
+                            "37: {}  38: {}  39: {}",
+                            d.per_ch[0], d.per_ch[1], d.per_ch[2]
+                        ));
+                        ui.label(if d.interval_ms > 0.0 {
+                            format!("{:.0} ms", d.interval_ms)
+                        } else {
+                            "—".into()
+                        });
+                        ui.label(ago(s.now, d.last_s));
+                        ui.label(RichText::new(d.kinds.join(" ")).small());
+                        ui.end_row();
+                    }
+                });
         }
         ui.add_space(4.0);
         ui.label(RichText::new("Latest packets").strong());
-        egui::Grid::new("blepk").striped(true).num_columns(7).spacing([8.0, 1.0]).show(ui, |ui| {
-            hdr(ui, &["Time", "Ch", "Type", "Address", "Name", "Length", "Signal"]);
-            for p in s.packets.iter().take(60) {
-                ui.label(mono(format!("{:9.3}", p.t)));
-                ui.label(p.channel.to_string());
-                ui.label(if p.crc_ok { RichText::new(p.pdu) } else { RichText::new(p.pdu).color(BAD) });
-                let addr = p.addr.map(|a| fmt_addr(&a)).unwrap_or_default();
-                let r = ui.label(mono(addr));
-                if let Some(peer) = p.peer {
-                    r.on_hover_text(format!("from/to {}", fmt_addr(&peer)));
+        egui::Grid::new("blepk")
+            .striped(true)
+            .num_columns(7)
+            .spacing([8.0, 1.0])
+            .show(ui, |ui| {
+                hdr(
+                    ui,
+                    &["Time", "Ch", "Type", "Address", "Name", "Length", "Signal"],
+                );
+                for p in s.packets.iter().take(60) {
+                    ui.label(mono(format!("{:9.3}", p.t)));
+                    ui.label(p.channel.to_string());
+                    ui.label(if p.crc_ok {
+                        RichText::new(p.pdu)
+                    } else {
+                        RichText::new(p.pdu).color(BAD)
+                    });
+                    let addr = p.addr.map(|a| fmt_addr(&a)).unwrap_or_default();
+                    let r = ui.label(mono(addr));
+                    if let Some(peer) = p.peer {
+                        r.on_hover_text(format!("from/to {}", fmt_addr(&peer)));
+                    }
+                    ui.label(p.name.clone().unwrap_or_default());
+                    ui.label(format!("{} B", p.bytes));
+                    ui.label(format!("{:.0} dB", p.rssi_db));
+                    ui.end_row();
                 }
-                ui.label(p.name.clone().unwrap_or_default());
-                ui.label(format!("{} B", p.bytes));
-                ui.label(format!("{:.0} dB", p.rssi_db));
-                ui.end_row();
-            }
-        });
+            });
     }
 }
 
@@ -362,13 +584,38 @@ fn occupancy_chart(ui: &mut egui::Ui, s: &WifiStatus, current: u8) {
     let (rect, resp) = ui.allocate_exact_size(vec2(w, h), Sense::hover());
     let p = ui.painter_at(rect);
     p.rect_filled(rect, 3.0, Color32::from_gray(22));
-    let plot = egui::Rect::from_min_max(pos2(rect.left() + 34.0, rect.top() + 6.0), pos2(rect.right() - 6.0, rect.bottom() - 18.0));
-    let max = s.channels.iter().map(|c| c.busy_pct()).fold(10.0f32, f32::max).min(100.0);
-    let top = if max <= 10.0 { 10.0 } else if max <= 25.0 { 25.0 } else if max <= 50.0 { 50.0 } else { 100.0 };
+    let plot = egui::Rect::from_min_max(
+        pos2(rect.left() + 34.0, rect.top() + 6.0),
+        pos2(rect.right() - 6.0, rect.bottom() - 18.0),
+    );
+    let max = s
+        .channels
+        .iter()
+        .map(|c| c.busy_pct())
+        .fold(10.0f32, f32::max)
+        .min(100.0);
+    let top = if max <= 10.0 {
+        10.0
+    } else if max <= 25.0 {
+        25.0
+    } else if max <= 50.0 {
+        50.0
+    } else {
+        100.0
+    };
     for k in 0..=4 {
         let y = plot.bottom() - plot.height() * k as f32 / 4.0;
-        p.line_segment([pos2(plot.left(), y), pos2(plot.right(), y)], Stroke::new(1.0, GRID));
-        p.text(pos2(plot.left() - 4.0, y), egui::Align2::RIGHT_CENTER, format!("{:.0}%", top * k as f32 / 4.0), egui::FontId::proportional(10.0), Color32::GRAY);
+        p.line_segment(
+            [pos2(plot.left(), y), pos2(plot.right(), y)],
+            Stroke::new(1.0, GRID),
+        );
+        p.text(
+            pos2(plot.left() - 4.0, y),
+            egui::Align2::RIGHT_CENTER,
+            format!("{:.0}%", top * k as f32 / 4.0),
+            egui::FontId::proportional(10.0),
+            Color32::GRAY,
+        );
     }
     let nch = s.channels.len().max(1) as f32;
     let bw = plot.width() / nch;
@@ -378,13 +625,39 @@ fn occupancy_chart(ui: &mut egui::Ui, s: &WifiStatus, current: u8) {
         let x0 = plot.left() + i * bw + bw * 0.15;
         let x1 = plot.left() + (i + 1.0) * bw - bw * 0.15;
         let frac = (c.busy_pct() / top).clamp(0.0, 1.0);
-        let col = if c.seconds == 0.0 { Color32::from_gray(60) } else if c.busy_pct() > 30.0 { BAD } else if c.busy_pct() > 10.0 { WARN } else { GOOD };
-        let bar = egui::Rect::from_min_max(pos2(x0, plot.bottom() - frac * plot.height()), pos2(x1, plot.bottom()));
+        let col = if c.seconds == 0.0 {
+            Color32::from_gray(60)
+        } else if c.busy_pct() > 30.0 {
+            BAD
+        } else if c.busy_pct() > 10.0 {
+            WARN
+        } else {
+            GOOD
+        };
+        let bar = egui::Rect::from_min_max(
+            pos2(x0, plot.bottom() - frac * plot.height()),
+            pos2(x1, plot.bottom()),
+        );
         p.rect_filled(bar, 2.0, col);
         if c.channel == current {
-            p.rect_stroke(egui::Rect::from_min_max(pos2(x0 - 2.0, plot.top()), pos2(x1 + 2.0, plot.bottom())), 2.0, Stroke::new(1.0, Color32::WHITE), egui::StrokeKind::Outside);
+            p.rect_stroke(
+                egui::Rect::from_min_max(pos2(x0 - 2.0, plot.top()), pos2(x1 + 2.0, plot.bottom())),
+                2.0,
+                Stroke::new(1.0, Color32::WHITE),
+                egui::StrokeKind::Outside,
+            );
         }
-        p.text(pos2((x0 + x1) / 2.0, rect.bottom() - 9.0), egui::Align2::CENTER_CENTER, c.channel.to_string(), egui::FontId::proportional(11.0), if c.channel == current { Color32::WHITE } else { Color32::GRAY });
+        p.text(
+            pos2((x0 + x1) / 2.0, rect.bottom() - 9.0),
+            egui::Align2::CENTER_CENTER,
+            c.channel.to_string(),
+            egui::FontId::proportional(11.0),
+            if c.channel == current {
+                Color32::WHITE
+            } else {
+                Color32::GRAY
+            },
+        );
         if let Some(hp) = resp.hover_pos() {
             if hp.x >= x0 - bw * 0.15 && hp.x < x1 + bw * 0.15 {
                 hover = Some(c.clone());
@@ -420,24 +693,53 @@ fn timing_strip(ui: &mut egui::Ui, s: &WifiStatus, ms: u32) {
     let (rect, _) = ui.allocate_exact_size(vec2(w, h), Sense::hover());
     let p = ui.painter_at(rect);
     p.rect_filled(rect, 3.0, Color32::from_gray(22));
-    let plot = egui::Rect::from_min_max(pos2(rect.left() + 4.0, rect.top() + 4.0), pos2(rect.right() - 4.0, rect.bottom() - 16.0));
+    let plot = egui::Rect::from_min_max(
+        pos2(rect.left() + 4.0, rect.top() + 4.0),
+        pos2(rect.right() - 4.0, rect.bottom() - 16.0),
+    );
     let span = ms as f64 / 1000.0;
-    let t1 = s.timeline.last().map(|m| m.t + m.dur_us as f64 * 1e-6).unwrap_or(s.now);
+    let t1 = s
+        .timeline
+        .last()
+        .map(|m| m.t + m.dur_us as f64 * 1e-6)
+        .unwrap_or(s.now);
     let t0 = t1 - span;
     for k in 0..=10 {
         let x = plot.left() + plot.width() * k as f32 / 10.0;
-        p.line_segment([pos2(x, plot.top()), pos2(x, plot.bottom())], Stroke::new(1.0, GRID));
+        p.line_segment(
+            [pos2(x, plot.top()), pos2(x, plot.bottom())],
+            Stroke::new(1.0, GRID),
+        );
     }
     let noise = s.noise_db;
-    for m in s.timeline.iter().filter(|m| m.t + m.dur_us as f64 * 1e-6 >= t0) {
+    for m in s
+        .timeline
+        .iter()
+        .filter(|m| m.t + m.dur_us as f64 * 1e-6 >= t0)
+    {
         let xa = plot.left() + ((m.t - t0) / span) as f32 * plot.width();
         let xb = plot.left() + ((m.t + m.dur_us as f64 * 1e-6 - t0) / span) as f32 * plot.width();
         let frac = ((m.power_db - noise) / 40.0).clamp(0.15, 1.0);
-        let r = egui::Rect::from_min_max(pos2(xa.max(plot.left()), plot.bottom() - frac * plot.height()), pos2(xb.max(xa + 1.0).min(plot.right()), plot.bottom()));
+        let r = egui::Rect::from_min_max(
+            pos2(xa.max(plot.left()), plot.bottom() - frac * plot.height()),
+            pos2(xb.max(xa + 1.0).min(plot.right()), plot.bottom()),
+        );
         p.rect_filled(r, 0.0, KIND_COL[m.kind as usize & 3]);
     }
-    p.text(pos2(plot.left(), rect.bottom() - 7.0), egui::Align2::LEFT_CENTER, format!("−{ms} ms"), egui::FontId::proportional(10.0), Color32::GRAY);
-    p.text(pos2(plot.right(), rect.bottom() - 7.0), egui::Align2::RIGHT_CENTER, "now", egui::FontId::proportional(10.0), Color32::GRAY);
+    p.text(
+        pos2(plot.left(), rect.bottom() - 7.0),
+        egui::Align2::LEFT_CENTER,
+        format!("−{ms} ms"),
+        egui::FontId::proportional(10.0),
+        Color32::GRAY,
+    );
+    p.text(
+        pos2(plot.right(), rect.bottom() - 7.0),
+        egui::Align2::RIGHT_CENTER,
+        "now",
+        egui::FontId::proportional(10.0),
+        Color32::GRAY,
+    );
 }
 
 /// Good BLE packets over the last 10 s: one row per advertising channel.
@@ -447,17 +749,29 @@ fn ble_timeline(ui: &mut egui::Ui, s: &BleStatus) {
     let (rect, _) = ui.allocate_exact_size(vec2(w, h), Sense::hover());
     let p = ui.painter_at(rect);
     p.rect_filled(rect, 3.0, Color32::from_gray(22));
-    let plot = egui::Rect::from_min_max(pos2(rect.left() + 30.0, rect.top() + 4.0), pos2(rect.right() - 4.0, rect.bottom() - 16.0));
+    let plot = egui::Rect::from_min_max(
+        pos2(rect.left() + 30.0, rect.top() + 4.0),
+        pos2(rect.right() - 4.0, rect.bottom() - 16.0),
+    );
     let t1 = s.now;
     let span = 10.0;
     for k in 0..=10 {
         let x = plot.left() + plot.width() * k as f32 / 10.0;
-        p.line_segment([pos2(x, plot.top()), pos2(x, plot.bottom())], Stroke::new(1.0, GRID));
+        p.line_segment(
+            [pos2(x, plot.top()), pos2(x, plot.bottom())],
+            Stroke::new(1.0, GRID),
+        );
     }
     let row_h = plot.height() / 3.0;
     for i in 0..3 {
         let y = plot.top() + row_h * (i as f32 + 0.5);
-        p.text(pos2(rect.left() + 4.0, y), egui::Align2::LEFT_CENTER, format!("{}", 37 + i), egui::FontId::proportional(10.0), BLE_COL[i]);
+        p.text(
+            pos2(rect.left() + 4.0, y),
+            egui::Align2::LEFT_CENTER,
+            format!("{}", 37 + i),
+            egui::FontId::proportional(10.0),
+            BLE_COL[i],
+        );
     }
     let max = s.timeline.iter().map(|e| e.2).fold(-200.0f32, f32::max);
     for &(t, ch, rssi) in &s.timeline {
@@ -469,8 +783,23 @@ fn ble_timeline(ui: &mut egui::Ui, s: &BleStatus) {
         let y = plot.top() + row_h * (i as f32 + 0.5);
         let a = (255.0 * (1.0 - ((max - rssi) / 30.0).clamp(0.0, 0.8))) as u8;
         let c = BLE_COL[i];
-        p.line_segment([pos2(x, y - row_h * 0.35), pos2(x, y + row_h * 0.35)], Stroke::new(1.5, Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), a)));
+        p.line_segment(
+            [pos2(x, y - row_h * 0.35), pos2(x, y + row_h * 0.35)],
+            Stroke::new(1.5, Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), a)),
+        );
     }
-    p.text(pos2(plot.left(), rect.bottom() - 7.0), egui::Align2::LEFT_CENTER, "−10 s", egui::FontId::proportional(10.0), Color32::GRAY);
-    p.text(pos2(plot.right(), rect.bottom() - 7.0), egui::Align2::RIGHT_CENTER, "now", egui::FontId::proportional(10.0), Color32::GRAY);
+    p.text(
+        pos2(plot.left(), rect.bottom() - 7.0),
+        egui::Align2::LEFT_CENTER,
+        "−10 s",
+        egui::FontId::proportional(10.0),
+        Color32::GRAY,
+    );
+    p.text(
+        pos2(plot.right(), rect.bottom() - 7.0),
+        egui::Align2::RIGHT_CENTER,
+        "now",
+        egui::FontId::proportional(10.0),
+        Color32::GRAY,
+    );
 }

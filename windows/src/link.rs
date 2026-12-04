@@ -71,28 +71,30 @@ impl Link {
         let sh = shared.clone();
         std::thread::Builder::new()
             .name("adflab-link".into())
-            .spawn(move || loop {
-                let (enabled, host) = {
-                    let s = sh.lock();
-                    (s.enabled, s.host.clone())
-                };
-                if enabled && !host.trim().is_empty() {
-                    let r = fetch(&host);
-                    let mut s = sh.lock();
-                    match r {
-                        Ok(tx) => {
-                            s.status.ok = true;
-                            s.status.error.clear();
-                            s.status.tx = Some(tx);
-                            s.last_ok = Some(Instant::now());
-                        }
-                        Err(e) => {
-                            s.status.ok = false;
-                            s.status.error = e;
+            .spawn(move || {
+                loop {
+                    let (enabled, host) = {
+                        let s = sh.lock();
+                        (s.enabled, s.host.clone())
+                    };
+                    if enabled && !host.trim().is_empty() {
+                        let r = fetch(&host);
+                        let mut s = sh.lock();
+                        match r {
+                            Ok(tx) => {
+                                s.status.ok = true;
+                                s.status.error.clear();
+                                s.status.tx = Some(tx);
+                                s.last_ok = Some(Instant::now());
+                            }
+                            Err(e) => {
+                                s.status.ok = false;
+                                s.status.error = e;
+                            }
                         }
                     }
+                    std::thread::sleep(Duration::from_millis(if enabled { 1000 } else { 300 }));
                 }
-                std::thread::sleep(Duration::from_millis(if enabled { 1000 } else { 300 }));
             })
             .expect("link thread");
         Self { shared }
@@ -113,7 +115,10 @@ impl Link {
         let mut st = s.status.clone();
         st.enabled = s.enabled;
         st.host = s.host.clone();
-        st.age_s = s.last_ok.map(|t| t.elapsed().as_secs_f32()).unwrap_or(f32::INFINITY);
+        st.age_s = s
+            .last_ok
+            .map(|t| t.elapsed().as_secs_f32())
+            .unwrap_or(f32::INFINITY);
         if st.age_s > 5.0 {
             st.ok = false;
         }
@@ -122,22 +127,40 @@ impl Link {
 }
 
 fn fetch(host: &str) -> Result<TxState, String> {
-    let host = host.trim().trim_start_matches("http://").trim_end_matches('/');
+    let host = host
+        .trim()
+        .trim_start_matches("http://")
+        .trim_end_matches('/');
     let (name, port) = match host.rsplit_once(':') {
         Some((h, p)) if p.parse::<u16>().is_ok() => (h, p.parse::<u16>().unwrap()),
         _ => (host, 80),
     };
-    let addr = (name, port).to_socket_addrs().map_err(|e| format!("cannot resolve {name}: {e}"))?.next().ok_or("no address")?;
-    let mut s = TcpStream::connect_timeout(&addr, Duration::from_millis(1500)).map_err(|e| format!("cannot connect: {e}"))?;
+    let addr = (name, port)
+        .to_socket_addrs()
+        .map_err(|e| format!("cannot resolve {name}: {e}"))?
+        .next()
+        .ok_or("no address")?;
+    let mut s = TcpStream::connect_timeout(&addr, Duration::from_millis(1500))
+        .map_err(|e| format!("cannot connect: {e}"))?;
     s.set_read_timeout(Some(Duration::from_millis(2000))).ok();
     s.set_write_timeout(Some(Duration::from_millis(1000))).ok();
-    write!(s, "GET /api/rf HTTP/1.0\r\nHost: {name}\r\nConnection: close\r\n\r\n").map_err(|e| e.to_string())?;
+    write!(
+        s,
+        "GET /api/rf HTTP/1.0\r\nHost: {name}\r\nConnection: close\r\n\r\n"
+    )
+    .map_err(|e| e.to_string())?;
     let mut buf = Vec::new();
     s.read_to_end(&mut buf).map_err(|e| format!("read: {e}"))?;
     let text = String::from_utf8_lossy(&buf);
-    let body = text.split_once("\r\n\r\n").map(|(_, b)| b).ok_or("bad HTTP reply")?;
+    let body = text
+        .split_once("\r\n\r\n")
+        .map(|(_, b)| b)
+        .ok_or("bad HTTP reply")?;
     if !text.starts_with("HTTP/1.1 200") && !text.starts_with("HTTP/1.0 200") {
-        return Err(format!("HTTP error ({}); update ADF Lab firmware for /api/rf", text.lines().next().unwrap_or("")));
+        return Err(format!(
+            "HTTP error ({}); update ADF Lab firmware for /api/rf",
+            text.lines().next().unwrap_or("")
+        ));
     }
     parse(body)
 }
@@ -167,7 +190,10 @@ pub fn parse(body: &str) -> Result<TxState, String> {
         locked: st["locked"].as_bool().unwrap_or(false),
         rf_live: st["rfLive"].as_bool().unwrap_or(false),
         rf_on: rf["rfOn"].as_bool().unwrap_or(false),
-        hops: v["state"]["hops"].as_array().map(|a| a.iter().filter_map(|x| x.as_f64()).collect()).unwrap_or_default(),
+        hops: v["state"]["hops"]
+            .as_array()
+            .map(|a| a.iter().filter_map(|x| x.as_f64()).collect())
+            .unwrap_or_default(),
         int_n: i(&pll["int"]),
         frac: i(&pll["frac"]),
         modulus: i(&pll["mod"]),

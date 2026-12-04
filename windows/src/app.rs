@@ -129,6 +129,10 @@ pub struct RfaApp {
     /// WIFI / BT snapshots from the engine
     pub wifi: Option<crate::wireless::WifiStatus>,
     pub ble: Option<crate::wireless::BleStatus>,
+    /// SA mode: analyser state from the engine and the latest zero-span trace (calibrated)
+    pub sa_info: Option<crate::sa::SaInfo>,
+    pub sa_time: Option<crate::sa::TimeTrace>,
+    last_sa: Option<crate::sa::SaParams>,
     last_wireless: Option<crate::wireless::WirelessParams>,
     pub start_time: std::time::Instant,
     pub toast: Option<(String, f64)>,
@@ -171,14 +175,22 @@ pub fn icon() -> egui::IconData {
             let i = (y * n + x) * 4;
             let fx = (x as f32 - 32.0) / 10.0;
             let curve = 52.0 - 38.0 * (-fx * fx).exp() - 4.0 * ((x as f32) * 0.7).sin().abs();
-            let (r, g, b) = if (y as f32) > curve { (40, 170, 240) } else { (14, 22, 40) };
+            let (r, g, b) = if (y as f32) > curve {
+                (40, 170, 240)
+            } else {
+                (14, 22, 40)
+            };
             rgba[i] = r;
             rgba[i + 1] = g;
             rgba[i + 2] = b;
             rgba[i + 3] = 255;
         }
     }
-    egui::IconData { rgba, width: n as u32, height: n as u32 }
+    egui::IconData {
+        rgba,
+        width: n as u32,
+        height: n as u32,
+    }
 }
 
 impl RfaApp {
@@ -253,7 +265,10 @@ impl RfaApp {
             show_about: false,
             show_help: false,
             scan: None,
-            scan_state: DabScanState { found: s.dab_ensembles.clone(), ..Default::default() },
+            scan_state: DabScanState {
+                found: s.dab_ensembles.clone(),
+                ..Default::default()
+            },
             slide_tex: None,
             rtl_devices: crate::source::rtlsdr::list_devices(),
             audio_devices: crate::audio::output_device_names(),
@@ -261,6 +276,9 @@ impl RfaApp {
             before_wireless: None,
             wifi: None,
             ble: None,
+            sa_info: None,
+            sa_time: None,
+            last_sa: None,
             last_wireless: None,
             start_time: std::time::Instant::now(),
             toast: None,
@@ -285,7 +303,8 @@ impl RfaApp {
             next_default_check: 5.0,
             s,
         };
-        app.engine.send(Cmd::DabRemembered(app.s.dab_last_service.clone()));
+        app.engine
+            .send(Cmd::DabRemembered(app.s.dab_last_service.clone()));
         let start = app.apply_args();
         app.sync_engine(true);
         if start {
@@ -313,7 +332,11 @@ impl RfaApp {
                 }
                 "--mode" => {
                     if let Some(m) = next {
-                        if let Some(mode) = Mode::ALL.iter().copied().find(|x| x.name().trim_end_matches('+').eq_ignore_ascii_case(m.trim_end_matches('+'))) {
+                        if let Some(mode) = Mode::ALL.iter().copied().find(|x| {
+                            x.name()
+                                .trim_end_matches('+')
+                                .eq_ignore_ascii_case(m.trim_end_matches('+'))
+                        }) {
                             self.s.mode = mode;
                         }
                         i += 1;
@@ -381,9 +404,15 @@ impl RfaApp {
     /// Rebuilds the audio stream after the device changed or went away (WASAPI invalidates it),
     /// retrying every 2 s while it fails.
     fn check_audio(&mut self) {
-        let mut failed = self.audio.stream_failed.load(std::sync::atomic::Ordering::Relaxed);
+        let mut failed = self
+            .audio
+            .stream_failed
+            .load(std::sync::atomic::Ordering::Relaxed);
         // a stream that silently stopped calling back (seen after sleep/wake) counts as failed
-        let n = self.audio.callbacks.load(std::sync::atomic::Ordering::Relaxed);
+        let n = self
+            .audio
+            .callbacks
+            .load(std::sync::atomic::Ordering::Relaxed);
         let now = self.now();
         if n != self.audio_watch.0 || self.audio_out.is_none() {
             self.audio_watch = (n, now);
@@ -396,7 +425,9 @@ impl RfaApp {
         // (e.g. after wake the monitor's HDMI audio returns a few seconds after the fallback).
         if self.s.audio_device.is_empty() && now >= self.next_default_check {
             self.next_default_check = now + 3.0;
-            if let (Some(def), Some(out)) = (crate::audio::default_device_name(), self.audio_out.as_ref()) {
+            if let (Some(def), Some(out)) =
+                (crate::audio::default_device_name(), self.audio_out.as_ref())
+            {
                 if def != out.device_name {
                     crate::log_line(&format!("default output changed to {def}, reopening"));
                     failed = true;
@@ -410,7 +441,9 @@ impl RfaApp {
             self.reopen_audio();
             match &self.audio_error {
                 None => crate::log_line("audio output reopened"),
-                Some(e) if !missing || failed => crate::log_line(&format!("audio reopen failed: {e}")),
+                Some(e) if !missing || failed => {
+                    crate::log_line(&format!("audio reopen failed: {e}"))
+                }
                 _ => {}
             }
         }
@@ -423,14 +456,18 @@ impl RfaApp {
             return;
         }
         self.next_settings_check = self.now() + 2.0;
-        let Ok(js) = serde_json::to_string_pretty(&self.s) else { return };
+        let Ok(js) = serde_json::to_string_pretty(&self.s) else {
+            return;
+        };
         if js == self.saved_settings {
             return;
         }
         // write to a temp file and rename: a crash mid-write can't leave a truncated file
         if let Some(dir) = crate::config_dir() {
             let tmp = dir.join("settings.json.tmp");
-            if std::fs::write(&tmp, &js).is_ok() && std::fs::rename(&tmp, dir.join("settings.json")).is_ok() {
+            if std::fs::write(&tmp, &js).is_ok()
+                && std::fs::rename(&tmp, dir.join("settings.json")).is_ok()
+            {
                 self.saved_settings = js;
             }
         }
@@ -445,9 +482,12 @@ impl RfaApp {
     /// The channel frequency the demodulator uses.
     pub fn channel_freq(&self) -> u64 {
         match self.s.mode {
-            Mode::Dab => model::channel_by_name(&self.s.dab_channel).map(|c| c.freq).unwrap_or(227_360_000),
+            Mode::Dab => model::channel_by_name(&self.s.dab_channel)
+                .map(|c| c.freq)
+                .unwrap_or(227_360_000),
             Mode::Wifi => crate::dsp::wifi::channel_freq(self.wifi_channel_now()),
             Mode::Bt => crate::dsp::ble::adv_freq(self.ble_channel_now()),
+            Mode::Sa => self.s.sa.center,
             _ => self.s.channel_freq,
         }
     }
@@ -472,7 +512,11 @@ impl RfaApp {
         let w = &self.s.wireless;
         crate::wireless::WirelessParams {
             mode: self.s.mode,
-            wifi_channel: if w.wifi_band5 { w.wifi_channel5 } else { w.wifi_channel.clamp(1, 13) },
+            wifi_channel: if w.wifi_band5 {
+                w.wifi_channel5
+            } else {
+                w.wifi_channel.clamp(1, 13)
+            },
             wifi_band5: w.wifi_band5,
             wifi_scan: w.wifi_scan,
             wifi_dwell_ms: w.wifi_dwell_ms.clamp(100, 5000),
@@ -498,7 +542,14 @@ impl RfaApp {
     /// Sends the engine whatever changed in the settings since the last call (or everything
     /// with `force`). Called at the end of every frame.
     fn sync_engine(&mut self, force: bool) {
-        let dp = (self.s.mode, self.s.width(self.s.mode), self.channel_freq(), self.s.wfm_stereo, self.s.deemphasis_us as u32, self.s.rds_enabled);
+        let dp = (
+            self.s.mode,
+            self.s.width(self.s.mode),
+            self.channel_freq(),
+            self.s.wfm_stereo,
+            self.s.deemphasis_us as u32,
+            self.s.rds_enabled,
+        );
         if force || self.last_demod != Some(dp) {
             self.engine.send(Cmd::Demod(DemodParams {
                 mode: dp.0,
@@ -513,12 +564,19 @@ impl RfaApp {
         let d = &self.s.display;
         let disp = (d.fft_size, d.averaging, d.frame_rate);
         if force || disp != self.last_disp {
-            self.engine.send(Cmd::Display { fft_size: disp.0, averaging: disp.1, frame_rate: disp.2 });
+            self.engine.send(Cmd::Display {
+                fft_size: disp.0,
+                averaging: disp.1,
+                frame_rate: disp.2,
+            });
             self.last_disp = disp;
         }
         let sq = (self.s.squelch_enabled, (self.s.squelch_db * 10.0) as i32);
         if force || sq != self.last_sq {
-            self.engine.send(Cmd::Squelch { enabled: self.s.squelch_enabled, db: self.s.squelch_db });
+            self.engine.send(Cmd::Squelch {
+                enabled: self.s.squelch_enabled,
+                db: self.s.squelch_db,
+            });
             self.last_sq = sq;
         }
         if self.running && self.last_src.as_ref() != Some(&self.s.source) {
@@ -531,10 +589,31 @@ impl RfaApp {
             self.last_mpx_view = mpx_view;
         }
         let l = &self.s.lab;
-        let lp = crate::dsp::lab::LabParams { modulation: l.modulation, baud: l.baud, baud_auto: l.baud_auto, window_s: l.window_s, trigger: l.trigger, width: self.s.width(Mode::Lab) };
+        let lp = crate::dsp::lab::LabParams {
+            modulation: l.modulation,
+            baud: l.baud,
+            baud_auto: l.baud_auto,
+            window_s: l.window_s,
+            trigger: l.trigger,
+            width: self.s.width(Mode::Lab),
+        };
         if force || self.last_lab.as_ref() != Some(&lp) {
             self.engine.send(Cmd::Lab(lp.clone()));
             self.last_lab = Some(lp);
+        }
+        if self.s.mode == Mode::Sa {
+            let sp = self.sa_params();
+            if force || self.last_sa.as_ref() != Some(&sp) {
+                self.engine.send(Cmd::Analyzer(sp.clone()));
+                self.last_sa = Some(sp);
+            }
+            self.view.set_trace_modes(self.s.sa.traces);
+        } else {
+            self.view.set_trace_modes([
+                crate::settings::TraceMode::Clear,
+                crate::settings::TraceMode::Off,
+                crate::settings::TraceMode::Off,
+            ]);
         }
         if matches!(self.s.mode, Mode::Wifi | Mode::Bt) {
             let wp = self.wireless_params();
@@ -598,7 +677,11 @@ impl RfaApp {
     }
 
     pub fn toggle_run(&mut self) {
-        if self.running { self.stop() } else { self.start() }
+        if self.running {
+            self.stop()
+        } else {
+            self.start()
+        }
     }
 
     /// Copies the engine's shared status into the app (lock held only for the copy), then
@@ -630,13 +713,22 @@ impl RfaApp {
                 crate::log_line(&format!("source error: {e}"));
             }
             // a live SDR that stops by itself (USB reset on sleep/wake, brief unplug): keep retrying
-            if (was_running || self.reconnect_at.is_some()) && self.s.source.kind != SourceKind::File {
+            if (was_running || self.reconnect_at.is_some())
+                && self.s.source.kind != SourceKind::File
+            {
                 self.reconnect_tries += 1;
                 let delay = if self.reconnect_tries <= 5 { 2.0 } else { 5.0 };
                 self.reconnect_at = Some(self.start_time.elapsed().as_secs_f64() + delay);
             }
-        } else if st.running && self.reconnect_at.is_none() && self.reconnect_tries > 0 && !frames.is_empty() {
-            crate::log_line(&format!("source running again after {} attempt(s)", self.reconnect_tries));
+        } else if st.running
+            && self.reconnect_at.is_none()
+            && self.reconnect_tries > 0
+            && !frames.is_empty()
+        {
+            crate::log_line(&format!(
+                "source running again after {} attempt(s)",
+                self.reconnect_tries
+            ));
             self.reconnect_tries = 0;
         }
         if st.error != self.error && st.error.is_some() {
@@ -654,7 +746,14 @@ impl RfaApp {
         self.recording = st.recording.clone();
         if let Some(fin) = st.recording_finished.take() {
             self.last_recording = Some(fin.clone());
-            self.toast = Some((format!("Recording saved: {} ({:.1} MB)", fin.path, fin.bytes as f64 / 1e6), self.start_time.elapsed().as_secs_f64() + 6.0));
+            self.toast = Some((
+                format!(
+                    "Recording saved: {} ({:.1} MB)",
+                    fin.path,
+                    fin.bytes as f64 / 1e6
+                ),
+                self.start_time.elapsed().as_secs_f64() + 6.0,
+            ));
         }
         self.fm = st.fm.clone();
         self.rds = st.rds.clone();
@@ -674,6 +773,17 @@ impl RfaApp {
         match (&st.ble, &self.ble) {
             (Some(n), Some(o)) if n.serial == o.serial => {}
             _ => self.ble = st.ble.clone(),
+        }
+        self.sa_info = st.sa_info.clone();
+        let cal = self.sa_cal();
+        match (&st.sa_time, &self.sa_time) {
+            (Some(n), Some(o)) if n.serial == o.serial => {}
+            (Some(n), _) => {
+                let mut t = n.clone();
+                t.db.iter_mut().for_each(|v| *v += cal);
+                self.sa_time = Some(t);
+            }
+            (None, _) => self.sa_time = None,
         }
         self.dab_error = st.dab_error.clone();
         self.overflows = st.overflow_blocks;
@@ -697,7 +807,8 @@ impl RfaApp {
                     // max hold over ~1 s, restarted every second (and when the frame size changes)
                     if self.meas_hold_buf.len() != f.db.len() || now - self.meas_hold_t > 1.0 {
                         if self.meas_hold_buf.len() == f.db.len() {
-                            self.meas = crate::measure::analyse(&self.meas_hold_buf, f.center, f.rate, dc);
+                            self.meas =
+                                crate::measure::analyse(&self.meas_hold_buf, f.center, f.rate, dc);
                         }
                         self.meas_hold_buf = f.db.clone();
                         self.meas_hold_t = now;
@@ -710,7 +821,8 @@ impl RfaApp {
                         }
                     }
                     if !self.meas.valid {
-                        self.meas = crate::measure::analyse(&self.meas_hold_buf, f.center, f.rate, dc);
+                        self.meas =
+                            crate::measure::analyse(&self.meas_hold_buf, f.center, f.rate, dc);
                     }
                 } else {
                     self.meas = crate::measure::analyse(&f.db, f.center, f.rate, dc);
@@ -718,8 +830,22 @@ impl RfaApp {
             }
         }
         let d = &self.s.display;
-        for f in frames {
-            self.view.push_frame(ctx, &f.db, f.center, f.rate, d.db_min, d.db_max, d.colormap);
+        if self.s.mode == Mode::Sa {
+            // analyser frames: calibrated, coloured on the SA amplitude scale
+            let (lo, hi) = (self.s.sa.ref_db - 10.0 * self.s.sa.db_div, self.s.sa.ref_db);
+            for mut f in frames {
+                if cal != 0.0 {
+                    f.db.iter_mut().for_each(|v| *v += cal);
+                }
+                self.view
+                    .push_frame(ctx, &f.db, f.center, f.rate, lo, hi, d.colormap, f.complete);
+            }
+        } else {
+            for f in frames {
+                self.view.push_frame(
+                    ctx, &f.db, f.center, f.rate, d.db_min, d.db_max, d.colormap, f.complete,
+                );
+            }
         }
     }
 
@@ -731,8 +857,13 @@ impl RfaApp {
             Mode::Dab => return,
             Mode::Wifi => {
                 // nearest Wi-Fi channel, in whichever band it falls
-                use crate::dsp::wifi::{channel_freq, CHANNELS_24, CHANNELS_5};
-                let ch = CHANNELS_24.iter().chain(CHANNELS_5.iter()).copied().min_by_key(|&c| channel_freq(c).abs_diff(f)).unwrap_or(6);
+                use crate::dsp::wifi::{CHANNELS_5, CHANNELS_24, channel_freq};
+                let ch = CHANNELS_24
+                    .iter()
+                    .chain(CHANNELS_5.iter())
+                    .copied()
+                    .min_by_key(|&c| channel_freq(c).abs_diff(f))
+                    .unwrap_or(6);
                 let w = &mut self.s.wireless;
                 w.wifi_band5 = ch > 14;
                 if w.wifi_band5 {
@@ -744,8 +875,15 @@ impl RfaApp {
                 return;
             }
             Mode::Bt => {
-                let ch = [37u8, 38, 39].into_iter().min_by_key(|&c| crate::dsp::ble::adv_freq(c).abs_diff(f)).unwrap_or(37);
+                let ch = [37u8, 38, 39]
+                    .into_iter()
+                    .min_by_key(|&c| crate::dsp::ble::adv_freq(c).abs_diff(f))
+                    .unwrap_or(37);
                 self.s.wireless.ble_channel = ch;
+                return;
+            }
+            Mode::Sa => {
+                self.s.sa.center = f;
                 return;
             }
             _ => {}
@@ -761,7 +899,9 @@ impl RfaApp {
     }
 
     pub fn ensure_channel_in_band(&mut self) {
-        if self.s.source.kind == SourceKind::File || matches!(self.s.mode, Mode::Off | Mode::Wifi | Mode::Bt) {
+        if self.s.source.kind == SourceKind::File
+            || matches!(self.s.mode, Mode::Off | Mode::Sa | Mode::Wifi | Mode::Bt)
+        {
             return;
         }
         let rate = self.s.source.sample_rate as f64;
@@ -781,7 +921,11 @@ impl RfaApp {
             Mode::Wifi => {
                 let w = &mut self.s.wireless;
                 let list = crate::dsp::wifi::band_channels(w.wifi_band5);
-                let cur = if w.wifi_band5 { w.wifi_channel5 } else { w.wifi_channel };
+                let cur = if w.wifi_band5 {
+                    w.wifi_channel5
+                } else {
+                    w.wifi_channel
+                };
                 let i = list.iter().position(|&c| c == cur).unwrap_or(0) as i32;
                 let c = list[(i + n).clamp(0, list.len() as i32 - 1) as usize];
                 if w.wifi_band5 {
@@ -794,8 +938,21 @@ impl RfaApp {
             }
             Mode::Bt => {
                 let w = &mut self.s.wireless;
-                let i = [37u8, 38, 39].iter().position(|&c| c == w.ble_channel).unwrap_or(0) as i32;
+                let i = [37u8, 38, 39]
+                    .iter()
+                    .position(|&c| c == w.ble_channel)
+                    .unwrap_or(0) as i32;
                 w.ble_channel = [37u8, 38, 39][(i + n).rem_euclid(3) as usize];
+                return;
+            }
+            Mode::Sa => {
+                // a tenth of the span per notch (or the tuning step in zero span)
+                let st = if self.s.sa.span > 0 {
+                    (self.s.sa.span / 10).max(1) as i64
+                } else {
+                    self.s.step(Mode::Sa) as i64
+                };
+                self.s.sa.center = (self.s.sa.center as i64 + n as i64 * st).max(0) as u64;
                 return;
             }
             _ => {}
@@ -803,7 +960,10 @@ impl RfaApp {
         if self.s.mode == Mode::Dab {
             // channel by channel through Band III
             let list = &model::BAND_III;
-            let i = list.iter().position(|c| c.name == self.s.dab_channel).unwrap_or(0) as i32;
+            let i = list
+                .iter()
+                .position(|c| c.name == self.s.dab_channel)
+                .unwrap_or(0) as i32;
             let j = (i + n).clamp(0, list.len() as i32 - 1) as usize;
             self.set_dab_channel(list[j].name.to_string());
             return;
@@ -818,6 +978,42 @@ impl RfaApp {
         if m == self.s.mode {
             return;
         }
+        let was_sa = self.s.mode == Mode::Sa;
+        let old_low = self.s.source.low_latency;
+        if m == Mode::Sa {
+            // start the analyser on what was being looked at
+            let f = self.channel_freq();
+            if f > 0 {
+                self.s.sa.center = f;
+            }
+            if self.s.sa.span == 0 && self.s.sa.center == 0 {
+                self.s.sa.span = 1_000_000;
+            }
+            self.s.source.low_latency = true;
+            self.sa_info = None;
+            self.sa_time = None;
+            self.last_sa = None;
+            self.view.clear_traces();
+        } else if was_sa {
+            // leave the source and the channel where the analyser was looking
+            self.s.channel_freq = self.s.sa.center;
+            if self.s.source.kind != SourceKind::File {
+                self.s.source.frequency = self.s.sa.center;
+            }
+            self.s.source.low_latency = false;
+            self.last_src = None;
+        }
+        self.set_mode_inner(m);
+        // the RTL-SDR's USB transfer size is fixed while streaming: restart for the new one
+        if self.running
+            && self.s.source.low_latency != old_low
+            && self.s.source.kind == SourceKind::RtlSdr
+        {
+            self.start();
+        }
+    }
+
+    fn set_mode_inner(&mut self, m: Mode) {
         let was_dab = self.s.mode == Mode::Dab;
         let was_wireless = matches!(self.s.mode, Mode::Wifi | Mode::Bt);
         self.s.mode = m;
@@ -838,7 +1034,9 @@ impl RfaApp {
             if let Some((r, f)) = self.before_wireless.take() {
                 self.s.source.sample_rate = r;
                 self.s.source.frequency = f;
-            } else if self.s.source.kind != SourceKind::File && self.s.source.sample_rate == crate::wireless::RATE {
+            } else if self.s.source.kind != SourceKind::File
+                && self.s.source.sample_rate == crate::wireless::RATE
+            {
                 // started in WIFI/BT (nothing saved to go back to): 20 Msps would overload the
                 // other modes
                 self.s.source.sample_rate = 2_048_000;
@@ -898,10 +1096,21 @@ impl RfaApp {
             self.s.source.rtl_agc
         ));
         let channels = model::scan_list();
-        self.scan_state = DabScanState { running: true, count: channels.len(), ..Default::default() };
+        self.scan_state = DabScanState {
+            running: true,
+            count: channels.len(),
+            ..Default::default()
+        };
         let first = channels[0].name.to_string();
         let retune = self.needs_retune(channels[0].freq);
-        self.scan = Some(Scan { channels, index: 0, phase: ScanPhase::Tuning, t0: self.now(), previous_channel: self.s.dab_channel.clone(), retune });
+        self.scan = Some(Scan {
+            channels,
+            index: 0,
+            phase: ScanPhase::Tuning,
+            t0: self.now(),
+            previous_channel: self.s.dab_channel.clone(),
+            retune,
+        });
         self.set_dab_channel(first);
     }
 
@@ -939,7 +1148,9 @@ impl RfaApp {
     /// Advances the DAB scan (once per frame). Reads the latest DAB state snapshot, moves
     /// through the phases with timeouts, logs a line per channel and saves found ensembles.
     fn scan_step(&mut self) {
-        let Some(scan) = self.scan.as_mut() else { return };
+        let Some(scan) = self.scan.as_mut() else {
+            return;
+        };
         let now = self.start_time.elapsed().as_secs_f64();
         let ch = scan.channels[scan.index];
         let el = now - scan.t0;
@@ -972,13 +1183,20 @@ impl RfaApp {
                     scan.phase = ScanPhase::Collect;
                     scan.t0 = now;
                 } else if el > 10.0 {
-                    note = Some(format!("{}: DAB signal but no ensemble info (SNR {} dB, FIC {}%)", ch.name, st.snr, st.quality.fic));
+                    note = Some(format!(
+                        "{}: DAB signal but no ensemble info (SNR {} dB, FIC {}%)",
+                        ch.name, st.snr, st.quality.fic
+                    ));
                     next = true;
                 }
             }
             ScanPhase::Collect => {
                 if el > 2.5 {
-                    let label = if st.ensemble_label.is_empty() { "(unnamed)".to_string() } else { st.ensemble_label.clone() };
+                    let label = if st.ensemble_label.is_empty() {
+                        "(unnamed)".to_string()
+                    } else {
+                        st.ensemble_label.clone()
+                    };
                     self.scan_state.found.push(SavedEnsemble {
                         channel: ch.name.to_string(),
                         frequency: ch.freq,
@@ -986,7 +1204,13 @@ impl RfaApp {
                         ensemble_id: st.ensemble_id,
                         services: st.services.iter().map(|s| s.label.clone()).collect(),
                     });
-                    note = Some(format!("{}: {}, {} services (SNR {} dB)", ch.name, label, st.services.len(), st.snr));
+                    note = Some(format!(
+                        "{}: {}, {} services (SNR {} dB)",
+                        ch.name,
+                        label,
+                        st.services.len(),
+                        st.snr
+                    ));
                     next = true;
                 }
             }
@@ -1096,7 +1320,11 @@ impl RfaApp {
             self.applied_scale = self.s.display.ui_scale;
         }
         if self.applied_dark != Some(self.s.display.dark) {
-            ctx.set_theme(if self.s.display.dark { egui::Theme::Dark } else { egui::Theme::Light });
+            ctx.set_theme(if self.s.display.dark {
+                egui::Theme::Dark
+            } else {
+                egui::Theme::Light
+            });
             self.applied_dark = Some(self.s.display.dark);
         }
     }
@@ -1229,7 +1457,7 @@ impl RfaApp {
             ui.separator();
             // level meter
             ui.vertical(|ui| {
-                let lvl = if self.s.mode == Mode::Off { self.input_db } else { self.channel_db };
+                let lvl = if matches!(self.s.mode, Mode::Off | Mode::Sa) { self.input_db } else { self.channel_db };
                 let frac = ((lvl + 100.0) / 80.0).clamp(0.0, 1.0);
                 let col = if self.s.squelch_enabled && !self.squelch_open { Color32::from_rgb(120, 120, 120) } else { Color32::from_rgb(60, 180, 90) };
                 ui.add(egui::ProgressBar::new(frac).desired_width(96.0).fill(col).text(format!("{lvl:.1} dB")));
@@ -1288,7 +1516,10 @@ impl RfaApp {
                 ui.separator();
                 ui.label(format!("CPU {:.0}%", self.load * 100.0));
                 if self.overflows > 0 {
-                    ui.label(RichText::new(format!("{} overflows", self.overflows)).color(Color32::from_rgb(230, 160, 60)));
+                    ui.label(
+                        RichText::new(format!("{} overflows", self.overflows))
+                            .color(Color32::from_rgb(230, 160, 60)),
+                    );
                 }
             } else {
                 ui.label("Stopped");
@@ -1299,7 +1530,9 @@ impl RfaApp {
                     ui.label(format!("Audio: {} ({} Hz)", a.device_name, a.device_rate));
                 }
                 (None, Some(e)) => {
-                    ui.label(RichText::new(format!("Audio: {e}")).color(Color32::from_rgb(230, 90, 80)));
+                    ui.label(
+                        RichText::new(format!("Audio: {e}")).color(Color32::from_rgb(230, 90, 80)),
+                    );
                 }
                 _ => {}
             }
@@ -1316,13 +1549,22 @@ impl RfaApp {
 
     fn spectrum_area(&mut self, ui: &mut egui::Ui) {
         let dab_label = if self.s.mode == Mode::Dab {
-            self.dab.as_ref().map(|d| format!("{} {}", self.s.dab_channel, d.ensemble_label)).or(Some(self.s.dab_channel.clone()))
+            self.dab
+                .as_ref()
+                .map(|d| format!("{} {}", self.s.dab_channel, d.ensemble_label))
+                .or(Some(self.s.dab_channel.clone()))
         } else {
             None
         };
+        let sa = (self.s.mode == Mode::Sa).then(|| self.sa_view());
+        let (db_min, db_max) = if self.s.mode == Mode::Sa {
+            (self.s.sa.ref_db - 10.0 * self.s.sa.db_div, self.s.sa.ref_db)
+        } else {
+            (self.s.display.db_min, self.s.display.db_max)
+        };
         let p = ViewParams {
-            db_min: self.s.display.db_min,
-            db_max: self.s.display.db_max,
+            db_min,
+            db_max,
             channel: self.channel_freq(),
             mode: self.s.mode,
             width: self.s.width(self.s.mode),
@@ -1332,13 +1574,16 @@ impl RfaApp {
             split: self.s.display.split,
             squelch_db: None,
             dab_label,
+            sa,
         };
         for a in self.view.show(ui, &p) {
             match a {
                 Action::SetChannel(f) => self.set_channel(f),
                 Action::StepChannel(n) => self.step_channel(n),
                 Action::TuneSource(df) => {
-                    if self.s.source.kind != SourceKind::File && self.s.mode != Mode::Dab {
+                    if self.s.source.kind != SourceKind::File
+                        && !matches!(self.s.mode, Mode::Dab | Mode::Sa)
+                    {
                         let nf = (self.s.source.frequency as f64 + df).max(0.0);
                         self.s.source.frequency = nf as u64;
                         if self.s.mode == Mode::Off {
@@ -1347,8 +1592,25 @@ impl RfaApp {
                     }
                 }
                 Action::SetDbRange(lo, hi) => {
-                    self.s.display.db_min = lo.clamp(-200.0, 50.0);
-                    self.s.display.db_max = hi.clamp(lo + 5.0, 60.0);
+                    if self.s.mode == Mode::Sa {
+                        self.s.sa.ref_db = hi.clamp(-200.0, 60.0);
+                        self.s.sa.db_div = ((hi - lo) / 10.0).clamp(0.5, 30.0);
+                    } else {
+                        self.s.display.db_min = lo.clamp(-200.0, 50.0);
+                        self.s.display.db_max = hi.clamp(lo + 5.0, 60.0);
+                    }
+                }
+                Action::SaCenter(f) => self.s.sa.center = f.round().max(0.0) as u64,
+                Action::SaSpan(c, sp) => {
+                    self.s.sa.center = c.round().max(0.0) as u64;
+                    self.s.sa.span = sp.round().max(100.0) as u64;
+                }
+                Action::Marker(k, f) => {
+                    let m = &mut self.s.sa.markers[k.min(3)];
+                    m.on = true;
+                    m.track = false;
+                    m.freq = f;
+                    self.s.sa.active_marker = k.min(3);
                 }
             }
         }
@@ -1356,7 +1618,50 @@ impl RfaApp {
 
     /// Sets the dB range from the latest spectrum: 20th percentile (noise) − 10 dB to the
     /// 99.9th percentile (peaks, ignoring a few outlier bins) + 10 dB.
+    /// What the spectrum view draws for SA mode.
+    fn sa_view(&mut self) -> crate::ui::spectrum::SaView {
+        self.sa_update();
+        let c = &self.s.sa;
+        let markers = (0..4)
+            .filter(|&k| c.markers[k].on)
+            .map(|k| (k, c.markers[k].freq, k == c.active_marker))
+            .collect();
+        let mut bands = Vec::new();
+        if let Some((_, _, b)) = self.sa_channel_power() {
+            for (i, (a, z)) in b.into_iter().enumerate() {
+                let col = if i == 0 {
+                    Color32::from_rgba_unmultiplied(90, 200, 120, 40)
+                } else {
+                    Color32::from_rgba_unmultiplied(230, 180, 70, 30)
+                };
+                bands.push((a, z, col));
+            }
+        }
+        let c = &self.s.sa;
+        crate::ui::spectrum::SaView {
+            detector: c.detector,
+            markers,
+            active_marker: c.active_marker,
+            limit: c.limit_on.then_some(c.limit_db),
+            db_div: c.db_div,
+            unit: self.sa_unit(),
+            bands,
+            zero_span: if c.span == 0 {
+                self.sa_time.clone()
+            } else {
+                None
+            },
+            zs_trigger: (c.span == 0 && c.zs_trigger).then_some(c.zs_trig_db),
+            center: c.center as f64,
+            span: c.span as f64,
+        }
+    }
+
     pub fn autoscale(&mut self) {
+        if self.s.mode == Mode::Sa {
+            self.sa_autoscale();
+            return;
+        }
         if self.view.latest.is_empty() {
             return;
         }
@@ -1370,7 +1675,10 @@ impl RfaApp {
 }
 
 pub fn dirs_home() -> std::path::PathBuf {
-    std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")).map(std::path::PathBuf::from).unwrap_or_else(|| ".".into())
+    std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| ".".into())
 }
 
 pub fn fmt_hz(f: f64) -> String {
@@ -1378,7 +1686,11 @@ pub fn fmt_hz(f: f64) -> String {
         format!("{:.3} MHz", f / 1e6)
     } else if f >= 1e3 {
         let k = f / 1e3;
-        if (k - k.round()).abs() < 1e-6 { format!("{k:.0} kHz") } else { format!("{k} kHz") }
+        if (k - k.round()).abs() < 1e-6 {
+            format!("{k:.0} kHz")
+        } else {
+            format!("{k} kHz")
+        }
     } else {
         format!("{f:.0} Hz")
     }
@@ -1394,9 +1706,15 @@ impl eframe::App for RfaApp {
         if let Some(t) = self.reconnect_at {
             if self.now() >= t {
                 self.reconnect_at = None;
-                crate::log_line(&format!("reconnecting to the source (attempt {})", self.reconnect_tries));
+                crate::log_line(&format!(
+                    "reconnecting to the source (attempt {})",
+                    self.reconnect_tries
+                ));
                 self.start();
-                self.toast(format!("The SDR stopped; reconnecting (attempt {})…", self.reconnect_tries));
+                self.toast(format!(
+                    "The SDR stopped; reconnecting (attempt {})…",
+                    self.reconnect_tries
+                ));
             } else {
                 ctx.request_repaint_after(std::time::Duration::from_millis(250));
             }
@@ -1425,22 +1743,47 @@ impl eframe::App for RfaApp {
         if r.width() < 200.0 || r.height() < 150.0 {
             return;
         }
-        egui::Panel::top("top").frame(egui::Frame::side_top_panel(ui.style()).inner_margin(egui::Margin::symmetric(10, 8))).show(ui, |ui| self.top_bar(ui));
+        egui::Panel::top("top")
+            .frame(
+                egui::Frame::side_top_panel(ui.style())
+                    .inner_margin(egui::Margin::symmetric(10, 8)),
+            )
+            .show(ui, |ui| self.top_bar(ui));
         egui::Panel::bottom("status").show(ui, |ui| self.status_bar(ui));
         if self.s.show_side_panel {
-            egui::Panel::left("side").default_size(340.0).min_size(260.0).show(ui, |ui| self.side_panel(ui));
+            egui::Panel::left("side")
+                .default_size(340.0)
+                .min_size(260.0)
+                .show(ui, |ui| self.side_panel(ui));
         }
-        let info_wanted = self.s.show_info_panel && matches!(self.s.mode, Mode::Wfm | Mode::Dab | Mode::Lab | Mode::Wifi | Mode::Bt);
+        let info_wanted = self.s.show_info_panel
+            && matches!(
+                self.s.mode,
+                Mode::Wfm | Mode::Dab | Mode::Lab | Mode::Sa | Mode::Wifi | Mode::Bt
+            );
         self.lab_follow();
         if info_wanted {
             if matches!(self.s.mode, Mode::Wifi | Mode::Bt) {
                 // wider tables: a panel of its own (egui remembers each panel's width by id)
-                egui::Panel::right("info-wireless").default_size(640.0).min_size(420.0).show(ui, |ui| self.info_panel(ui));
+                egui::Panel::right("info-wireless")
+                    .default_size(640.0)
+                    .min_size(420.0)
+                    .show(ui, |ui| self.info_panel(ui));
+            } else if self.s.mode == Mode::Sa {
+                egui::Panel::right("info-sa")
+                    .default_size(430.0)
+                    .min_size(340.0)
+                    .show(ui, |ui| self.info_panel(ui));
             } else {
-                egui::Panel::right("info").default_size(400.0).min_size(300.0).show(ui, |ui| self.info_panel(ui));
+                egui::Panel::right("info")
+                    .default_size(400.0)
+                    .min_size(300.0)
+                    .show(ui, |ui| self.info_panel(ui));
             }
         }
-        egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| self.spectrum_area(ui));
+        egui::CentralPanel::default()
+            .frame(egui::Frame::NONE)
+            .show(ui, |ui| self.spectrum_area(ui));
 
         self.windows(&ctx);
         self.sync_engine(false);
@@ -1462,9 +1805,15 @@ impl eframe::App for RfaApp {
 /// Appends a line to %APPDATA%\\RFAnalyzer\\dab_scan_log.txt (scan diagnostics).
 fn scan_log_line(line: &str) {
     use std::io::Write;
-    let Some(dir) = crate::config_dir() else { return };
+    let Some(dir) = crate::config_dir() else {
+        return;
+    };
     let _ = std::fs::create_dir_all(&dir);
-    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("dab_scan_log.txt")) {
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join("dab_scan_log.txt"))
+    {
         let _ = writeln!(f, "{} {}", chrono::Local::now().format("%H:%M:%S"), line);
     }
 }

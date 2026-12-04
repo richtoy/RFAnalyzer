@@ -21,7 +21,9 @@ impl SinCos {
     pub fn get() -> &'static SinCos {
         static T: OnceLock<SinCos> = OnceLock::new();
         T.get_or_init(|| SinCos {
-            table: (0..SIZE).map(|i| (2.0 * std::f64::consts::PI * i as f64 / SIZE as f64).sin() as f32).collect(),
+            table: (0..SIZE)
+                .map(|i| (2.0 * std::f64::consts::PI * i as f64 / SIZE as f64).sin() as f32)
+                .collect(),
         })
     }
     #[inline]
