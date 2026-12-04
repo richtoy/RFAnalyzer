@@ -45,7 +45,8 @@ pub struct SaView {
     /// (marker number 0..3, frequency, active)
     pub markers: Vec<(usize, f64, bool)>,
     pub active_marker: usize,
-    pub limit: Option<f32>,
+    /// limit line or mask: absolute (Hz, dB) points, empty = none
+    pub limit: Vec<(f64, f32)>,
     pub db_div: f32,
     /// axis unit, "dBm" or "dBFS"
     pub unit: &'static str,
@@ -178,17 +179,19 @@ impl SpectrumView {
 
     /// Frequency of (fractional) bin i, and bin of a frequency.
     pub fn freq_of_bin(&self, i: f64) -> f64 {
-        self.center - self.rate / 2.0 + (i + 0.5) * self.bin_hz()
+        self.center - self.rate / 2.0 + i * self.bin_hz()
     }
     pub fn bin_of_freq(&self, f: f64) -> f64 {
-        (f - (self.center - self.rate / 2.0)) / self.bin_hz().max(1e-9) - 0.5
+        (f - (self.center - self.rate / 2.0)) / self.bin_hz().max(1e-9)
     }
 
     /// The trace markers and measurements read: trace 1 unless it is off (then the first
     /// visible one), falling back to the latest spectrum.
     pub fn measure_trace(&self) -> &[f32] {
         for i in 0..3 {
-            if self.tr_modes[i] != TraceMode::Off && self.traces[i].len() == self.latest.len() {
+            if !matches!(self.tr_modes[i], TraceMode::Off | TraceMode::Diff)
+                && self.traces[i].len() == self.latest.len()
+            {
                 return &self.traces[i];
             }
         }
@@ -199,7 +202,7 @@ impl SpectrumView {
         for i in 0..3 {
             let t = &mut self.traces[i];
             let mode = self.tr_modes[i];
-            if mode == TraceMode::Off {
+            if matches!(mode, TraceMode::Off | TraceMode::Diff) {
                 continue;
             }
             if t.len() != db.len() {
@@ -615,8 +618,37 @@ impl SpectrumView {
                 painter.add(Shape::line(pts, Stroke::new(1.2, line_col)));
             }
             if p.sa.is_some() {
+                // trace 3 as T1 − T2: around the middle graticule line, which then means 0 dB
+                if self.tr_modes[2] == TraceMode::Diff
+                    && self.traces[0].len() == n
+                    && self.traces[1].len() == n
+                {
+                    let mid = (p.db_max + p.db_min) / 2.0;
+                    let diff: Vec<f32> = self.traces[0]
+                        .iter()
+                        .zip(&self.traces[1])
+                        .map(|(a, b)| a - b + mid)
+                        .collect();
+                    let y0 = y_of(mid);
+                    painter.add(Shape::dashed_line(
+                        &[pos2(spec.left(), y0), pos2(spec.right(), y0)],
+                        Stroke::new(1.0, TRACE_COLORS[2].gamma_multiply(0.6)),
+                        6.0,
+                        4.0,
+                    ));
+                    painter.text(
+                        pos2(spec.left() + 4.0, y0 - 2.0),
+                        egui::Align2::LEFT_BOTTOM,
+                        "T1 − T2 = 0 dB",
+                        egui::FontId::proportional(11.0),
+                        TRACE_COLORS[2],
+                    );
+                    painter.add(Shape::line(curve(&diff), Stroke::new(1.2, TRACE_COLORS[2])));
+                }
                 for i in 1..3 {
-                    if self.tr_modes[i] != TraceMode::Off && self.traces[i].len() == n {
+                    if !matches!(self.tr_modes[i], TraceMode::Off | TraceMode::Diff)
+                        && self.traces[i].len() == n
+                    {
                         painter.add(Shape::line(
                             curve(&self.traces[i]),
                             Stroke::new(1.2, TRACE_COLORS[i]),
@@ -678,14 +710,21 @@ impl SpectrumView {
                     painter.rect_filled(r.intersect(spec), 0.0, col);
                 }
             }
-            if let Some(l) = sa.limit {
-                let y = y_of(l);
-                if y > spec.top() && y < spec.bottom() {
-                    painter.line_segment(
-                        [pos2(spec.left(), y), pos2(spec.right(), y)],
-                        Stroke::new(1.5, Color32::from_rgb(230, 70, 70)),
-                    );
-                }
+            if sa.limit.len() >= 2 && zero_span.is_none() {
+                let pts: Vec<Pos2> = sa
+                    .limit
+                    .iter()
+                    .map(|&(f, l)| {
+                        pos2(
+                            x_of(f).clamp(plot.left(), plot.right()),
+                            y_of(l).clamp(spec.top(), spec.bottom()),
+                        )
+                    })
+                    .collect();
+                painter.add(Shape::line(
+                    pts,
+                    Stroke::new(1.5, Color32::from_rgb(230, 70, 70)),
+                ));
             }
             if zero_span.is_none() && self.has_frame && !self.latest.is_empty() {
                 let data = self.measure_trace();

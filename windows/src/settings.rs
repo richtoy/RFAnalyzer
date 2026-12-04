@@ -440,6 +440,8 @@ pub enum TraceMode {
     Average,
     /// frozen: kept as it is
     View,
+    /// trace 1 − trace 2 (trace 3 only), drawn around the middle graticule line = 0 dB
+    Diff,
 }
 impl TraceMode {
     pub const ALL: [TraceMode; 6] = [
@@ -458,6 +460,7 @@ impl TraceMode {
             TraceMode::MinHold => "Min hold",
             TraceMode::Average => "Average",
             TraceMode::View => "View (freeze)",
+            TraceMode::Diff => "T1 − T2",
         }
     }
 }
@@ -503,6 +506,9 @@ pub struct SaMarker {
     pub kind: MarkerKind,
     /// follow the highest peak on every update
     pub track: bool,
+    /// frequency counter: report the interpolated frequency of the signal under the marker
+    #[serde(default)]
+    pub count: bool,
 }
 impl Default for SaMarker {
     fn default() -> Self {
@@ -511,6 +517,7 @@ impl Default for SaMarker {
             freq: 0.0,
             kind: MarkerKind::Normal,
             track: false,
+            count: false,
         }
     }
 }
@@ -542,6 +549,11 @@ pub struct SaConfig {
     pub active_marker: usize,
     pub limit_on: bool,
     pub limit_db: f32,
+    /// a mask (points "offset kHz : dB", relative to the centre) instead of a flat line
+    pub mask_on: bool,
+    pub mask_text: String,
+    /// mask levels relative to the highest peak (dBc) rather than absolute
+    pub mask_dbc: bool,
     pub chpow_on: bool,
     pub chpow_bw: u32,
     /// adjacent-channel spacing for ACPR, 0 = off
@@ -575,6 +587,9 @@ impl Default for SaConfig {
             active_marker: 0,
             limit_on: false,
             limit_db: -40.0,
+            mask_on: false,
+            mask_text: "-50:-60, -12.5:-60, -12.5:-25, -6.25:-25, -6.25:0, 6.25:0, 6.25:-25, 12.5:-25, 12.5:-60, 50:-60".into(),
+            mask_dbc: true,
             chpow_on: false,
             chpow_bw: 25_000,
             acp_spacing: 0,

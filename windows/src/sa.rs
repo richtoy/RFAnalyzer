@@ -736,6 +736,95 @@ pub mod meas {
         (10.0 * (s / ENBW_BINS).max(1e-30).log10()) as f32
     }
 
+    /// Frequency counter: the strongest bin within ±`search` of bin `i`, refined by a parabola
+    /// through the dB values (Gaussian interpolation, accurate to a few % of a bin with the
+    /// Blackman-Harris window). Returns the fractional bin.
+    pub fn count(d: &[f32], i: usize, search: usize) -> Option<f64> {
+        if d.is_empty() {
+            return None;
+        }
+        let a = i.saturating_sub(search);
+        let b = (i + search).min(d.len() - 1);
+        let (j, _) = d[a..=b]
+            .iter()
+            .enumerate()
+            .fold((0, f32::MIN), |m, (k, &v)| if v > m.1 { (k, v) } else { m });
+        Some(refine(d, a + j).0)
+    }
+
+    /// Parses a limit mask: "offset kHz : dB" points separated by commas, e.g.
+    /// "-50:-60, -12.5:-60, -12.5:-20". Offsets must not decrease (equal offsets make a step).
+    pub fn parse_mask(s: &str) -> Result<Vec<(f64, f32)>, String> {
+        let mut pts = Vec::new();
+        for part in s
+            .split([',', ';', '\n'])
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+        {
+            let (f, l) = part
+                .split_once(':')
+                .ok_or_else(|| format!("\"{part}\": expected offset:level"))?;
+            let f: f64 = f
+                .trim()
+                .parse()
+                .map_err(|_| format!("\"{}\" is not a number", f.trim()))?;
+            let l: f32 = l
+                .trim()
+                .parse()
+                .map_err(|_| format!("\"{}\" is not a number", l.trim()))?;
+            if let Some(&(pf, _)) = pts.last() {
+                if f * 1e3 < pf {
+                    return Err(format!("offsets must not decrease ({f} kHz)"));
+                }
+            }
+            pts.push((f * 1e3, l));
+        }
+        if pts.len() < 2 {
+            return Err("a mask needs at least two points".into());
+        }
+        Ok(pts)
+    }
+
+    /// The mask level at offset `f` (Hz), linear between points; None outside the mask. At a
+    /// step (two points at the same offset) the higher level applies.
+    pub fn mask_at(pts: &[(f64, f32)], f: f64) -> Option<f32> {
+        let mut out: Option<f32> = None;
+        for w in pts.windows(2) {
+            let ((fa, la), (fb, lb)) = (w[0], w[1]);
+            if f < fa || f > fb {
+                continue;
+            }
+            let v = if fb > fa {
+                la + (lb - la) * ((f - fa) / (fb - fa)) as f32
+            } else {
+                la.max(lb)
+            };
+            out = Some(out.map_or(v, |o: f32| o.max(v)));
+        }
+        out
+    }
+
+    /// Worst margin of a trace against a mask (dB below the limit; negative = fails) and the
+    /// frequency where it occurs. `freq_of` maps a bin to Hz offset from the mask's origin.
+    pub fn mask_margin(
+        d: &[f32],
+        pts: &[(f64, f32)],
+        offset_db: f32,
+        freq_of: impl Fn(usize) -> f64,
+    ) -> Option<(f32, f64)> {
+        let mut worst: Option<(f32, f64)> = None;
+        for (i, &v) in d.iter().enumerate() {
+            let f = freq_of(i);
+            if let Some(l) = mask_at(pts, f) {
+                let m = l + offset_db - v;
+                if worst.is_none_or(|w| m < w.0) {
+                    worst = Some((m, f));
+                }
+            }
+        }
+        worst
+    }
+
     /// Noise density at bin i in dB/Hz: mean power of ±5 bins over the noise bandwidth of a bin.
     pub fn noise_density(d: &[f32], i: usize, bin_hz: f64) -> f32 {
         let a = i.saturating_sub(5);
@@ -792,7 +881,7 @@ mod tests {
             |m, (i, &v)| if v > m.1 { (i, v) } else { m },
         );
         let bin = f.rate / f.db.len() as f64;
-        (f.center - f.rate / 2.0 + (i as f64 + 0.5) * bin, v)
+        (f.center - f.rate / 2.0 + i as f64 * bin, v)
     }
 
     #[test]
@@ -816,6 +905,48 @@ mod tests {
         // 1 kHz bins → -100 - 10·log10(2004) = -133.0 dB/Hz
         let flat = vec![-100.0f32; 100];
         assert!((meas::noise_density(&flat, 50, 1000.0) + 133.02).abs() < 0.05);
+    }
+
+    #[test]
+    fn counter_interpolates_between_bins() {
+        // a tone 0.37 bins off a bin centre: the counter finds it to a few % of a bin
+        let rate = 2_048_000.0;
+        let mut a = Analyzer::new(params(100e6, 1_000_000.0, 1000.0), rate, 30);
+        let bin = rate / a.info.fft_size as f64;
+        let ft = 100e6 + 123_456.0;
+        run(&mut a, rate, ft, 0.1, 40);
+        let f = a.frames.last().unwrap();
+        let fb = f.rate / f.db.len() as f64;
+        let near = ((ft - (f.center - f.rate / 2.0)) / fb).round() as usize;
+        let fi = meas::count(&f.db, near + 3, 5).unwrap();
+        let fc = f.center - f.rate / 2.0 + fi * fb;
+        assert!(
+            (fc - ft).abs() < 0.05 * bin,
+            "counted {fc}, true {ft}, bin {bin}"
+        );
+    }
+
+    #[test]
+    fn mask_parse_and_test() {
+        let m =
+            meas::parse_mask("-50:-60, -12.5:-60, -12.5:-20, 12.5:-20, 12.5:-60, 50:-60").unwrap();
+        assert_eq!(m.len(), 6);
+        assert_eq!(meas::mask_at(&m, 0.0), Some(-20.0));
+        assert_eq!(meas::mask_at(&m, 30_000.0), Some(-60.0));
+        assert_eq!(meas::mask_at(&m, 12_500.0), Some(-20.0)); // the step takes the higher level
+        assert_eq!(meas::mask_at(&m, 60_000.0), None);
+        assert!(meas::parse_mask("10:-3, 5:-3").is_err());
+        assert!(meas::parse_mask("10").is_err());
+        // a trace with a spur at +30 kHz, -50 dB: fails by 10 dB there
+        let n = 1001;
+        let mut d = vec![-80.0f32; n];
+        d[500] = -25.0; // carrier at the centre
+        d[800] = -50.0; // spur at +30 kHz (100 Hz bins)
+        let (m_db, f) = meas::mask_margin(&d, &m, 0.0, |i| (i as f64 - 500.0) * 100.0).unwrap();
+        assert!(
+            (m_db + 10.0).abs() < 1e-4 && (f - 30_000.0).abs() < 1.0,
+            "{m_db} {f}"
+        );
     }
 
     #[test]
@@ -941,14 +1072,13 @@ mod tests {
         );
         // no other bin near the DC level (−26 dBFS) away from the tone
         let bin = f.rate / f.db.len() as f64;
-        let far =
-            f.db.iter()
-                .enumerate()
-                .filter(|(i, _)| {
-                    ((f.center - f.rate / 2.0 + (*i as f64 + 0.5) * bin) - ft).abs() > 50_000.0
-                })
-                .map(|(_, &v)| v)
-                .fold(f32::MIN, f32::max);
+        let far = f
+            .db
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| ((f.center - f.rate / 2.0 + *i as f64 * bin) - ft).abs() > 50_000.0)
+            .map(|(_, &v)| v)
+            .fold(f32::MIN, f32::max);
         assert!(far < -60.0, "DC spike visible: {far}");
     }
 
