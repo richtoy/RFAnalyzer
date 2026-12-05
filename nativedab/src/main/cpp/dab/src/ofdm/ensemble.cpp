@@ -24,7 +24,8 @@
 #include	"ensemble.h"
 
 void	ensemble::reset	() {
-//	isSynced	= false;
+	isSynced	= false;	// was commented out: never initialised, so a fresh decoder could
+				// skip the coarse frequency correction (FIC 0% with sync)
 	primaries. resize (0);
 	secondaries. resize (0);
 	namePresent = false;
