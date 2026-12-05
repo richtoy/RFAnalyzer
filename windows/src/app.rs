@@ -1102,14 +1102,15 @@ impl RfaApp {
             self.start();
         }
         scan_log_line(&format!(
-            "=== scan start: source {:?}, rate {}, lna {}, vga {}, amp {}, rtl gain {}, agc {}",
+            "=== scan start: source {:?}, rate {}, lna {}, vga {}, amp {}, rtl gain {}, agc {}, dwell {:.1} s",
             self.s.source.kind,
             self.s.source.sample_rate,
             self.s.source.hackrf_lna,
             self.s.source.hackrf_vga,
             self.s.source.hackrf_amp,
             self.s.source.rtl_gain,
-            self.s.source.rtl_agc
+            self.s.source.rtl_agc,
+            self.s.dab_scan_dwell_s.clamp(2.0, 20.0)
         ));
         let channels = model::scan_list();
         self.scan_state = DabScanState {
@@ -1164,6 +1165,7 @@ impl RfaApp {
     /// Advances the DAB scan (once per frame). Reads the latest DAB state snapshot, moves
     /// through the phases with timeouts, logs a line per channel and saves found ensembles.
     fn scan_step(&mut self) {
+        let dwell = self.s.dab_scan_dwell_s.clamp(2.0, 20.0) as f64;
         let Some(scan) = self.scan.as_mut() else {
             return;
         };
@@ -1189,7 +1191,7 @@ impl RfaApp {
                 if st.sync_seen {
                     scan.phase = ScanPhase::WaitInfo;
                     scan.t0 = now;
-                } else if el > 4.0 {
+                } else if el > dwell {
                     note = Some(format!("{}: no signal", ch.name));
                     next = true;
                 }

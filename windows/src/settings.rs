@@ -415,6 +415,8 @@ pub struct Settings {
     pub dab_last_service: std::collections::HashMap<String, u32>,
     /// Ensembles found by the last DAB scan.
     pub dab_ensembles: Vec<crate::dab::model::SavedEnsemble>,
+    /// DAB scan: seconds to wait for sync on each channel before "no signal" (2–20).
+    pub dab_scan_dwell_s: f32,
     /// Stations found by the last FM scan, in frequency order.
     pub fm_presets: Vec<crate::fmscan::FmPreset>,
     pub fm_scan: crate::fmscan::FmScanConfig,
@@ -702,6 +704,7 @@ impl Default for Settings {
             dab_channel: "12C".into(),
             dab_last_service: Default::default(),
             dab_ensembles: Vec::new(),
+            dab_scan_dwell_s: 5.0,
             fm_presets: Vec::new(),
             fm_scan: Default::default(),
             show_side_panel: true,

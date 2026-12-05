@@ -455,6 +455,18 @@ impl RfaApp {
             {
                 self.start_scan();
             }
+            ui.add_enabled(
+                self.scan.is_none(),
+                egui::DragValue::new(&mut self.s.dab_scan_dwell_s)
+                    .range(2.0..=20.0)
+                    .speed(0.1)
+                    .max_decimals(1)
+                    .suffix(" s"),
+            )
+            .on_hover_text(
+                "Scan dwell: how long to wait for DAB sync on each channel before moving on. \
+                 Longer finds weak ensembles more reliably; a full scan takes about 38 × this.",
+            );
             if ui.button("Details…").clicked() {
                 self.show_dab_window = true;
             }
