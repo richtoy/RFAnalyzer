@@ -92,7 +92,7 @@ private:
 	std::atomic<bool>	running;
 	bool		isSynced;
 	int		threshold;
-	int		snr;
+	float		snr;	// dB, smoothed; float so the 0.9/0.1 filter is not truncated
 	int32_t		T_null;
 	int32_t		T_u;
 	int32_t		T_s;
