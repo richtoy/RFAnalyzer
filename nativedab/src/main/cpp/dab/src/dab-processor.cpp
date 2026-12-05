@@ -320,7 +320,7 @@ void	dabProcessor::call_systemData (bool f, int16_t snr, int32_t freq) {
 void	dabProcessor::show_Corrector (int freqOffset) {
 	if (systemdataHandler != nullptr)
 	   systemdataHandler (isSynced,
-	                      snr,
+	                      (int16_t) (snr < 0 ? snr - 0.5f : snr + 0.5f),
 	                      freqOffset, userData);
 }
 
