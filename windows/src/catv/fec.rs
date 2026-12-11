@@ -106,50 +106,71 @@ impl Rs {
 
     /// Corrects up to 8 byte errors in place. Returns the number of bytes corrected, or None if
     /// the codeword can't be corrected (it is then left as received).
-    ///
-    /// Standard chain: syndromes → Berlekamp-Massey (error locator Λ) → Chien search (roots of
-    /// Λ = error positions) → Forney (error values).
     pub fn decode(&self, cw: &mut [u8]) -> Option<usize> {
+        self.decode_erasures(cw, &[]).map(|(n, _)| n)
+    }
+
+    /// Errors-and-erasures decoding. `erasures` are byte positions (0 = first byte) that are
+    /// probably wrong; each costs one of the 16 check bytes instead of two, so with ρ erasures
+    /// up to ν = (16 − ρ)/2 further errors can be found anywhere: 2ν + ρ ≤ 16. A position marked
+    /// as an erasure that was actually right does no harm (its error value comes out 0).
+    /// Returns (bytes changed, ν errors found outside the erasures), or None (codeword left
+    /// as received).
+    ///
+    /// Standard chain: syndromes → Berlekamp-Massey started from the erasure locator (error-
+    /// and-erasure locator Λ) → Chien search (roots of Λ = positions) → Forney (values).
+    /// Careful: with 2ν + ρ = 16 every received word decodes to *some* codeword, so the caller
+    /// should keep a margin (see `decode_ts`).
+    pub fn decode_erasures(&self, cw: &mut [u8], erasures: &[usize]) -> Option<(usize, usize)> {
         debug_assert_eq!(cw.len(), RS_N);
+        let rho = erasures.len();
+        if rho > 16 {
+            return None;
+        }
         let s = self.syndromes(cw);
         if s.iter().all(|&x| x == 0) {
-            return Some(0);
+            return Some((0, 0));
         }
-        // --- Berlekamp-Massey
-        let mut lambda = [0u8; 17];
-        let mut b = [0u8; 17];
-        lambda[0] = 1;
-        b[0] = 1;
-        let mut l = 0usize; // current number of errors assumed
+        // --- erasure locator Γ(x) = Π (1 + X_i·x), X_i = α^(203 − p_i)
+        let mut gamma = [0u8; 17];
+        gamma[0] = 1;
+        for (k, &p) in erasures.iter().enumerate() {
+            let x = self.pow_a(RS_N - 1 - p);
+            for i in (1..=k + 1).rev() {
+                gamma[i] ^= self.mul(x, gamma[i - 1]);
+            }
+        }
+        // --- Berlekamp-Massey, starting with Λ = B = Γ and L = ρ
+        let mut lambda = gamma;
+        let mut b = gamma;
+        let mut l = rho; // degree of Λ: erasures + errors found so far
         let mut m = 1usize; // steps since b was last updated
         let mut bb = 1u8; // discrepancy when b was last updated
-        for n in 0..16 {
-            // discrepancy d = S_n + Σ Λ_i S_{n−i}
-            let mut d = s[n];
-            for i in 1..=l {
+        for n in rho..16 {
+            // discrepancy d = Σ Λ_i S_{n−i}
+            let mut d = 0u8;
+            for i in 0..=n.min(16) {
                 d ^= self.mul(lambda[i], s[n - i]);
             }
             if d == 0 {
                 m += 1;
-            } else if 2 * l <= n {
-                let t = lambda;
-                let coef = self.div(d, bb);
-                for i in 0..17 - m {
-                    lambda[i + m] ^= self.mul(coef, b[i]);
-                }
-                l = n + 1 - l;
+                continue;
+            }
+            let t = lambda;
+            let coef = self.div(d, bb);
+            for i in 0..17 - m {
+                lambda[i + m] ^= self.mul(coef, b[i]);
+            }
+            if 2 * l <= n + rho {
+                l = n + 1 + rho - l;
                 b = t;
                 bb = d;
                 m = 1;
             } else {
-                let coef = self.div(d, bb);
-                for i in 0..17 - m {
-                    lambda[i + m] ^= self.mul(coef, b[i]);
-                }
                 m += 1;
             }
         }
-        if l > 8 {
+        if l < rho || 2 * (l - rho) + rho > 16 {
             return None;
         }
         // --- Chien search over the 204 real positions. Position p (0 = first byte) holds the
@@ -172,16 +193,17 @@ impl Rs {
             // roots outside the shortened block (or repeated): uncorrectable
             return None;
         }
-        // --- Forney. Ω(x) = S(x)·Λ(x) mod x^16; with first consecutive root α^0 the error
-        // value is e = X · Ω(X⁻¹) / Λ'(X⁻¹).
+        // --- Forney. Ω(x) = S(x)·Λ(x) mod x^16; with first consecutive root α^0 the value is
+        // e = X · Ω(X⁻¹) / Λ'(X⁻¹).
         let mut omega = [0u8; 16];
-        for i in 0..16 {
+        for (i, o) in omega.iter_mut().enumerate() {
             let mut v = 0u8;
             for j in 0..=i.min(l) {
                 v ^= self.mul(lambda[j], s[i - j]);
             }
-            omega[i] = v;
+            *o = v;
         }
+        let mut fixes = Vec::with_capacity(l);
         for &p in &positions {
             let e = RS_N - 1 - p;
             let x = self.pow_a(e);
@@ -208,11 +230,22 @@ impl Rs {
             if dl == 0 {
                 return None;
             }
-            let val = self.mul(x, self.div(om, dl));
-            cw[p] ^= val;
+            fixes.push((p, self.mul(x, self.div(om, dl))));
+        }
+        let saved: Vec<(usize, u8)> = fixes.iter().map(|&(p, _)| (p, cw[p])).collect();
+        for &(p, v) in &fixes {
+            cw[p] ^= v;
         }
         // make sure the result is really a codeword
-        if self.check(cw) { Some(l) } else { None }
+        if !self.check(cw) {
+            for (p, v) in saved {
+                cw[p] = v;
+            }
+            return None;
+        }
+        let changed = fixes.iter().filter(|f| f.1 != 0).count();
+        let errors = positions.iter().filter(|p| !erasures.contains(p)).count();
+        Some((changed, errors))
     }
 
     /// Systematic encoder (only used by the tests): 188 bytes → 204-byte codeword.
@@ -397,6 +430,41 @@ impl Mapper {
             q_prev = q;
             let msb = self.diff[step as usize];
             out.push((msb << (self.m - 2)) | self.lut[ia * self.half + ib]);
+        }
+    }
+}
+
+/// Reliability of each symbol value from [`Mapper::symbols`] (same length and order): the
+/// decision's own reliability, and for the two differential MSBs also that of the previous
+/// symbol when it sat next to an axis (a quadrant mistake there flips this symbol's MSBs).
+pub fn symbol_reliability(dec: &[Decision], out: &mut Vec<u8>) {
+    out.clear();
+    out.reserve(dec.len());
+    let mut prev = 255u8;
+    for d in dec {
+        out.push(d.q.min(prev));
+        prev = if d.x.abs() == 1 || d.y.abs() == 1 { d.q } else { 255 };
+    }
+}
+
+/// Byte reliabilities for [`pack_bytes`] output: each byte gets the lowest reliability of the
+/// symbols it holds bits of.
+pub fn pack_reliability(rel: &[u8], m: u32, phase: usize, out: &mut Vec<u8>) {
+    out.clear();
+    if m == 8 {
+        out.extend_from_slice(&rel[phase.min(rel.len())..]);
+        return;
+    }
+    let mut nbits = 0;
+    let mut cur = 255u8;
+    for &r in &rel[phase.min(rel.len())..] {
+        cur = cur.min(r);
+        nbits += m;
+        if nbits >= 8 {
+            nbits -= 8;
+            out.push(cur);
+            // the symbol's remaining bits start the next byte
+            cur = if nbits > 0 { r } else { 255 };
         }
     }
 }
@@ -606,6 +674,8 @@ pub struct FecStats {
     pub failed: usize,
     /// bytes corrected in total (a rough pre-RS byte error count)
     pub bytes_fixed: usize,
+    /// of `corrected`: codewords only saved by erasure decoding (beyond 8 byte errors)
+    pub by_erasures: usize,
 }
 
 /// Decodes all the decisions with a known mapping into TS packets (188 bytes, sync 0x47).
@@ -618,6 +688,16 @@ pub fn decode_ts(order: u32, map: Mapping, dec: &[Decision], rs: &Rs) -> (Vec<[u
     Mapper::new(order, map).symbols(dec, &mut sym);
     // the first symbol of `dec` has a wrong differential reference: drop it
     pack_bytes(&sym[1.min(sym.len())..], m, map.phase as usize, &mut bytes);
+    let mut rel_sym = Vec::new();
+    let mut rel = Vec::new();
+    symbol_reliability(dec, &mut rel_sym);
+    pack_reliability(&rel_sym[1.min(rel_sym.len())..], m, map.phase as usize, &mut rel);
+    let use_erasures = crate::catv::qam::knob("ERASE", 1.0) > 0.5;
+    let mut cw_rel = [0u8; RS_N];
+    let diag = std::env::var_os("CATV_DIAG").is_some();
+    let mut rank_hist = [0usize; 26];
+    let mut err_hist = [0usize; 17];
+    let mut order_buf: Vec<usize> = Vec::with_capacity(RS_N);
     let mut stats = FecStats::default();
     let mut out = Vec::new();
     let Some((off, _, _)) = sync_offset(&bytes) else {
@@ -639,7 +719,49 @@ pub fn decode_ts(order: u32, map: Mapping, dec: &[Decision], rs: &Rs) -> (Vec<[u
             *c = deint_byte(&bytes, off, start + i);
         }
         stats.packets += 1;
-        let ok = match rs.decode(&mut cw) {
+        let raw = cw;
+        let mut res = rs.decode(&mut cw);
+        if diag && matches!(res, Some(n) if n > 0) {
+            // where did the corrected bytes rank in the reliability order?
+            let mut r = [0u8; RS_N];
+            for (i, v) in r.iter_mut().enumerate() {
+                *v = deint_byte(&rel, off, start + i);
+            }
+            let mut idx: Vec<usize> = (0..RS_N).collect();
+            idx.sort_by_key(|&i| r[i]);
+            for i in 0..RS_N {
+                if raw[i] != cw[i] {
+                    let rank = idx.iter().position(|&j| j == i).unwrap();
+                    rank_hist[(rank / 8).min(25)] += 1;
+                }
+            }
+            err_hist[res.unwrap().min(16)] += 1;
+        }
+        if res.is_none() && use_erasures {
+            // More than 8 byte errors. Erase the least reliable bytes and try again, with a
+            // decreasing number of erasures. Keep two check bytes in reserve (2ν + ρ ≤ 14) so
+            // a wrong "correction" is still caught, and the result must start with a sync byte.
+            for (i, r) in cw_rel.iter_mut().enumerate() {
+                *r = deint_byte(&rel, off, start + i);
+            }
+            order_buf.clear();
+            order_buf.extend(0..RS_N);
+            order_buf.sort_by_key(|&i| cw_rel[i]);
+            let keep = crate::catv::qam::knob("EKEEP", 2.0) as usize;
+            for rho in (1..=16usize).rev() {
+                let mut trial = cw;
+                if let Some((n, nu)) = rs.decode_erasures(&mut trial, &order_buf[..rho]) {
+                    let sure = 2 * nu + rho <= 14 || (nu == 0 && n + keep <= rho);
+                    if sure && (trial[0] == 0x47 || trial[0] == 0xB8) {
+                        cw = trial;
+                        stats.by_erasures += 1;
+                        res = Some(n.max(1));
+                        break;
+                    }
+                }
+            }
+        }
+        let ok = match res {
             Some(0) => {
                 stats.clean += 1;
                 true
@@ -673,6 +795,10 @@ pub fn decode_ts(order: u32, map: Mapping, dec: &[Decision], rs: &Rs) -> (Vec<[u
         }
         out.push(pkt);
     }
+    if diag {
+        println!("diag: byte errors per corrected codeword {err_hist:?}");
+        println!("diag: reliability rank of corrected bytes, per 8 ranks {rank_hist:?}");
+    }
     (out, stats)
 }
 
@@ -699,6 +825,46 @@ mod tests {
             bad[k * 13] ^= 0x5A;
         }
         assert!(rs.decode(&mut bad).is_none() || bad != cw);
+    }
+
+    #[test]
+    fn rs_errors_and_erasures() {
+        let rs = Rs::new();
+        let msg: Vec<u8> = (0..188).map(|i| (i * 53 + 7) as u8).collect();
+        let cw = rs.encode(&msg);
+        // (ρ erasures, ν errors elsewhere) with 2ν + ρ ≤ 16
+        for (rho, nu) in [(16, 0), (14, 1), (10, 3), (6, 5), (2, 7), (4, 0)] {
+            let mut bad = cw.clone();
+            let eras: Vec<usize> = (0..rho).map(|k| (k * 11 + 3) % 204).collect();
+            for (k, &p) in eras.iter().enumerate() {
+                // some erased positions are actually right
+                if k % 3 != 0 {
+                    bad[p] ^= 0x33 + k as u8;
+                }
+            }
+            let mut placed = 0;
+            let mut p = 100;
+            while placed < nu {
+                if !eras.contains(&p) {
+                    bad[p] ^= 0xC5;
+                    placed += 1;
+                }
+                p += 7;
+            }
+            let r = rs.decode_erasures(&mut bad, &eras);
+            assert!(r.is_some(), "rho {rho} nu {nu}");
+            assert_eq!(r.unwrap().1, nu, "rho {rho} nu {nu}");
+            assert_eq!(bad, cw, "rho {rho} nu {nu}");
+        }
+        // 12 errors and no erasures: plain decoding gives up, and leaves the word as it was
+        let mut bad = cw.clone();
+        for k in 0..12 {
+            bad[k * 15 + 1] ^= 0x77;
+        }
+        let before = bad.clone();
+        if rs.decode(&mut bad).is_none() {
+            assert_eq!(bad, before);
+        }
     }
 
     #[test]

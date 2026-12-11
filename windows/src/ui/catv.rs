@@ -400,6 +400,9 @@ fn lock_view(ui: &mut egui::Ui, r: &ChannelReport) {
                     row(ui, "packets", mono(format!("{}", f.packets)));
                     row(ui, "RS clean", mono(format!("{:.1} %", pct(f.clean))));
                     row(ui, "RS corrected", mono(format!("{:.1} % ({} bytes)", pct(f.corrected), f.bytes_fixed)));
+                    // packets with more than 8 byte errors, saved by marking the least reliable
+                    // bytes (judged from the constellation) as erasures
+                    row(ui, "  of which via erasures", mono(format!("{:.1} %", pct(f.by_erasures))));
                     row(ui, "RS failed", mono(format!("{:.1} %", pct(f.failed))).color(if f.failed == 0 { GOOD } else if pct(f.failed) < 1.0 { WARN } else { BAD }));
                 } else {
                     row(ui, "TS sync", RichText::new("no").color(BAD));

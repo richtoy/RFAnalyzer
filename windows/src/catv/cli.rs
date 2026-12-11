@@ -168,8 +168,8 @@ fn print_report(r: &ChannelReport) {
     );
     if r.ts_sync || r.fec.packets > 0 {
         println!(
-            "           FEC: {} packets, {} clean, {} corrected ({} bytes), {} failed; mapping {}",
-            r.fec.packets, r.fec.clean, r.fec.corrected, r.fec.bytes_fixed, r.fec.failed, r.mapping
+            "           FEC: {} packets, {} clean, {} corrected ({} bytes, {} via erasures), {} failed; mapping {}",
+            r.fec.packets, r.fec.clean, r.fec.corrected, r.fec.bytes_fixed, r.fec.by_erasures, r.fec.failed, r.mapping
         );
     }
     for n in &r.notes {
@@ -196,6 +196,10 @@ fn print_ts(t: &ts::TsInfo) {
         v.iter().take(12).map(|(p, n)| format!("0x{p:04X}:{n}")).collect()
     };
     println!("PIDs (top): {}", top.join(" "));
+    // PIDs seen only once or twice: in a real multiplex almost none, so their number is a
+    // rough count of corrupted packets that got through without an error flag
+    let rare: u64 = t.pids.values().filter(|&&n| n <= 2).sum();
+    println!("PIDs: {} distinct, {} packets on PIDs seen at most twice", t.pids.len(), rare);
     let si: Vec<String> = [0x10u16, 0x11, 0x14]
         .iter()
         .map(|p| format!("0x{p:04X}:{}", t.pids.get(p).copied().unwrap_or(0)))

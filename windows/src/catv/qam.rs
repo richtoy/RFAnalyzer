@@ -21,11 +21,43 @@ use rustfft::num_complex::Complex;
 /// DVB-C / J.83 Annex A roll-off.
 pub const ROLLOFF: f64 = 0.15;
 
-/// One symbol decision: odd grid coordinates (±1, ±3, … ±15).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// One symbol decision: odd grid coordinates (±1, ±3, … ±15), plus how sure it is.
+#[derive(Clone, Copy, Debug, Default)]
 pub struct Decision {
     pub x: i8,
     pub y: i8,
+    /// reliability 0…255: the distance from the received point to the nearest decision
+    /// boundary, in units of half the grid spacing (255 = on the grid point or outside the
+    /// outer ring, 0 = on a boundary). Reed-Solomon uses it to pick erasures.
+    pub q: u8,
+}
+
+/// Two decisions are equal when they name the same grid point (whatever their reliability).
+impl PartialEq for Decision {
+    fn eq(&self, o: &Self) -> bool {
+        self.x == o.x && self.y == o.y
+    }
+}
+impl Eq for Decision {}
+
+/// The decision for a point `y` in grid units, with its reliability (see [`Decision::q`]).
+#[inline]
+fn decide(y: C32, levels: i32) -> Decision {
+    let dx = slice_axis(y.re, levels);
+    let dy = slice_axis(y.im, levels);
+    let top = 2 * levels - 1;
+    // margin on one axis: 1 − |error|, but an error pointing outward from an outer level can't
+    // cross a boundary
+    let margin = |v: f32, d: i32| -> f32 {
+        let e = v - d as f32;
+        if (d == top && e > 0.0) || (d == -top && e < 0.0) { 1.0 } else { 1.0 - e.abs() }
+    };
+    let m = margin(y.re, dx).min(margin(y.im, dy)).clamp(0.0, 1.0);
+    Decision {
+        x: dx as i8,
+        y: dy as i8,
+        q: (m * 255.0) as u8,
+    }
 }
 
 /// What the receiver made of the capture.
@@ -402,9 +434,8 @@ impl Equalizer {
             let raw = self.output(z, k);
             let rot = C32::new(self.theta.cos(), -self.theta.sin());
             let y = raw * rot * scale; // grid units
-            let dx = slice_axis(y.re, levels);
-            let dy = slice_axis(y.im, levels);
-            let d = C32::new(dx as f32, dy as f32);
+            let dd = decide(y, levels);
+            let d = C32::new(dd.x as f32, dd.y as f32);
             let err = d - y;
             // phase error: angle of y relative to the decision
             let pe = (y * d.conj()).im / d.norm_sqr().max(1.0);
@@ -423,10 +454,7 @@ impl Equalizer {
                 ss += d.norm_sqr() as f64;
             }
             if let Some(v) = dec.as_deref_mut() {
-                v.push(Decision {
-                    x: dx as i8,
-                    y: dy as i8,
-                });
+                v.push(dd);
             }
             if let Some(p) = pts.as_deref_mut() {
                 p.push(y * (1.0 / scale));
@@ -688,12 +716,11 @@ fn smooth_phase(pts: &[C32], order: u32, w: usize, scratch: &mut Vec<C32>) -> (f
         let sum = prefix[b] - prefix[a];
         let rot = if sum.norm() > 0.0 { sum.conj() / sum.norm() } else { C32::new(1.0, 0.0) };
         let y = pts[k] * rot * scale;
-        let dx = slice_axis(y.re, levels);
-        let dy = slice_axis(y.im, levels);
-        let d = C32::new(dx as f32, dy as f32);
+        let dd = decide(y, levels);
+        let d = C32::new(dd.x as f32, dd.y as f32);
         es += (d - y).norm_sqr() as f64;
         ss += d.norm_sqr() as f64;
-        dec.push(Decision { x: dx as i8, y: dy as i8 });
+        dec.push(dd);
         scratch.push(y * (1.0 / scale));
     }
     let mer = if es > 0.0 { (10.0 * (ss / es).log10()) as f32 } else { 60.0 };
@@ -769,7 +796,7 @@ mod tests {
         for _ in 0..nsym {
             let x = 2 * (rnd() % (2 * levels as u64)) as i32 - (2 * levels - 1);
             let y = 2 * (rnd() % (2 * levels as u64)) as i32 - (2 * levels - 1);
-            dec.push(Decision { x: x as i8, y: y as i8 });
+            dec.push(Decision { x: x as i8, y: y as i8, q: 255 });
             syms.push(C32::new(x as f32, y as f32) / grid_scale(order));
         }
         let mut upv = vec![C32::new(0.0, 0.0); (nsym as f64 * up) as usize];
