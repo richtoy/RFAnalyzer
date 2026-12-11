@@ -411,24 +411,18 @@ fn file_cmd(path: &str) -> Result<(), String> {
 /// through an attenuator). Tunes 2 MHz below the carrier (away from the DC spike), steps through
 /// amp off/on × LNA 0…40 dB at a fixed VGA, and for each setting prints the carrier level, the
 /// noise floor and the clipping, both in dBFS. Every step of the LNA should add ~8 dB and the
-/// amp ~11–14 dB to the carrier (as long as nothing clips); if the amp adds ~0 dB it is not
-/// switching or is damaged (the HackRF's RF amp is the part that dies first from overload).
+/// amp ~11–14 dB to the carrier (as long as nothing clips). Then it reopens the HackRF with the
+/// amp already on (so a lost on-the-fly command can't fool it) and measures once more.
+/// If the amp adds ~0 dB in both cases the amp path is not switching or is damaged (the
+/// HackRF's RF amp is the part that dies first from overload).
 fn amp_test(cfg: &mut SourceConfig, f: u64, vga: u32) -> Result<(), String> {
-    use rustfft::num_complex::Complex;
-    const N: usize = 4096;
-    const FRAMES: usize = 48;
     const OFFSET: f64 = 2e6;
     cfg.frequency = f - OFFSET as u64;
     cfg.hackrf_amp = false;
     cfg.hackrf_lna = 0;
     cfg.hackrf_vga = vga;
     let (mut src, rx) = open(cfg)?;
-    let fft = rustfft::FftPlanner::<f32>::new().plan_fft_forward(N);
-    let win: Vec<f32> = (0..N)
-        .map(|i| 0.5 - 0.5 * (2.0 * std::f32::consts::PI * i as f32 / N as f32).cos())
-        .collect();
-    let wsum: f32 = win.iter().map(|w| w * w).sum();
-    let tone_bin = (OFFSET / RATE as f64 * N as f64).round() as usize;
+    let mut meter = ToneMeter::new(OFFSET);
     println!("carrier at {:.3} MHz, tuned {:.3} MHz, VGA {vga} dB", f as f64 / 1e6, cfg.frequency as f64 / 1e6);
     println!("  amp  LNA   carrier dBFS   noise dBFS/bin   SNR dB   clipped %");
     let mut results: Vec<(bool, u32, f32)> = Vec::new();
@@ -437,58 +431,13 @@ fn amp_test(cfg: &mut SourceConfig, f: u64, vga: u32) -> Result<(), String> {
             cfg.hackrf_amp = amp;
             cfg.hackrf_lna = lna;
             src.apply(cfg)?;
-            // let the new gains settle: drop what is queued plus ~50 ms
-            let t = Instant::now();
-            while t.elapsed() < Duration::from_millis(80) {
-                let _ = rx.recv_timeout(Duration::from_secs(2)).map_err(|_| "no samples from the HackRF".to_string())?;
-            }
-            while rx.try_recv().is_ok() {}
-            let mut acc = vec![0f32; N];
-            let mut buf: Vec<Complex<f32>> = Vec::with_capacity(N);
-            let (mut frames, mut clipped, mut total) = (0, 0usize, 0usize);
-            while frames < FRAMES {
-                let blk = rx.recv_timeout(Duration::from_secs(2)).map_err(|_| "no samples from the HackRF".to_string())?;
-                for s in &blk.samples {
-                    let m = s.re.abs().max(s.im.abs());
-                    if m >= 0.99 {
-                        clipped += 1;
-                    }
-                    total += 1;
-                    buf.push(Complex::new(s.re, s.im) * win[buf.len()]);
-                    if buf.len() == N {
-                        fft.process(&mut buf);
-                        for (a, v) in acc.iter_mut().zip(&buf) {
-                            *a += v.norm_sqr();
-                        }
-                        buf.clear();
-                        frames += 1;
-                        if frames == FRAMES {
-                            break;
-                        }
-                    }
-                }
-            }
-            // power per bin relative to a full-scale complex sine (0 dBFS)
-            let scale = 1.0 / (FRAMES as f32 * wsum * N as f32);
-            let p: Vec<f32> = acc.iter().map(|a| a * scale).collect();
-            let tone: f32 = (tone_bin - 4..=tone_bin + 4).map(|i| p[i]).sum();
-            let mut sorted = p.clone();
-            sorted.sort_by(|a, b| a.partial_cmp(b).unwrap());
-            let noise = sorted[N / 2];
-            let (t_db, n_db) = (10.0 * tone.log10(), 10.0 * noise.log10());
-            println!(
-                "  {:>3}  {:>3}   {:>10.1}     {:>12.1}   {:>6.1}   {:>8.3}",
-                if amp { "on" } else { "off" },
-                lna,
-                t_db,
-                n_db,
-                t_db - n_db,
-                100.0 * clipped as f64 / total.max(1) as f64
-            );
-            results.push((amp, lna, t_db));
+            let (t, n, c) = meter.measure(&rx)?;
+            println!("  {:>3}  {:>3}   {:>10.1}     {:>12.1}   {:>6.1}   {:>8.3}", if amp { "on" } else { "off" }, lna, t, n, t - n, c);
+            results.push((amp, lna, t));
         }
     }
     src.stop();
+    drop(src);
     // amp gain: carrier difference amp on − off at the same LNA, where neither setting is near
     // full scale (carrier below −12 dBFS)
     let gains: Vec<f32> = results
@@ -499,16 +448,94 @@ fn amp_test(cfg: &mut SourceConfig, f: u64, vga: u32) -> Result<(), String> {
             (on.2 < -12.0 && off.2 > -70.0).then_some(on.2 - off.2)
         })
         .collect();
+    let verdict = |g: f32| if g > 9.0 { "OK (spec ~11-14 dB)" } else if g > 3.0 { "LOW" } else { "NOT WORKING" };
     if gains.is_empty() {
-        println!("amp gain: no usable pair (carrier too strong or too weak), try another --vga");
+        println!("amp gain (switched while streaming): no usable pair, try another --vga");
     } else {
         let g = gains.iter().sum::<f32>() / gains.len() as f32;
-        println!(
-            "amp gain: {:.1} dB (from {} LNA settings) -> {}",
-            g,
-            gains.len(),
-            if g > 9.0 { "OK (spec ~11-14 dB)" } else if g > 3.0 { "LOW" } else { "NOT WORKING" }
-        );
+        println!("amp gain (switched while streaming): {:.1} dB from {} LNA settings -> {}", g, gains.len(), verdict(g));
     }
+    // fresh opens at LNA 16: amp set before streaming starts
+    let mut fresh = [0f32; 2];
+    for (k, amp) in [false, true].into_iter().enumerate() {
+        std::thread::sleep(Duration::from_millis(300));
+        cfg.hackrf_amp = amp;
+        cfg.hackrf_lna = 16;
+        let (mut src, rx) = open(cfg)?;
+        let (t, n, c) = meter.measure(&rx)?;
+        println!("  fresh open, amp {:>3}, LNA 16: carrier {:.1} dBFS, noise {:.1} dBFS/bin, clipped {:.3} %", if amp { "on" } else { "off" }, t, n, c);
+        fresh[k] = t;
+        src.stop();
+    }
+    let g = fresh[1] - fresh[0];
+    println!("amp gain (set at open): {:.1} dB -> {}", g, verdict(g));
     Ok(())
+}
+
+/// Measures a CW carrier `offset` Hz above the tuned frequency: averaged Hann-windowed FFTs,
+/// carrier = power in ±4 bins, noise = median bin; both relative to a full-scale complex sine.
+struct ToneMeter {
+    fft: std::sync::Arc<dyn rustfft::Fft<f32>>,
+    win: Vec<f32>,
+    wsum: f32,
+    bin: usize,
+}
+
+impl ToneMeter {
+    const N: usize = 4096;
+    const FRAMES: usize = 48;
+
+    fn new(offset: f64) -> Self {
+        let n = Self::N;
+        let win: Vec<f32> = (0..n).map(|i| 0.5 - 0.5 * (2.0 * std::f32::consts::PI * i as f32 / n as f32).cos()).collect();
+        Self {
+            fft: rustfft::FftPlanner::<f32>::new().plan_fft_forward(n),
+            wsum: win.iter().map(|w| w * w).sum(),
+            win,
+            bin: (offset / RATE as f64 * n as f64).round() as usize,
+        }
+    }
+
+    /// Returns (carrier dBFS, noise dBFS per bin, clipped %).
+    fn measure(&mut self, rx: &crossbeam_channel::Receiver<IqBlock>) -> Result<(f32, f32, f64), String> {
+        use rustfft::num_complex::Complex;
+        let n = Self::N;
+        let recv = || rx.recv_timeout(Duration::from_secs(2)).map_err(|_| "no samples from the HackRF".to_string());
+        // let new gains settle: drop ~80 ms of samples and whatever is queued
+        let t = Instant::now();
+        while t.elapsed() < Duration::from_millis(80) {
+            recv()?;
+        }
+        while rx.try_recv().is_ok() {}
+        let mut acc = vec![0f32; n];
+        let mut buf: Vec<Complex<f32>> = Vec::with_capacity(n);
+        let (mut frames, mut clipped, mut total) = (0, 0usize, 0usize);
+        while frames < Self::FRAMES {
+            let blk = recv()?;
+            for s in &blk.samples {
+                if s.re.abs().max(s.im.abs()) >= 0.99 {
+                    clipped += 1;
+                }
+                total += 1;
+                buf.push(Complex::new(s.re, s.im) * self.win[buf.len()]);
+                if buf.len() == n {
+                    self.fft.process(&mut buf);
+                    for (a, v) in acc.iter_mut().zip(&buf) {
+                        *a += v.norm_sqr();
+                    }
+                    buf.clear();
+                    frames += 1;
+                    if frames == Self::FRAMES {
+                        break;
+                    }
+                }
+            }
+        }
+        let scale = 1.0 / (Self::FRAMES as f32 * self.wsum * n as f32);
+        let p: Vec<f32> = acc.iter().map(|a| a * scale).collect();
+        let tone: f32 = (self.bin - 4..=self.bin + 4).map(|i| p[i]).sum();
+        let mut sorted = p.clone();
+        sorted.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        Ok((10.0 * tone.log10(), 10.0 * sorted[n / 2].log10(), 100.0 * clipped as f64 / total.max(1) as f64))
+    }
 }
