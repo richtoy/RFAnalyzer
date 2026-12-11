@@ -6,6 +6,7 @@
 //! rfanalyzer --catv-lock <MHz> [rounds]                    lock and decode one channel
 //! rfanalyzer --catv-capture <MHz> <file.cs8>               save one lock capture (20 MS/s, cs8)
 //! rfanalyzer --catv-file <file.cs8|.cf32>                  analyse a saved capture
+//! rfanalyzer --catv-amp-test <MHz> [--vga N]              HackRF gain check on a CW carrier
 //!   gains: --amp (default off) --lna <dB, default 8> --vga <dB, default 12>
 //! ```
 //!
@@ -66,6 +67,10 @@ pub fn run(args: &[String]) -> bool {
             capture_cmd(&mut cfg, f, path)
         }
         "--catv-file" => file_cmd(pos.first().copied().unwrap_or("")),
+        "--catv-amp-test" => {
+            let f = (mhz(pos.first(), 350.0) * 1e6) as u64;
+            amp_test(&mut cfg, f, value("--vga", 20))
+        }
         _ => Err(format!("unknown command {cmd}")),
     };
     if let Err(e) = res {
@@ -399,5 +404,111 @@ fn file_cmd(path: &str) -> Result<(), String> {
     let r = analyse(&x, RATE as f64, 0, &rs, &mut map, &mut parser);
     print_report(&r);
     print_ts(&parser.info);
+    Ok(())
+}
+
+/// HackRF gain check with a CW carrier of known, constant level at `f` (for example ADF Lab
+/// through an attenuator). Tunes 2 MHz below the carrier (away from the DC spike), steps through
+/// amp off/on × LNA 0…40 dB at a fixed VGA, and for each setting prints the carrier level, the
+/// noise floor and the clipping, both in dBFS. Every step of the LNA should add ~8 dB and the
+/// amp ~11–14 dB to the carrier (as long as nothing clips); if the amp adds ~0 dB it is not
+/// switching or is damaged (the HackRF's RF amp is the part that dies first from overload).
+fn amp_test(cfg: &mut SourceConfig, f: u64, vga: u32) -> Result<(), String> {
+    use rustfft::num_complex::Complex;
+    const N: usize = 4096;
+    const FRAMES: usize = 48;
+    const OFFSET: f64 = 2e6;
+    cfg.frequency = f - OFFSET as u64;
+    cfg.hackrf_amp = false;
+    cfg.hackrf_lna = 0;
+    cfg.hackrf_vga = vga;
+    let (mut src, rx) = open(cfg)?;
+    let fft = rustfft::FftPlanner::<f32>::new().plan_fft_forward(N);
+    let win: Vec<f32> = (0..N)
+        .map(|i| 0.5 - 0.5 * (2.0 * std::f32::consts::PI * i as f32 / N as f32).cos())
+        .collect();
+    let wsum: f32 = win.iter().map(|w| w * w).sum();
+    let tone_bin = (OFFSET / RATE as f64 * N as f64).round() as usize;
+    println!("carrier at {:.3} MHz, tuned {:.3} MHz, VGA {vga} dB", f as f64 / 1e6, cfg.frequency as f64 / 1e6);
+    println!("  amp  LNA   carrier dBFS   noise dBFS/bin   SNR dB   clipped %");
+    let mut results: Vec<(bool, u32, f32)> = Vec::new();
+    for amp in [false, true] {
+        for lna in [0u32, 8, 16, 24, 32, 40] {
+            cfg.hackrf_amp = amp;
+            cfg.hackrf_lna = lna;
+            src.apply(cfg)?;
+            // let the new gains settle: drop what is queued plus ~50 ms
+            let t = Instant::now();
+            while t.elapsed() < Duration::from_millis(80) {
+                let _ = rx.recv_timeout(Duration::from_secs(2)).map_err(|_| "no samples from the HackRF".to_string())?;
+            }
+            while rx.try_recv().is_ok() {}
+            let mut acc = vec![0f32; N];
+            let mut buf: Vec<Complex<f32>> = Vec::with_capacity(N);
+            let (mut frames, mut clipped, mut total) = (0, 0usize, 0usize);
+            while frames < FRAMES {
+                let blk = rx.recv_timeout(Duration::from_secs(2)).map_err(|_| "no samples from the HackRF".to_string())?;
+                for s in &blk.samples {
+                    let m = s.re.abs().max(s.im.abs());
+                    if m >= 0.99 {
+                        clipped += 1;
+                    }
+                    total += 1;
+                    buf.push(Complex::new(s.re, s.im) * win[buf.len()]);
+                    if buf.len() == N {
+                        fft.process(&mut buf);
+                        for (a, v) in acc.iter_mut().zip(&buf) {
+                            *a += v.norm_sqr();
+                        }
+                        buf.clear();
+                        frames += 1;
+                        if frames == FRAMES {
+                            break;
+                        }
+                    }
+                }
+            }
+            // power per bin relative to a full-scale complex sine (0 dBFS)
+            let scale = 1.0 / (FRAMES as f32 * wsum * N as f32);
+            let p: Vec<f32> = acc.iter().map(|a| a * scale).collect();
+            let tone: f32 = (tone_bin - 4..=tone_bin + 4).map(|i| p[i]).sum();
+            let mut sorted = p.clone();
+            sorted.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            let noise = sorted[N / 2];
+            let (t_db, n_db) = (10.0 * tone.log10(), 10.0 * noise.log10());
+            println!(
+                "  {:>3}  {:>3}   {:>10.1}     {:>12.1}   {:>6.1}   {:>8.3}",
+                if amp { "on" } else { "off" },
+                lna,
+                t_db,
+                n_db,
+                t_db - n_db,
+                100.0 * clipped as f64 / total.max(1) as f64
+            );
+            results.push((amp, lna, t_db));
+        }
+    }
+    src.stop();
+    // amp gain: carrier difference amp on − off at the same LNA, where neither setting is near
+    // full scale (carrier below −12 dBFS)
+    let gains: Vec<f32> = results
+        .iter()
+        .filter(|r| !r.0)
+        .filter_map(|off| {
+            let on = results.iter().find(|r| r.0 && r.1 == off.1)?;
+            (on.2 < -12.0 && off.2 > -70.0).then_some(on.2 - off.2)
+        })
+        .collect();
+    if gains.is_empty() {
+        println!("amp gain: no usable pair (carrier too strong or too weak), try another --vga");
+    } else {
+        let g = gains.iter().sum::<f32>() / gains.len() as f32;
+        println!(
+            "amp gain: {:.1} dB (from {} LNA settings) -> {}",
+            g,
+            gains.len(),
+            if g > 9.0 { "OK (spec ~11-14 dB)" } else if g > 3.0 { "LOW" } else { "NOT WORKING" }
+        );
+    }
     Ok(())
 }
