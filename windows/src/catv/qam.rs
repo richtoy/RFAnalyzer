@@ -78,6 +78,9 @@ pub struct QamResult {
     pub points: Vec<C32>,
     /// decisions for everything after the equaliser converged
     pub decisions: Vec<Decision>,
+    /// the equalised points behind `decisions` (grid / unit power, same index), kept for the
+    /// data-aided second pass (see [`refine_phase`])
+    pub symbols: Vec<C32>,
     /// timing loop: measured clock offset of the transmitter vs the HackRF, ppm
     pub clock_ppm: f64,
     /// channel power (dBFS) in the capture
@@ -680,6 +683,9 @@ pub fn demodulate(x: &[C32], fs: f64, rs_hint: Option<f64>, want_decisions: bool
     // keep the last few thousand points for the plot
     let keep = 4000.min(pts.len());
     r.points = pts[pts.len() - keep..].to_vec();
+    if want_decisions {
+        r.symbols = pts;
+    }
     r.decisions = dec;
     r
 }
@@ -725,6 +731,56 @@ fn smooth_phase(pts: &[C32], order: u32, w: usize, scratch: &mut Vec<C32>) -> (f
     }
     let mer = if es > 0.0 { (10.0 * (ss / es).log10()) as f32 } else { 60.0 };
     (mer, (dec, std::mem::take(scratch)))
+}
+
+/// Data-aided second pass on the phase. Like the smoothing pass, but where the transmitted
+/// symbol is known (from packets Reed-Solomon corrected, see `fec::known_decisions`) the
+/// residual phase is measured against that symbol instead of the decision. Inside a burst of
+/// phase noise the decisions themselves go wrong and drag the phase estimate along with them;
+/// the known symbols (about 3 in 4 at the HackRF's ~29 dB MER) don't.
+/// Returns the new MER (against the known symbols where known), decisions and points.
+pub fn refine_phase(pts: &[C32], order: u32, known: &[Option<Decision>], w: usize) -> (f32, Vec<Decision>, Vec<C32>) {
+    let levels = ((order as f32).sqrt() as i32) / 2;
+    let scale = grid_scale(order);
+    let n = pts.len().min(known.len());
+    // residual phasor per symbol, weighted by |d|² (outer points tell the phase best); known
+    // symbols get a higher weight since they can't be wrong
+    let kw = knob("KNOWN_W", 16.0);
+    let mut prefix = Vec::with_capacity(n + 1);
+    prefix.push(C32::new(0.0, 0.0));
+    for k in 0..n {
+        let y = pts[k] * scale;
+        let v = match known[k] {
+            Some(d) => y * C32::new(d.x as f32, d.y as f32).conj() * kw,
+            None => {
+                let d = C32::new(slice_axis(y.re, levels) as f32, slice_axis(y.im, levels) as f32);
+                y * d.conj()
+            }
+        };
+        let last = *prefix.last().unwrap();
+        prefix.push(last + v);
+    }
+    let mut dec = Vec::with_capacity(n);
+    let mut out = Vec::with_capacity(n);
+    let (mut es, mut ss) = (0f64, 0f64);
+    for k in 0..n {
+        let a = k.saturating_sub(w);
+        let b = (k + w + 1).min(n);
+        let sum = prefix[b] - prefix[a];
+        let rot = if sum.norm() > 0.0 { sum.conj() / sum.norm() } else { C32::new(1.0, 0.0) };
+        let y = pts[k] * rot * scale;
+        let dd = decide(y, levels);
+        let d = match known[k] {
+            Some(kd) => C32::new(kd.x as f32, kd.y as f32),
+            None => C32::new(dd.x as f32, dd.y as f32),
+        };
+        es += (d - y).norm_sqr() as f64;
+        ss += d.norm_sqr() as f64;
+        dec.push(dd);
+        out.push(y * (1.0 / scale));
+    }
+    let mer = if es > 0.0 { (10.0 * (ss / es).log10()) as f32 } else { 60.0 };
+    (mer, dec, out)
 }
 
 /// Development: density plot of points (unit power) into a PNG.

@@ -277,7 +277,37 @@ pub fn analyse(
             }
         }
         if let Some(m) = map {
-            let (packets, stats) = fec::decode_ts(q.order, m, &q.decisions, rs);
+            let mut known = Vec::new();
+            let (mut packets, mut stats) = fec::decode_ts_known(q.order, m, &q.decisions, rs, Some(&mut known));
+            // Further passes: the packets RS corrected tell which symbols were sent; re-estimate
+            // the phase with those (±4 symbols, known symbols weighted 16×), decide again,
+            // decode again, up to 4 times while fewer packets fail. On the Ziggo feed at
+            // ~29 dB MER this took the failed packets from ~27 % to ~9 % (recordings).
+            let passes = qam::knob("PASSES", 4.0) as usize;
+            let w = qam::knob("RWIN", 4.0) as usize;
+            let mut dec = q.decisions.clone();
+            for pass in 0..passes {
+                if q.order != 256 || stats.failed == 0 || q.symbols.len() != dec.len() {
+                    break;
+                }
+                let (mer2, dec2, _) = qam::refine_phase(&q.symbols, q.order, &known, w);
+                let mut known2 = Vec::new();
+                let (p2, s2) = fec::decode_ts_known(q.order, m, &dec2, rs, Some(&mut known2));
+                if s2.failed >= stats.failed {
+                    break;
+                }
+                rep.notes.push(format!(
+                    "second pass {}: failed packets {} → {} (MER vs known symbols {mer2:.1} dB)",
+                    pass + 1,
+                    stats.failed,
+                    s2.failed
+                ));
+                packets = p2;
+                stats = s2;
+                known = known2;
+                dec = dec2;
+            }
+            drop(dec);
             for p in &packets {
                 parser.push(p);
             }

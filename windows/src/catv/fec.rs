@@ -393,6 +393,37 @@ impl Mapper {
         }
     }
 
+    /// The inverse of [`Mapper::symbols`] for one symbol: the grid point that carries the
+    /// m-bit `value`, given the quadrant (0…3, as in `symbols`) of the symbol before it.
+    /// Returns the point and its quadrant.
+    pub fn point_of(&self, value: u8, q_prev: u8) -> (Decision, u8) {
+        let msb = value >> (self.m - 2);
+        let step = self.diff.iter().position(|&d| d == msb).unwrap_or(0) as u8;
+        let q = (q_prev + step) & 3;
+        let low = value & ((1u8 << (self.m - 2)) - 1);
+        let idx = self.lut.iter().position(|&v| v == low).unwrap_or(0);
+        let a = 2 * (idx / self.half) as i32 + 1;
+        let b = 2 * (idx % self.half) as i32 + 1;
+        // undo "bring the point back into quadrant 1"
+        let (x, y) = if self.map.mirror {
+            match q {
+                0 => (a, b),
+                1 => (-a, b),
+                2 => (-a, -b),
+                _ => (a, -b),
+            }
+        } else {
+            match q {
+                0 => (a, b),
+                1 => (-b, a),
+                2 => (-a, -b),
+                _ => (b, -a),
+            }
+        };
+        let y = if self.map.conj { -y } else { y };
+        (Decision { x: x as i8, y: y as i8, q: 255 }, q)
+    }
+
     /// Symbol values (m bits each) for a run of decisions. The first symbol has no
     /// predecessor, so its MSBs are wrong; callers skip a few symbols anyway.
     pub fn symbols(&self, dec: &[Decision], out: &mut Vec<u8>) {
@@ -682,6 +713,21 @@ pub struct FecStats {
 /// Packets RS could not correct are returned too, with the transport_error_indicator set,
 /// which is what a real demodulator does; the TS parser skips them.
 pub fn decode_ts(order: u32, map: Mapping, dec: &[Decision], rs: &Rs) -> (Vec<[u8; RS_K]>, FecStats) {
+    decode_ts_known(order, map, dec, rs, None)
+}
+
+/// [`decode_ts`] that can also hand back what the corrected codewords say was sent: for each
+/// decision, the transmitted grid point, or None where its codeword failed (or for 16/64-QAM,
+/// where bytes and symbols don't line up; only 256-QAM is done).
+pub fn decode_ts_known(
+    order: u32,
+    map: Mapping,
+    dec: &[Decision],
+    rs: &Rs,
+    mut known: Option<&mut Vec<Option<Decision>>>,
+) -> (Vec<[u8; RS_K]>, FecStats) {
+    // known byte values in received (interleaved) stream order; byte b is symbol b + 1
+    let mut known_bytes: Vec<i16> = Vec::new();
     let m = bits_per_symbol(order);
     let mut sym = Vec::new();
     let mut bytes = Vec::new();
@@ -692,7 +738,10 @@ pub fn decode_ts(order: u32, map: Mapping, dec: &[Decision], rs: &Rs) -> (Vec<[u
     let mut rel = Vec::new();
     symbol_reliability(dec, &mut rel_sym);
     pack_reliability(&rel_sym[1.min(rel_sym.len())..], m, map.phase as usize, &mut rel);
-    let use_erasures = crate::catv::qam::knob("ERASE", 1.0) > 0.5;
+    // Erasure decoding (see `Rs::decode_erasures`) is off by default: once the data-aided
+    // second pass runs (`analyse`) it no longer saves packets but doubles the decoding time.
+    // CATV_ERASE=1 turns it on.
+    let use_erasures = crate::catv::qam::knob("ERASE", 0.0) > 0.5;
     let mut cw_rel = [0u8; RS_N];
     let diag = std::env::var_os("CATV_DIAG").is_some();
     let mut rank_hist = [0usize; 26];
@@ -761,6 +810,17 @@ pub fn decode_ts(order: u32, map: Mapping, dec: &[Decision], rs: &Rs) -> (Vec<[u
                 }
             }
         }
+        if res.is_some() && known.is_some() && order == 256 {
+            if known_bytes.is_empty() {
+                known_bytes = vec![-1; bytes.len()];
+            }
+            // put the corrected bytes back where the interleaver had them
+            for (i, &c) in cw.iter().enumerate() {
+                let k = start + i;
+                let j = (k - off) % IL_I;
+                known_bytes[k - (IL_I - 1 - j) * IL_M * IL_I] = c as i16;
+            }
+        }
         let ok = match res {
             Some(0) => {
                 stats.clean += 1;
@@ -794,6 +854,38 @@ pub fn decode_ts(order: u32, map: Mapping, dec: &[Decision], rs: &Rs) -> (Vec<[u
             pkt[1] |= 0x80; // transport_error_indicator
         }
         out.push(pkt);
+    }
+    if let Some(kn) = known.as_deref_mut() {
+        kn.clear();
+        kn.resize(dec.len(), None);
+        if !known_bytes.is_empty() {
+            let mapper = Mapper::new(order, map);
+            let quad = |d: &Decision| -> u8 {
+                let y = if map.conj { -(d.y as i32) } else { d.y as i32 };
+                match (d.x < 0, y < 0) {
+                    (false, false) => 0,
+                    (true, false) => 1,
+                    (true, true) => 2,
+                    (false, true) => 3,
+                }
+            };
+            // the quadrant of the previous symbol: the reconstructed one if that was known,
+            // else the decision's
+            let mut q_prev = quad(&dec[0]);
+            for (b, &v) in known_bytes.iter().enumerate() {
+                let k = b + 1;
+                if k >= dec.len() {
+                    break;
+                }
+                if v >= 0 {
+                    let (d, q) = mapper.point_of(v as u8, q_prev);
+                    kn[k] = Some(d);
+                    q_prev = q;
+                } else {
+                    q_prev = quad(&dec[k]);
+                }
+            }
+        }
     }
     if diag {
         println!("diag: byte errors per corrected codeword {err_hist:?}");
@@ -864,6 +956,28 @@ mod tests {
         let before = bad.clone();
         if rs.decode(&mut bad).is_none() {
             assert_eq!(bad, before);
+        }
+    }
+
+    #[test]
+    fn point_of_inverts_symbols() {
+        let map = Mapping { diff_alt: true, interleave: true, ..Default::default() };
+        let mapper = Mapper::new(256, map);
+        // a run of points; their symbol values, mapped back, give the points again
+        let pts: Vec<Decision> = (0..200)
+            .map(|i| Decision { x: (((i * 7) % 16) * 2 - 15) as i8, y: (((i * 11 + 3) % 16) * 2 - 15) as i8, q: 0 })
+            .collect();
+        let mut sym = Vec::new();
+        mapper.symbols(&pts, &mut sym);
+        let quad = |d: &Decision| match (d.x < 0, d.y < 0) {
+            (false, false) => 0u8,
+            (true, false) => 1,
+            (true, true) => 2,
+            (false, true) => 3,
+        };
+        for k in 1..pts.len() {
+            let (d, _) = mapper.point_of(sym[k], quad(&pts[k - 1]));
+            assert_eq!(d, pts[k], "symbol {k}");
         }
     }
 
