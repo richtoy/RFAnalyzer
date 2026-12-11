@@ -168,8 +168,42 @@ Both modes play IQ recordings too: record at 20 Msps in WIFI or BT mode, then op
 Developers: `RFA_WIFI=file.cs8 cargo test --release wifi_recording -- --ignored --nocapture`
 (or `RFA_BLE=` / `ble_recording`) prints what the decoders find in a recording.
 
+### CATV mode (HackRF, cable TV)
+Explores a cable TV feed (tested on Ziggo, the Netherlands). The HackRF is connected to the
+cable outlet; check the levels first (a cable carries strong signals) and start with the amp off.
+
+- **Sweep** 100–1000 MHz (20 Msps, 10 MHz per tuning, 100 kHz bins, about 1 s per sweep, can
+  repeat and average). Carriers are classified by shape: 8 MHz single-carrier QAM (DVB-C or
+  EuroDOCSIS 3.0), wide flat blocks (DOCSIS 3.1 OFDM), narrow carriers. Click the overview or a
+  table row to select one.
+- **Probe N QAM**: a quick blind demodulation of every QAM channel: symbol rate (6.900 MS/s =
+  DVB-C, 6.952 MS/s = EuroDOCSIS downstream), QAM order, MER, and whether an MPEG-TS comes out.
+- **Lock**: decodes one channel continuously and shows the constellation, MER, QAM order, symbol
+  clock offset, Reed-Solomon counters, and what the transport stream carries: services from the
+  SDT (this multiplex and, via SDT-other, the rest of the network), the operator's channel list
+  from the NIT (with a Lock button per multiplex), the network time (TDT) and the PIDs. A stream
+  dominated by PID 0x1FFE is reported as DOCSIS.
+
+The receiver is blind (no knowledge of the channel needed): DC and I/Q imbalance correction,
+symbol rate from the cyclic line of |x|², RRC filter (α = 0.15), carrier offset from the x⁴ line,
+Gardner timing, a 64-tap fractionally spaced widely-linear equalizer (CMA, then decision-directed
+with a PLL), the best of 16/64/256-QAM by MER. Then J.83 Annex A: differential quadrant decoding,
+byte packing, sync search (0x47 / inverted 0xB8), Forney deinterleaver (I = 12), RS(204,188) and
+energy-dispersal descrambling. The bit mapping is found once per channel and remembered.
+
+On the Ziggo feed (no attenuator) **amp on, LNA 40, VGA 10** gave the best result: about
+28.7 dB MER on 256-QAM, with ~55 % of the packets error free or corrected. That is close to what
+the HackRF's 8-bit ADC and phase noise allow; 256-QAM wants ~30 dB for error-free reception, so
+expect some RS failures. Service names still come through because the SI sections are short and
+CRC protected.
+
+Headless (prints to the console): `--catv-sweep [startMHz stopMHz] [--probe]`,
+`--catv-lock MHz [rounds]`, `--catv-capture MHz file.cs8`, `--catv-file file.cs8`, each with
+`--amp --lna N --vga N` (default amp off, LNA 8, VGA 12). Example:
+`rfanalyzer.exe --catv-lock 458 12 --amp --lna 40 --vga 10`.
+
 ### Command line
-`rfanalyzer.exe [file] [--file F] [--mode am|nfm|wfm|lsb|usb|cw|dab|lab|wifi|bt] [--freq 97.3M] [--dab-channel 12C] [--start]`
+`rfanalyzer.exe [file] [--file F] [--mode am|nfm|wfm|lsb|usb|cw|dab|lab|wifi|bt|catv] [--freq 97.3M] [--dab-channel 12C] [--start]`
 
 Testing helpers: `--fm-scan` (scan the FM band into the presets, log in `%APPDATA%\RFAnalyzer\fm_scan_log.txt`), `--scan N [--scan-lna-step D]` (DAB scans, log in `dab_scan_log.txt`), `--quit-after-scan`.
 

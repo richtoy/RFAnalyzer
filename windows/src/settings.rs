@@ -27,10 +27,12 @@ pub enum Mode {
     Wifi,
     /// Bluetooth Low Energy advertising on channels 37/38/39 (HackRF, 20 MS/s)
     Bt,
+    /// Cable TV: sweep, DVB-C / DOCSIS carriers, QAM lock and transport stream (HackRF, 20 MS/s)
+    Catv,
 }
 
 impl Mode {
-    pub const ALL: [Mode; 12] = [
+    pub const ALL: [Mode; 13] = [
         Mode::Off,
         Mode::Am,
         Mode::Nfm,
@@ -43,6 +45,7 @@ impl Mode {
         Mode::Sa,
         Mode::Wifi,
         Mode::Bt,
+        Mode::Catv,
     ];
     pub fn name(self) -> &'static str {
         match self {
@@ -58,6 +61,7 @@ impl Mode {
             Mode::Sa => "SA",
             Mode::Wifi => "WIFI",
             Mode::Bt => "BT",
+            Mode::Catv => "CATV",
         }
     }
     pub fn description(self) -> &'static str {
@@ -80,6 +84,9 @@ impl Mode {
             Mode::Bt => {
                 "Bluetooth LE advertising: devices, names, manufacturers, intervals (HackRF)"
             }
+            Mode::Catv => {
+                "Cable TV: sweep, DVB-C and DOCSIS carriers, QAM constellation, MER, services (HackRF)"
+            }
         }
     }
     /// Demodulator input rate.
@@ -91,7 +98,7 @@ impl Mode {
             Mode::Cw => 48_000,
             Mode::Dab => 2_048_000,
             Mode::Lab => 192_000,
-            Mode::Wifi | Mode::Bt => 20_000_000,
+            Mode::Wifi | Mode::Bt | Mode::Catv => 20_000_000,
         }
     }
     pub fn width_range(self) -> (u32, u32) {
@@ -107,6 +114,7 @@ impl Mode {
             Mode::Lab => (1_000, 90_000),
             Mode::Wifi => (10_000_000, 10_000_000),
             Mode::Bt => (1_000_000, 1_000_000),
+            Mode::Catv => (4_000_000, 4_000_000),
         }
     }
     pub fn default_width(self) -> u32 {
@@ -121,6 +129,7 @@ impl Mode {
             Mode::Lab => 40_000,
             Mode::Wifi => 10_000_000,
             Mode::Bt => 1_000_000,
+            Mode::Catv => 4_000_000,
         }
     }
     pub fn tune_steps(self) -> &'static [u32] {
@@ -136,6 +145,7 @@ impl Mode {
             Mode::Lab => &[100, 1_000, 5_000, 12_500, 25_000, 100_000],
             Mode::Wifi => &[5_000_000],
             Mode::Bt => &[24_000_000],
+            Mode::Catv => &[250_000, 1_000_000, 8_000_000],
         }
     }
     pub fn default_step(self) -> u32 {
@@ -151,6 +161,7 @@ impl Mode {
             Mode::Lab => 1_000,
             Mode::Wifi => 5_000_000,
             Mode::Bt => 24_000_000,
+            Mode::Catv => 8_000_000,
         }
     }
     /// The channel's extent relative to the channel frequency, for the spectrum overlay
@@ -159,7 +170,7 @@ impl Mode {
         let w = width as f64;
         match self {
             Mode::Off | Mode::Sa => (0.0, 0.0),
-            Mode::Am | Mode::Nfm | Mode::Wfm | Mode::Dab | Mode::Lab | Mode::Wifi | Mode::Bt => {
+            Mode::Am | Mode::Nfm | Mode::Wfm | Mode::Dab | Mode::Lab | Mode::Wifi | Mode::Bt | Mode::Catv => {
                 (-w, w)
             }
             Mode::Lsb => (-w, 0.0),
@@ -428,6 +439,46 @@ pub struct Settings {
     pub wireless: WirelessConfig,
     /// SA mode
     pub sa: SaConfig,
+    /// CATV mode
+    pub catv: CatvConfig,
+}
+
+/// Settings for the CATV mode. The HackRF gains are kept apart from the other modes' gains:
+/// cable levels are much higher than antenna levels, so the mode starts low (amp off).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CatvConfig {
+    /// sweep range, MHz
+    pub start_mhz: f64,
+    pub stop_mhz: f64,
+    /// keep sweeping (and averaging) instead of one sweep
+    pub continuous: bool,
+    pub hackrf_amp: bool,
+    pub hackrf_lna: u32,
+    pub hackrf_vga: u32,
+    /// channel last locked, Hz
+    pub lock_freq: u64,
+    /// table filter: show only QAM channels
+    pub only_qam: bool,
+    /// the source settings before entering CATV (rate, frequency, amp, LNA, VGA), put back on
+    /// leaving; persisted so that quitting in CATV mode doesn't lose them
+    pub restore: Option<(u32, u64, bool, u32, u32)>,
+}
+
+impl Default for CatvConfig {
+    fn default() -> Self {
+        Self {
+            start_mhz: 100.0,
+            stop_mhz: 1000.0,
+            continuous: false,
+            hackrf_amp: false,
+            hackrf_lna: 16,
+            hackrf_vga: 16,
+            lock_freq: 0,
+            only_qam: false,
+            restore: None,
+        }
+    }
 }
 
 /// How a trace is updated from new spectra.
@@ -711,6 +762,7 @@ impl Default for Settings {
             show_info_panel: true,
             lab: LabConfig::default(),
             wireless: WirelessConfig::default(),
+            catv: CatvConfig::default(),
             sa: SaConfig::default(),
         }
     }

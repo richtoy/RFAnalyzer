@@ -1,4 +1,5 @@
 pub mod analyzer;
+pub mod catv;
 pub mod colormap;
 pub mod freq;
 pub mod info;
