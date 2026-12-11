@@ -78,6 +78,48 @@ pub struct Service {
     pub scrambled: bool,
     /// PMT PID from the PAT (0 = not in the PAT)
     pub pmt_pid: u16,
+    /// elementary streams from the PMT (empty until it has been seen)
+    pub streams: Vec<EsInfo>,
+}
+
+/// One elementary stream of a service, from its PMT.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct EsInfo {
+    pub pid: u16,
+    /// stream_type: 0x02 MPEG-2 video, 0x03/0x04 MPEG audio (MP2), 0x0F AAC (ADTS),
+    /// 0x11 AAC (LATM), 0x1B H.264, 0x24 HEVC, 0x06 private (AC-3/E-AC-3/subtitles/teletext,
+    /// told apart by descriptors)
+    pub stream_type: u8,
+    /// ISO 639 language code (descriptor 0x0A), if given
+    pub lang: String,
+    /// for stream_type 0x06: AC-3 (descriptor 0x6A), E-AC-3 (0x7A), AAC (0x7C), teletext
+    /// (0x56), subtitles (0x59)
+    pub private_kind: u8,
+}
+
+impl EsInfo {
+    pub fn kind_name(&self) -> &'static str {
+        match (self.stream_type, self.private_kind) {
+            (0x01 | 0x02, _) => "MPEG-2 video",
+            (0x1B, _) => "H.264 video",
+            (0x24, _) => "HEVC video",
+            (0x03 | 0x04, _) => "MPEG audio (MP2)",
+            (0x0F, _) | (0x06, 0x7C) => "AAC audio",
+            (0x11, _) => "AAC audio (LATM)",
+            (0x06, 0x6A) | (0x81, _) => "AC-3 audio",
+            (0x06, 0x7A) => "E-AC-3 audio",
+            (0x06, 0x56) => "teletext",
+            (0x06, 0x59) => "subtitles",
+            (0x05, _) | (0x0B, _) | (0x0C, _) | (0x0D, _) => "data",
+            _ => "other",
+        }
+    }
+
+    /// True for audio the receiver can play (see `catv::radio`): MPEG-1/2 Layer II and AAC
+    /// in LATM, which is what the Ziggo radio services use.
+    pub fn playable(&self) -> bool {
+        matches!(self.stream_type, 0x03 | 0x04 | 0x11)
+    }
 }
 
 impl Service {
@@ -156,6 +198,8 @@ pub struct TsParser {
     cc: HashMap<u16, u8>,
     /// SDT / NIT sections already parsed (table, extension, section number, version)
     seen: std::collections::HashSet<(u8, u16, u8, u8)>,
+    /// PMT PIDs announced by the PAT
+    pmt_pids: std::collections::HashSet<u16>,
 }
 
 impl TsParser {
@@ -190,8 +234,8 @@ impl TsParser {
             }
             self.cc.insert(pid, cc);
         }
-        // only the SI PIDs are assembled into sections
-        let wanted = matches!(pid, PID_PAT | PID_NIT | PID_SDT | PID_TDT);
+        // only the SI PIDs (and the services' PMTs) are assembled into sections
+        let wanted = matches!(pid, PID_PAT | PID_NIT | PID_SDT | PID_TDT) || self.pmt_pids.contains(&pid);
         if !wanted || afc & 1 == 0 {
             return;
         }
@@ -259,8 +303,42 @@ impl TsParser {
                     if prog != 0 {
                         self.info.services.entry(prog).or_default().id = prog;
                         self.info.services.get_mut(&prog).unwrap().pmt_pid = ppid;
+                        self.pmt_pids.insert(ppid);
                     }
                 }
+            }
+            // PMT: the elementary streams of one program (ext = program_number)
+            (_, 0x02) => {
+                if body.len() < 4 {
+                    return;
+                }
+                let pinfo = (((body[2] & 0x0F) as usize) << 8) | body[3] as usize;
+                let mut rest = body.get(4 + pinfo..).unwrap_or(&[]);
+                let mut streams = Vec::new();
+                while rest.len() >= 5 {
+                    let st = rest[0];
+                    let epid = (((rest[1] & 0x1F) as u16) << 8) | rest[2] as u16;
+                    let len = (((rest[3] & 0x0F) as usize) << 8) | rest[4] as usize;
+                    let d = rest.get(5..5 + len).unwrap_or(&[]);
+                    let mut es = EsInfo {
+                        pid: epid,
+                        stream_type: st,
+                        ..Default::default()
+                    };
+                    for (tag, data) in descriptors(d) {
+                        match tag {
+                            0x0A if data.len() >= 3 => es.lang = String::from_utf8_lossy(&data[..3]).into_owned(),
+                            0x6A | 0x7A | 0x7C | 0x56 | 0x59 if es.private_kind == 0 => es.private_kind = tag,
+                            _ => {}
+                        }
+                    }
+                    streams.push(es);
+                    rest = rest.get(5 + len..).unwrap_or(&[]);
+                }
+                let svc = self.info.services.entry(ext).or_default();
+                svc.id = ext;
+                svc.pmt_pid = pid;
+                svc.streams = streams;
             }
             // SDT actual (0x42): this multiplex; SDT other (0x46): the network's other
             // multiplexes (ext = their transport_stream_id)

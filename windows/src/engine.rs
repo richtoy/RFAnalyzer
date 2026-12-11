@@ -576,8 +576,9 @@ impl Worker {
             }
             Cmd::Catv(a) => {
                 let status = self.status.clone();
+                let audio = self.audio.clone();
                 self.catv
-                    .get_or_insert_with(|| crate::catv::Controller::new(status))
+                    .get_or_insert_with(|| crate::catv::Controller::new(status, audio))
                     .action(a);
                 (self.repaint)();
             }
@@ -957,9 +958,10 @@ impl Worker {
     /// frames. Returns true when the block was used up (sweep / probe: no normal spectrum).
     fn process_catv(&mut self, blk: &mut IqBlock) -> bool {
         let status = self.status.clone();
+        let audio = self.audio.clone();
         let ctl = self
             .catv
-            .get_or_insert_with(|| crate::catv::Controller::new(status));
+            .get_or_insert_with(|| crate::catv::Controller::new(status, audio));
         // the engine dropped queued blocks since the last one: a lock capture isn't contiguous
         let ov = self.status.lock().overflow_blocks;
         if ov != self.catv_overflows {

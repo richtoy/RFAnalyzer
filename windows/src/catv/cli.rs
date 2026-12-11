@@ -7,6 +7,9 @@
 //! rfanalyzer --catv-capture <MHz> <file.cs8>               save one lock capture (20 MS/s, cs8)
 //! rfanalyzer --catv-file <file.cs8|.cf32>                  analyse a saved capture
 //! rfanalyzer --catv-amp-test <MHz> [--vga N]              HackRF gain check on a CW carrier
+//! rfanalyzer --catv-radio <MHz> <service_id> [s] [out.wav] record a radio service to WAV
+//! rfanalyzer --catv-listen <MHz> <service_id> [s]           run the live player (no sound
+//!                                                         output: reports how it keeps up)
 //!   gains: --amp (default off) --lna <dB, default 8> --vga <dB, default 12>
 //! ```
 //!
@@ -67,6 +70,19 @@ pub fn run(args: &[String]) -> bool {
             capture_cmd(&mut cfg, f, path)
         }
         "--catv-file" => file_cmd(pos.first().copied().unwrap_or("")),
+        "--catv-radio" => {
+            let f = (mhz(pos.first(), 434.0) * 1e6) as u64;
+            let sid = mhz(pos.get(1), 0.0) as u16;
+            let secs = mhz(pos.get(2), 10.0);
+            let out = pos.get(3).copied().unwrap_or("catv_radio.wav");
+            radio_cmd(&mut cfg, f, sid, secs, out)
+        }
+        "--catv-listen" => {
+            let f = (mhz(pos.first(), 434.0) * 1e6) as u64;
+            let sid = mhz(pos.get(1), 0.0) as u16;
+            let secs = mhz(pos.get(2), 40.0);
+            listen_cmd(&mut cfg, f, sid, secs)
+        }
         "--catv-amp-test" => {
             let f = (mhz(pos.first(), 350.0) * 1e6) as u64;
             amp_test(&mut cfg, f, value("--vga", 20))
@@ -220,6 +236,9 @@ fn print_ts(t: &ts::TsInfo) {
             s.kind_name(),
             if s.scrambled { "scrambled" } else { "free" }
         );
+        for e in &s.streams {
+            println!("        PID 0x{:04X}  type 0x{:02X}  {} {}", e.pid, e.stream_type, e.kind_name(), e.lang);
+        }
     }
     if !t.other_services.is_empty() {
         println!("SDT other: {} services on other multiplexes", t.other_services.len());
@@ -243,7 +262,7 @@ fn print_ts(t: &ts::TsInfo) {
 
 fn sweep_cmd(cfg: &mut SourceConfig, start: u64, stop: u64, probe: bool) -> Result<(), String> {
     let status = Arc::new(Mutex::new(Status::default()));
-    let mut ctl = Controller::new(status.clone());
+    let mut ctl = Controller::new(status.clone(), crate::audio::AudioShared::new());
     cfg.frequency = start;
     ctl.action(Action::Sweep {
         start,
@@ -313,9 +332,49 @@ fn sweep_cmd(cfg: &mut SourceConfig, start: u64, stop: u64, probe: bool) -> Resu
     Ok(())
 }
 
+/// The live radio player as the panel runs it, for `secs` seconds, printing its status. The
+/// audio goes to a queue nobody plays (it only shows whether decoding keeps up).
+fn listen_cmd(cfg: &mut SourceConfig, f: u64, sid: u16, secs: f64) -> Result<(), String> {
+    let status = Arc::new(Mutex::new(Status::default()));
+    let audio = crate::audio::AudioShared::new();
+    let mut ctl = Controller::new(status.clone(), audio.clone());
+    cfg.frequency = f;
+    ctl.action(Action::Listen {
+        freq: f,
+        sid,
+        name: format!("service {sid}"),
+    });
+    let t0 = Instant::now();
+    let mut last = String::new();
+    drive(cfg, &mut ctl, &status, Duration::from_secs_f64(secs + 30.0), |c| {
+        if let Some(r) = &c.radio {
+            let line = format!(
+                "{:5.1} s  {} | lost {:.0} %, buffered {:.1} s, load {:.0} % | {}",
+                t0.elapsed().as_secs_f64(),
+                r.state,
+                r.loss * 100.0,
+                r.buffered_s,
+                r.load * 100.0,
+                r.detail
+            );
+            if line[8..] != *last.get(8..).unwrap_or("") {
+                println!("{line}");
+                last = line;
+            }
+        }
+        t0.elapsed().as_secs_f64() > secs
+    })?;
+    println!(
+        "output queue: {} underruns, {} overruns",
+        audio.underruns.load(std::sync::atomic::Ordering::Relaxed),
+        audio.overruns.load(std::sync::atomic::Ordering::Relaxed)
+    );
+    Ok(())
+}
+
 fn lock_cmd(cfg: &mut SourceConfig, f: u64, rounds: u32) -> Result<(), String> {
     let status = Arc::new(Mutex::new(Status::default()));
-    let mut ctl = Controller::new(status.clone());
+    let mut ctl = Controller::new(status.clone(), crate::audio::AudioShared::new());
     cfg.frequency = f;
     ctl.action(Action::Lock(f));
     let mut printed = 0;
@@ -542,4 +601,107 @@ impl ToneMeter {
         sorted.sort_by(|a, b| a.partial_cmp(b).unwrap());
         Ok((10.0 * tone.log10(), 10.0 * sorted[n / 2].log10(), 100.0 * clipped as f64 / total.max(1) as f64))
     }
+}
+
+/// Records `secs` seconds of one multiplex, decodes it in overlapping 1 s pieces (the receiver
+/// is slower than real time), joins the transport stream and writes the audio of service
+/// `sid` to a WAV file.
+fn radio_cmd(cfg: &mut SourceConfig, f: u64, sid: u16, secs: f64, out: &str) -> Result<(), String> {
+    cfg.frequency = f;
+    let total = (secs * RATE as f64) as usize;
+    // CATV_TS=file.ts: reuse / save the joined transport stream (development)
+    let ts_file = std::env::var("CATV_TS").ok();
+    if let Some(Ok(b)) = ts_file.as_deref().map(std::fs::read) {
+        let ts_all: Vec<[u8; 188]> = b.chunks_exact(188).map(|c| c.try_into().unwrap()).collect();
+        println!("using the transport stream {} ({} packets)", ts_file.as_deref().unwrap_or(""), ts_all.len());
+        return radio_out(ts_all, sid, out);
+    }
+    // --- record (int8 I/Q as the HackRF delivers it: 40 MB per second). For development,
+    // CATV_RAW=file.cs8 reuses that recording if it exists, or saves this one there.
+    let raw_file = std::env::var("CATV_RAW").ok();
+    let mut raw: Vec<u8> = match raw_file.as_deref().map(std::fs::read) {
+        Some(Ok(r)) => {
+            println!("using the recording {}", raw_file.as_deref().unwrap_or(""));
+            r
+        }
+        _ => Vec::new(),
+    };
+    if raw.is_empty() {
+        let (mut src, rx) = open(cfg)?;
+        raw.reserve(total * 2);
+        let mut skip = 4;
+        let mut gaps = 0;
+        while raw.len() < total * 2 {
+            let blk = rx.recv_timeout(Duration::from_secs(2)).map_err(|_| "no samples".to_string())?;
+            if skip > 0 {
+                skip -= 1;
+                continue;
+            }
+            if rx.len() > 30 {
+                gaps += 1;
+            }
+            raw.extend_from_slice(&blk.raw);
+        }
+        src.stop();
+        println!("recorded {:.1} s at {:.3} MHz{}", secs, f as f64 / 1e6, if gaps > 0 { " (USB backlog: samples may be missing)" } else { "" });
+        if let Some(path) = &raw_file {
+            std::fs::write(path, &raw).map_err(|e| e.to_string())?;
+        }
+    }
+    let total = total.min(raw.len() / 2);
+    // --- demodulate in overlapping pieces and join the TS
+    let threads = radio::decode_threads();
+    let mut mapping = None;
+    // find the FEC mapping on the first second (as the live player does once), so the time
+    // below is the steady-state decoding speed
+    radio::decode_recording(&raw[..(RATE as usize).min(total) * 2], f, &mut mapping, threads, None);
+    let t0 = Instant::now();
+    let d = radio::decode_recording(&raw[..total * 2], f, &mut mapping, threads, None);
+    println!(
+        "MER {:.1} dB, {} of {} TS packets unrepairable ({:.0} %), {} joins missed, {threads} threads",
+        d.mer_db,
+        d.failed,
+        d.total,
+        d.failed as f64 * 100.0 / d.total.max(1) as f64,
+        d.breaks
+    );
+    let ts_all = d.packets;
+    println!(
+        "decoded in {:.1} s ({:.2}× real time), {} TS packets",
+        t0.elapsed().as_secs_f64(),
+        t0.elapsed().as_secs_f64() / (total as f64 / RATE as f64),
+        ts_all.len()
+    );
+    if let Some(path) = &ts_file {
+        std::fs::write(path, ts_all.concat()).map_err(|e| e.to_string())?;
+    }
+    radio_out(ts_all, sid, out)
+}
+
+/// The audio part of [`radio_cmd`]: finds service `sid` in the transport stream and writes its
+/// sound to a WAV file.
+fn radio_out(ts_all: Vec<[u8; 188]>, sid: u16, out: &str) -> Result<(), String> {
+    // --- find the service's audio stream in its PMT
+    let mut parser = ts::TsParser::new();
+    for p in &ts_all {
+        parser.push(p);
+    }
+    let info = &parser.info;
+    let Some(svc) = info.services.get(&sid) else {
+        let list: Vec<String> = info.services.keys().map(|k| k.to_string()).collect();
+        return Err(format!("service {sid} not in this multiplex (services: {})", list.join(" ")));
+    };
+    let Some(es) = svc.streams.iter().find(|e| matches!(e.stream_type, 0x03 | 0x04 | 0x11)) else {
+        return Err(format!("service {sid}: no MP2 or AAC-LATM audio in its PMT ({:?})", svc.streams));
+    };
+    println!("service {sid}: audio PID 0x{:04X}, {}", es.pid, es.kind_name());
+    let mut dec = radio::RadioDecoder::new(es).ok_or("no decoder for this stream")?;
+    for p in &ts_all {
+        dec.push(p);
+    }
+    println!("{}", dec.stats());
+    let pcm = dec.take_pcm();
+    radio::write_wav(out, &pcm).map_err(|e| e.to_string())?;
+    println!("wrote {:.1} s of audio to {out}", pcm.frames.len() as f64 / pcm.rate as f64);
+    Ok(())
 }

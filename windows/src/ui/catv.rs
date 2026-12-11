@@ -186,6 +186,14 @@ impl RfaApp {
         }
         ui.separator();
 
+        // ---- radio being played
+        if let Some(rs) = &c.radio {
+            if radio_view(ui, rs) {
+                self.engine.send(Cmd::Catv(Action::Stop));
+            }
+            ui.separator();
+        }
+
         // ---- sweep overview
         if !c.sweep_db.is_empty() {
             if let Some(f) = sweep_overview(ui, &c, self.s.catv.lock_freq) {
@@ -203,9 +211,15 @@ impl RfaApp {
             ui.separator();
             lock_view(ui, r);
             ui.separator();
-            if let Some(f) = ts_view(ui, r) {
-                self.s.catv.lock_freq = f;
-                self.engine.send(Cmd::Catv(Action::Lock(f)));
+            match ts_view(ui, r, c.radio.as_ref()) {
+                Some(TsClick::Lock(f)) => {
+                    self.s.catv.lock_freq = f;
+                    self.engine.send(Cmd::Catv(Action::Lock(f)));
+                }
+                Some(TsClick::Listen(sid, name)) => {
+                    self.engine.send(Cmd::Catv(Action::Listen { freq: r.freq, sid, name }));
+                }
+                None => {}
             }
         } else if c.lock_freq.is_some() {
             ui.separator();
@@ -459,7 +473,46 @@ fn constellation(ui: &mut egui::Ui, r: &ChannelReport) {
 }
 
 /// Transport stream contents. Returns a NIT multiplex to lock onto, if one was clicked.
-fn ts_view(ui: &mut egui::Ui, r: &ChannelReport) -> Option<u64> {
+/// What was clicked in the transport stream view.
+enum TsClick {
+    /// lock this channel (from the NIT list)
+    Lock(u64),
+    /// play this radio service of the locked channel
+    Listen(u16, String),
+}
+
+/// The radio player: what plays, how well, and a Stop button. Returns true when Stop was
+/// pressed.
+fn radio_view(ui: &mut egui::Ui, r: &crate::catv::radio::RadioStatus) -> bool {
+    let mut stop = false;
+    ui.horizontal_wrapped(|ui| {
+        ui.label(RichText::new(format!("🔊 {}", r.name)).size(16.0).strong());
+        ui.label(mono(format!("service {} · {:.3} MHz", r.sid, r.freq as f64 / 1e6)));
+        if ui.button("Stop radio").clicked() {
+            stop = true;
+        }
+    });
+    ui.label(&r.state);
+    if r.load > 0.0 {
+        let col = if r.loss < 0.05 { GOOD } else if r.loss < 0.25 { WARN } else { BAD };
+        ui.label(RichText::new(format!(
+            "{:.0} % of audio frames lost in the last chunk · {:.1} s buffered · decoding takes {:.0} % of real time",
+            r.loss * 100.0,
+            r.buffered_s,
+            r.load * 100.0
+        )).color(col));
+    }
+    if !r.detail.is_empty() {
+        ui.label(RichText::new(&r.detail).small().weak());
+    }
+    ui.label(RichText::new(format!(
+        "Records {:.1} s at a time and decodes it on all cores while the next records, so the sound starts ~12 s after pressing Listen and runs that far behind.",
+        crate::catv::radio::CHUNK_SECS
+    )).small().weak());
+    stop
+}
+
+fn ts_view(ui: &mut egui::Ui, r: &ChannelReport, radio: Option<&crate::catv::radio::RadioStatus>) -> Option<TsClick> {
     let t = &r.ts;
     let mut go = None;
     if t.packets == 0 {
@@ -496,7 +549,7 @@ fn ts_view(ui: &mut egui::Ui, r: &ChannelReport) -> Option<u64> {
                 ui.label(RichText::new("Waiting for the PAT / SDT (sent every 0.1–2 s).").weak());
             }
             egui::Grid::new("catv-svc-grid").striped(true).spacing(vec2(10.0, 2.0)).show(ui, |ui| {
-                for h in ["id", "name", "provider", "type", ""] {
+                for h in ["id", "name", "provider", "type", "", "audio", ""] {
                     ui.label(RichText::new(h).weak().small());
                 }
                 ui.end_row();
@@ -506,6 +559,24 @@ fn ts_view(ui: &mut egui::Ui, r: &ChannelReport) -> Option<u64> {
                     ui.label(&s.provider);
                     ui.label(s.kind_name());
                     ui.label(if s.scrambled { RichText::new("scrambled").color(WARN) } else { RichText::new("free").color(GOOD) });
+                    // the audio stream from the PMT, and Listen for the ones the player can decode
+                    let audio = s.streams.iter().find(|e| e.playable());
+                    ui.label(RichText::new(audio.map(|e| e.kind_name()).unwrap_or("")).small());
+                    let playing = radio.is_some_and(|p| p.sid == s.id && p.freq == r.freq);
+                    if playing {
+                        ui.label(RichText::new("playing").color(GOOD));
+                    } else if audio.is_some() && !s.scrambled {
+                        if ui
+                            .small_button("▶ Listen")
+                            .on_hover_text("Play this radio service (stops the lock; the sound starts after ~12 s)")
+                            .clicked()
+                        {
+                            let name = if s.name.is_empty() { format!("service {}", s.id) } else { s.name.clone() };
+                            go = Some(TsClick::Listen(s.id, name));
+                        }
+                    } else {
+                        ui.label("");
+                    }
                     ui.end_row();
                 }
             });
@@ -551,7 +622,7 @@ fn ts_view(ui: &mut egui::Ui, r: &ChannelReport) -> Option<u64> {
                         ui.label(mono(format!("{}", m.qam)));
                         ui.label(mono(format!("{:.3}", m.symbol_rate as f64 / 1e6)));
                         if ui.small_button("Lock").clicked() {
-                            go = Some(m.frequency);
+                            go = Some(TsClick::Lock(m.frequency));
                         }
                         ui.end_row();
                     }

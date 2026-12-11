@@ -121,6 +121,18 @@ pub fn rrc_taps(sps: f64, alpha: f64, span: usize) -> Vec<f32> {
     h.iter().map(|v| (v / s) as f32).collect()
 }
 
+thread_local! {
+    /// Set on threads that already run in parallel with others (the radio decoder runs one
+    /// capture per core): their filters then stay on that one thread instead of fanning out
+    /// over all cores again, which only adds switching and cache traffic.
+    static SINGLE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Keep this thread's demodulation on this thread (see `SINGLE`).
+pub fn single_threaded() {
+    SINGLE.with(|s| s.set(true));
+}
+
 /// FIR filter (real taps, complex data), split over all CPU cores. Output has the input's
 /// length; the group delay is removed so output[i] lines up with input[i].
 pub fn fir_parallel(x: &[C32], taps: &[f32]) -> Vec<C32> {
@@ -128,10 +140,11 @@ pub fn fir_parallel(x: &[C32], taps: &[f32]) -> Vec<C32> {
     let nt = taps.len();
     let half = nt / 2;
     let mut out = vec![C32::new(0.0, 0.0); n];
-    let threads = std::thread::available_parallelism()
-        .map(|v| v.get())
-        .unwrap_or(4)
-        .clamp(1, 16);
+    let threads = if SINGLE.with(|s| s.get()) {
+        1
+    } else {
+        std::thread::available_parallelism().map(|v| v.get()).unwrap_or(4).clamp(1, 16)
+    };
     let chunk = n.div_ceil(threads).max(1);
     std::thread::scope(|s| {
         for (ci, o) in out.chunks_mut(chunk).enumerate() {
@@ -376,12 +389,20 @@ impl Equalizer {
     #[inline]
     fn output(&self, z: &[C32], k: usize) -> C32 {
         let base = 2 * k + 1 + NTAPS;
-        let mut acc = C32::new(0.0, 0.0);
+        // the NTAPS samples as a fixed-size array (no bounds checks in the loop); tap i sits
+        // on z[base − i] = xs[NTAPS − 1 − i]
+        let xs: &[C32; NTAPS] = z[base + 1 - NTAPS..=base].try_into().unwrap();
+        // w·x + v·x* written out in real arithmetic, summed in 8 lanes so the compiler can
+        // use SIMD (a single running sum can't be reordered)
+        let mut ar = [0f32; 8];
+        let mut ai = [0f32; 8];
         for i in 0..NTAPS {
-            let x = z[base - i];
-            acc += self.w[i] * x + self.v[i] * x.conj();
+            let x = xs[NTAPS - 1 - i];
+            let (w, v) = (self.w[i], self.v[i]);
+            ar[i % 8] += (w.re + v.re) * x.re + (v.im - w.im) * x.im;
+            ai[i % 8] += (w.im + v.im) * x.re + (w.re - v.re) * x.im;
         }
-        acc
+        C32::new(ar.iter().sum(), ai.iter().sum())
     }
     /// LMS-type update with error `err` (desired − output, in signal units) and step `mu`.
     /// `wl`: also adapt the conjugate taps. Not during CMA: the modulus of s* is that of s,
@@ -389,14 +410,16 @@ impl Equalizer {
     #[inline]
     fn update(&mut self, z: &[C32], k: usize, err: C32, mu: f32, wl: bool) {
         let base = 2 * k + 1 + NTAPS;
+        let xs: &[C32; NTAPS] = z[base + 1 - NTAPS..=base].try_into().unwrap();
+        let e = err * mu;
         for i in 0..NTAPS {
-            let x = z[base - i];
-            self.w[i] += err * x.conj() * mu;
+            let x = xs[NTAPS - 1 - i];
+            self.w[i] += e * x.conj();
         }
         if wl {
             for i in 0..NTAPS {
-                let x = z[base - i];
-                self.v[i] += err * x * mu;
+                let x = xs[NTAPS - 1 - i];
+                self.v[i] += e * x;
             }
         }
     }
@@ -476,25 +499,43 @@ impl Equalizer {
 /// estimate (None = estimate in 5.0–7.2 MHz), `want_decisions` = keep decisions for FEC.
 pub fn demodulate(x: &[C32], fs: f64, rs_hint: Option<f64>, want_decisions: bool) -> QamResult {
     let mut r = QamResult::default();
+    // CATV_TIMING=1: print how long each stage takes (development)
+    let timing = std::env::var_os("CATV_TIMING").is_some();
+    let t0 = std::time::Instant::now();
+    let lap = |what: &str| {
+        if timing {
+            println!("timing: {what} at {:.0} ms", t0.elapsed().as_secs_f64() * 1000.0);
+        }
+    };
     if x.len() < 200_000 {
         r.notes.push("capture too short".into());
         return r;
     }
     // --- DC: the HackRF's LO leakage sits right in the middle of the channel; subtract it
     let mean = x.iter().fold(C32::new(0.0, 0.0), |a, &b| a + b) / x.len() as f32;
-    let xs: Vec<C32> = x.iter().map(|&c| c - mean).collect();
-    let pwr = xs.iter().step_by(3).map(|c| c.norm_sqr()).sum::<f32>() / (xs.len() / 3) as f32;
+    // power and E[x²] from every third sample, DC removed on the fly (no copy of the
+    // capture yet: these buffers are big and the memory traffic is what limits the speed
+    // when many captures are decoded at once)
+    let n3 = (x.len() / 3).max(1) as f32;
+    let (pwr, m2) = x.iter().step_by(3).fold((0f32, C32::new(0.0, 0.0)), |(p, m), &c| {
+        let d = c - mean;
+        (p + d.norm_sqr(), m + d * d)
+    });
+    let (pwr, m2) = (pwr / n3, m2 / n3);
     r.level_db = 10.0 * pwr.max(1e-20).log10();
     // --- I/Q imbalance, first order: a proper (circular) signal has E[x²] = 0; a gain/phase
     // mismatch r = μs + νs* makes E[r²] ≈ 2·μν·E|s|². Removing β·r* with β = E[r²] / 2E|r|²
     // cancels most of the mirror image; the widely linear equaliser cleans up the rest.
-    let m2 = xs.iter().step_by(3).fold(C32::new(0.0, 0.0), |a, c| a + c * c) / (xs.len() / 3) as f32;
     let beta = m2 / (2.0 * pwr.max(1e-20));
-    let xs: Vec<C32> = if knob("IQ", 1.0) > 0.5 {
-        xs.iter().map(|&c| c - beta * c.conj()).collect()
-    } else {
-        xs
-    };
+    let beta = if knob("IQ", 1.0) > 0.5 { beta } else { C32::new(0.0, 0.0) };
+    // DC and image removed in one pass
+    let xs: Vec<C32> = x
+        .iter()
+        .map(|&c| {
+            let d = c - mean;
+            d - beta * d.conj()
+        })
+        .collect();
     r.notes.push(format!(
         "I/Q image {:.1} dBc corrected",
         20.0 * beta.norm().max(1e-6).log10()
@@ -522,6 +563,7 @@ pub fn demodulate(x: &[C32], fs: f64, rs_hint: Option<f64>, want_decisions: bool
         return r;
     }
     let sps = fs / rs;
+    lap("DC, I/Q, symbol rate");
 
     // --- matched filter
     let taps = rrc_taps(sps, ROLLOFF, 10);
@@ -538,8 +580,10 @@ pub fn demodulate(x: &[C32], fs: f64, rs_hint: Option<f64>, want_decisions: bool
         *v *= C32::new(ph.cos() as f32, ph.sin() as f32);
     }
 
+    lap("matched filter, carrier offset");
     // --- timing recovery
     let (mut z, integ) = gardner(&y, sps);
+    lap("timing recovery");
     drop(y);
     r.clock_ppm = integ * 1e6;
     // normalise to unit power
@@ -587,6 +631,7 @@ pub fn demodulate(x: &[C32], fs: f64, rs_hint: Option<f64>, want_decisions: bool
         save_png(&pre, "catv_pre.png");
     }
 
+    lap("CMA");
     // --- order: try each from the CMA state on the same stretch, keep the best MER
     let ntry = 25_000.min((nsym - ncma) / 2);
     let mut best = (0u32, -99f32, eq.clone());
@@ -599,6 +644,7 @@ pub fn demodulate(x: &[C32], fs: f64, rs_hint: Option<f64>, want_decisions: bool
         }
     }
     let (order, _, mut eq) = best;
+    lap("order trial");
     // a wrong grid gives ~10–15 dB; locked 64-QAM needs ~22 dB and 256-QAM ~28 dB to decode
     let locked_mer = match order {
         16 => 14.0,
@@ -649,6 +695,7 @@ pub fn demodulate(x: &[C32], fs: f64, rs_hint: Option<f64>, want_decisions: bool
         k = k1;
     }
     let mut mer = if mers.is_empty() { 0.0 } else { median(&mers) };
+    lap("decision-directed equaliser");
     // --- second pass on the phase. The loop above is causal: it can only react to phase noise
     // after it happened. Offline we can do better: take each symbol's residual phase against its
     // decision, smooth it with a centred (zero-lag) moving average, take that out, decide again.
@@ -664,6 +711,7 @@ pub fn demodulate(x: &[C32], fs: f64, rs_hint: Option<f64>, want_decisions: bool
             pts = newdec.1;
         }
     }
+    lap("phase smoothing");
     if restores > 0 {
         r.notes.push(format!("equaliser restored {restores}× after losing lock"));
     }

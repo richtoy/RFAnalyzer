@@ -41,6 +41,8 @@ const IL_DELAY: usize = (IL_I - 1) * IL_M * IL_I;
 pub struct Rs {
     exp: [u8; 512],
     log: [u8; 256],
+    /// mul_a[j][x] = x·α^j: the syndrome loop is then one table lookup per byte
+    mul_a: Box<[[u8; 256]; 16]>,
 }
 
 impl Rs {
@@ -60,7 +62,13 @@ impl Rs {
         for i in 255..512 {
             exp[i] = exp[i - 255];
         }
-        Self { exp, log }
+        let mut mul_a = Box::new([[0u8; 256]; 16]);
+        for (j, row) in mul_a.iter_mut().enumerate() {
+            for x in 1..256usize {
+                row[x] = exp[log[x] as usize + j];
+            }
+        }
+        Self { exp, log, mul_a }
     }
     #[inline]
     fn mul(&self, a: u8, b: u8) -> u8 {
@@ -89,10 +97,10 @@ impl Rs {
         let mut s = [0u8; 16];
         for (j, sj) in s.iter_mut().enumerate() {
             // Horner: ((c0·a + c1)·a + c2)… with a = α^j
-            let a = self.pow_a(j);
+            let t = &self.mul_a[j];
             let mut acc = 0u8;
             for &c in cw {
-                acc = self.mul(acc, a) ^ c;
+                acc = t[acc as usize] ^ c;
             }
             *sj = acc;
         }
@@ -734,16 +742,19 @@ pub fn decode_ts_known(
     Mapper::new(order, map).symbols(dec, &mut sym);
     // the first symbol of `dec` has a wrong differential reference: drop it
     pack_bytes(&sym[1.min(sym.len())..], m, map.phase as usize, &mut bytes);
-    let mut rel_sym = Vec::new();
-    let mut rel = Vec::new();
-    symbol_reliability(dec, &mut rel_sym);
-    pack_reliability(&rel_sym[1.min(rel_sym.len())..], m, map.phase as usize, &mut rel);
     // Erasure decoding (see `Rs::decode_erasures`) is off by default: once the data-aided
     // second pass runs (`analyse`) it no longer saves packets but doubles the decoding time.
     // CATV_ERASE=1 turns it on.
     let use_erasures = crate::catv::qam::knob("ERASE", 0.0) > 0.5;
-    let mut cw_rel = [0u8; RS_N];
     let diag = std::env::var_os("CATV_DIAG").is_some();
+    // byte reliabilities: only needed for erasures and the diagnostics
+    let mut rel = Vec::new();
+    if use_erasures || diag {
+        let mut rel_sym = Vec::new();
+        symbol_reliability(dec, &mut rel_sym);
+        pack_reliability(&rel_sym[1.min(rel_sym.len())..], m, map.phase as usize, &mut rel);
+    }
+    let mut cw_rel = [0u8; RS_N];
     let mut rank_hist = [0usize; 26];
     let mut err_hist = [0usize; 17];
     let mut order_buf: Vec<usize> = Vec::with_capacity(RS_N);

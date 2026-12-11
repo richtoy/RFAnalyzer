@@ -203,8 +203,20 @@ gain LNA 32, VGA 4. Too much gain anywhere in front (a single broadband amplifie
 the cable) overloads it with the whole cable spectrum, and the MER drops to ~21 dB whatever the
 HackRF's own gains. `--catv-amp-test MHz` checks the HackRF's own amplifier with a CW carrier.
 
+**Radio.** Once a channel is locked and its PMTs have arrived, each free service with MPEG
+Layer II (MP2) or AAC-LATM sound gets a **▶ Listen** button. The player records 6.4 s at a
+time and decodes it on all cores (16 pieces of 0.5 s in parallel) while the next 6.4 s
+records, then plays it through the normal audio output: the sound starts ~12 s after the click
+and stays that far behind. MP2 goes through symphonia, AAC-LATM through the faad2 that DAB+
+uses. Gaps (packets Reed-Solomon couldn't repair, frames the decoder rejects) become silence,
+placed by the PES time stamps. On Ziggo the Dutch stations are MP2 (434 and 322 MHz), the
+German public ones AAC-LATM (434 MHz). At ~28 dB MER about a third of the TS packets fail:
+MP2 loses ~10–20 % of its frames, AAC (which doesn't tolerate bit errors) ~60 %.
+
 Headless (prints to the console): `--catv-sweep [startMHz stopMHz] [--probe]`,
-`--catv-lock MHz [rounds]`, `--catv-capture MHz file.cs8`, `--catv-file file.cs8`, `--catv-amp-test MHz`, each with
+`--catv-lock MHz [rounds]`, `--catv-capture MHz file.cs8`, `--catv-file file.cs8`, `--catv-amp-test MHz`,
+`--catv-radio MHz service_id [seconds] [out.wav]` (record, decode, write the sound to a WAV),
+`--catv-listen MHz service_id [seconds]` (the live player without sound output), each with
 `--amp --lna N --vga N` (default amp off, LNA 8, VGA 12). Example:
 `rfanalyzer.exe --catv-lock 458 12 --amp --lna 40 --vga 10`.
 

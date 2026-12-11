@@ -24,6 +24,7 @@
 pub mod cli;
 pub mod fec;
 pub mod qam;
+pub mod radio;
 pub mod sweep;
 pub mod ts;
 
@@ -52,6 +53,8 @@ pub enum Action {
     Probe(Vec<u64>),
     /// Capture and decode this channel centre (Hz) over and over
     Lock(u64),
+    /// Play radio service `sid` of the channel at `freq` (Hz); `name` for the panel
+    Listen { freq: u64, sid: u16, name: String },
     /// Stop whatever runs; keep the results
     Stop,
     /// Forget all results
@@ -133,6 +136,8 @@ pub struct CatvStatus {
     pub lock_freq: Option<u64>,
     /// a problem to show (wrong sample rate, no HackRF …)
     pub warning: Option<String>,
+    /// the radio service being played
+    pub radio: Option<radio::RadioStatus>,
 }
 
 // ------------------------------------------------------------------ analysis thread
@@ -235,6 +240,25 @@ pub fn analyse(
     mapping: &mut Option<(u32, fec::Mapping)>,
     parser: &mut ts::TsParser,
 ) -> ChannelReport {
+    let (rep, packets) = analyse_packets(x, fs, freq, rs, mapping, None);
+    for p in &packets {
+        parser.push(p);
+    }
+    rep
+}
+
+/// [`analyse`] without the TS parser: returns the transport stream packets in order
+/// (uncorrectable ones with the transport_error_indicator set). `passes`: data-aided passes
+/// after the first decode (None = the default of 4, or CATV_PASSES).
+pub fn analyse_packets(
+    x: &[C32],
+    fs: f64,
+    freq: u64,
+    rs: &fec::Rs,
+    mapping: &mut Option<(u32, fec::Mapping)>,
+    passes: Option<usize>,
+) -> (ChannelReport, Vec<[u8; 188]>) {
+    let mut out_packets = Vec::new();
     let t0 = Instant::now();
     let q = qam::demodulate(x, fs, None, true);
     let mut rep = ChannelReport {
@@ -263,6 +287,7 @@ pub fn analyse(
                 map = None;
             }
         }
+        let cached = mapping.filter(|(o, _)| *o == q.order).map(|(_, m)| m);
         if map.is_none() {
             if let Some(si) = fec::find_sync(q.order, &q.decisions, rs) {
                 rep.notes.push(format!(
@@ -272,9 +297,18 @@ pub fn analyse(
                     si.map.describe()
                 ));
                 map = Some(si.map);
+            } else if cached.is_some() {
+                // the search needs a stretch of clean codewords; at a marginal MER the
+                // mapping that worked before is still the best guess (it rarely changes)
+                rep.notes.push("no TS sync found, using the previous mapping".into());
+                map = cached;
             } else {
                 rep.notes.push("no TS sync".into());
             }
+        }
+        let timing = std::env::var_os("CATV_TIMING").is_some();
+        if timing {
+            println!("timing: mapping check/search done at {:.0} ms", t0.elapsed().as_secs_f64() * 1000.0);
         }
         if let Some(m) = map {
             let mut known = Vec::new();
@@ -283,14 +317,20 @@ pub fn analyse(
             // the phase with those (±4 symbols, known symbols weighted 16×), decide again,
             // decode again, up to 4 times while fewer packets fail. On the Ziggo feed at
             // ~29 dB MER this took the failed packets from ~27 % to ~9 % (recordings).
-            let passes = qam::knob("PASSES", 4.0) as usize;
+            let passes = passes.unwrap_or(qam::knob("PASSES", 4.0) as usize);
             let w = qam::knob("RWIN", 4.0) as usize;
             let mut dec = q.decisions.clone();
             for pass in 0..passes {
                 if q.order != 256 || stats.failed == 0 || q.symbols.len() != dec.len() {
                     break;
                 }
+                if timing {
+                    println!("timing: decode {pass} done at {:.0} ms", t0.elapsed().as_secs_f64() * 1000.0);
+                }
                 let (mer2, dec2, _) = qam::refine_phase(&q.symbols, q.order, &known, w);
+                if timing {
+                    println!("timing: refine {pass} done at {:.0} ms", t0.elapsed().as_secs_f64() * 1000.0);
+                }
                 let mut known2 = Vec::new();
                 let (p2, s2) = fec::decode_ts_known(q.order, m, &dec2, rs, Some(&mut known2));
                 if s2.failed >= stats.failed {
@@ -308,9 +348,7 @@ pub fn analyse(
                 dec = dec2;
             }
             drop(dec);
-            for p in &packets {
-                parser.push(p);
-            }
+            out_packets = packets;
             rep.ts_sync = stats.clean + stats.corrected > stats.packets / 2;
             rep.mapping = m.describe();
             rep.fec = stats;
@@ -320,7 +358,10 @@ pub fn analyse(
         }
     }
     rep.took_ms = t0.elapsed().as_secs_f32() * 1000.0;
-    rep
+    if std::env::var_os("CATV_TIMING").is_some() {
+        println!("timing: FEC and second passes done at {:.0} ms", rep.took_ms);
+    }
+    (rep, out_packets)
 }
 
 // ------------------------------------------------------------------ engine-side controller
@@ -330,6 +371,8 @@ enum Task {
     Sweep { sweep: sweep::Sweep, continuous: bool },
     Probe { list: Vec<u64>, idx: usize, settle: u32, buf: Vec<C32> },
     Lock { freq: u64, settle: u32, buf: Vec<C32> },
+    /// recording a channel without pause for the radio player
+    Radio { player: radio::RadioPlayer, settle: u32 },
 }
 
 /// What the engine should do after a block.
@@ -345,6 +388,7 @@ pub struct Outcome {
 /// Lives in the engine thread while CATV mode is on.
 pub struct Controller {
     status: Arc<Mutex<Status>>,
+    audio: Arc<crate::audio::AudioShared>,
     analyst: Analyst,
     task: Task,
     /// the engine dropped blocks during the capture in progress
@@ -353,9 +397,10 @@ pub struct Controller {
 }
 
 impl Controller {
-    pub fn new(status: Arc<Mutex<Status>>) -> Self {
+    pub fn new(status: Arc<Mutex<Status>>, audio: Arc<crate::audio::AudioShared>) -> Self {
         status.lock().catv.get_or_insert_with(CatvStatus::default);
         Self {
+            audio,
             analyst: Analyst::spawn(status.clone()),
             status,
             task: Task::Idle,
@@ -395,6 +440,7 @@ impl Controller {
                     c.busy = true;
                     c.progress = 0.0;
                     c.lock_freq = None;
+                    c.radio = None;
                 });
             }
             Action::Probe(list) => {
@@ -410,6 +456,7 @@ impl Controller {
                     c.busy = true;
                     c.progress = 0.0;
                     c.lock_freq = None;
+                    c.radio = None;
                 });
             }
             Action::Lock(freq) => {
@@ -426,7 +473,27 @@ impl Controller {
                     if c.lock_freq != Some(freq) {
                         c.lock = None;
                     }
+                    c.radio = None;
                     c.lock_freq = Some(freq);
+                });
+            }
+            Action::Listen { freq, sid, name } => {
+                let player = radio::RadioPlayer::start(freq, sid, name.clone(), self.audio.clone(), self.status.clone());
+                self.task = Task::Radio {
+                    player,
+                    settle: SETTLE_BLOCKS,
+                };
+                self.gap = false;
+                self.publish(|c| {
+                    c.task = format!("Radio: {name} ({:.3} MHz)", freq as f64 / 1e6);
+                    c.busy = false;
+                    c.radio = Some(radio::RadioStatus {
+                        freq,
+                        sid,
+                        name,
+                        state: format!("Recording the first {:.0} s…", radio::CHUNK_SECS),
+                        ..Default::default()
+                    });
                 });
             }
             Action::Stop => {
@@ -435,6 +502,7 @@ impl Controller {
                     c.task = "Idle".into();
                     c.busy = false;
                     c.lock_freq = None;
+                    c.radio = None;
                 });
             }
             Action::Clear => {
@@ -564,6 +632,28 @@ impl Controller {
                         }
                         Err(TrySendError::Disconnected(_)) => self.task = Task::Idle,
                     }
+                }
+            }
+            Task::Radio { player, settle } => {
+                let f = player.freq;
+                if hw != f {
+                    out.tune = Some(f);
+                    *settle = SETTLE_BLOCKS;
+                    return out;
+                }
+                if *settle > 0 {
+                    *settle -= 1;
+                    return out;
+                }
+                player.push(samples, std::mem::take(&mut self.gap));
+                if player.dropped > 0 && self.last_partial.elapsed().as_millis() > 500 {
+                    self.last_partial = Instant::now();
+                    let d = player.dropped;
+                    self.publish(|c| {
+                        if let Some(r) = c.radio.as_mut() {
+                            r.state = format!("Decoding is slower than real time: {d} chunks skipped");
+                        }
+                    });
                 }
             }
             Task::Lock { freq, settle, buf } => {
