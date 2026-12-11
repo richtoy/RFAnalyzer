@@ -325,11 +325,15 @@ pub fn classify(db: &[f32], start: f64) -> Vec<Carrier> {
             }
             let mut pieces = vec![(p, q)];
             // a wide piece that is a whole number of 8 MHz channels with shallow dips at the
-            // channel edges: split it into those channels
+            // channel edges: split it into those channels. Adjacent cable channels often leave
+            // only a faint notch between them (and with different gains or averaging one notch
+            // may vanish into the noise), so at least half of the expected notches is enough;
+            // the missing cuts go where the 8 MHz raster puts them. A DOCSIS 3.1 OFDM block has
+            // no notches at all, so it stays whole.
             let width = (q - p) as f64 * BIN_HZ;
             if width > 12e6 {
                 let nch = (width / 8e6).round();
-                if (width - nch * 8e6).abs() < 1.5e6 && nch <= 6.0 {
+                if (width - nch * 8e6).abs() < 1.5e6 && nch <= 16.0 {
                     let shallow = dips(&s, p, q, 1.5);
                     let step = (q - p) as f64 / nch;
                     let mut ok = 0;
@@ -339,10 +343,13 @@ pub fn classify(db: &[f32], start: f64) -> Vec<Carrier> {
                         if let Some(&d) = shallow.iter().find(|&&d| (d as f64 - expect).abs() * BIN_HZ < 0.8e6) {
                             sub.push(d);
                             ok += 1;
+                        } else {
+                            sub.push(expect.round() as usize);
                         }
                     }
                     sub.push(q);
-                    if ok == nch as usize - 1 {
+                    let need = nch as usize - 1;
+                    if ok >= 1 && 2 * ok >= need {
                         pieces = sub.windows(2).map(|x| (x[0], x[1])).collect();
                     }
                 }
@@ -423,8 +430,21 @@ mod tests {
                 db[i] = -60.0;
             }
         }
+        // five adjacent channels 418–458 MHz (centres 422…454) with faint 2 dB notches
+        // between them, except one notch that is missing
+        for i in 0..n {
+            let fr = f(i);
+            if (418e6..458e6).contains(&fr) {
+                let edge = ((fr - 418e6) % 8e6).min(8e6 - (fr - 418e6) % 8e6);
+                let missing = (fr - 434e6).abs() < 1e6;
+                db[i] = if edge < 0.3e6 && !missing && fr > 419e6 && fr < 457e6 { -52.5 } else { -50.0 };
+            }
+        }
         let c = classify(&db, start);
-        let qam: Vec<_> = c.iter().filter(|x| x.kind == CarrierKind::Qam).collect();
+        let block: Vec<_> = c.iter().filter(|x| x.lo > 410e6 && x.hi < 470e6).collect();
+        assert_eq!(block.len(), 5, "{block:#?}");
+        assert!(block.iter().all(|x| x.kind == CarrierKind::Qam), "{block:#?}");
+        let qam: Vec<_> = c.iter().filter(|x| x.kind == CarrierKind::Qam && x.hi < 200e6).collect();
         assert_eq!(qam.len(), 4, "{c:#?}");
         assert!((qam[0].tune_freq() as f64 - 114e6).abs() < 300e3);
         assert!(c.iter().any(|x| x.kind == CarrierKind::Ofdm && x.width() > 90e6));

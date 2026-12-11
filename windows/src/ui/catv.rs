@@ -125,6 +125,16 @@ impl RfaApp {
                 {
                     action = Some(Action::Probe(qams));
                 }
+                // the channel to lock: set by clicking the overview or a table row, or typed
+                // here (any centre frequency works, whatever the sweep labelled it)
+                let mut mhz = cs.lock_freq as f64 / 1e6;
+                if ui
+                    .add(egui::DragValue::new(&mut mhz).range(0.0..=6000.0).speed(0.25).max_decimals(3).suffix(" MHz"))
+                    .on_hover_text("Channel centre to lock (Ziggo DVB-C: 258, 266 … 474 MHz in 8 MHz steps)")
+                    .changed()
+                {
+                    cs.lock_freq = (mhz.max(0.0) * 1e6).round() as u64;
+                }
                 let can_lock = cs.lock_freq > 0;
                 if ui
                     .add_enabled(can_lock, egui::Button::new(format!("Lock {:.3} MHz", cs.lock_freq as f64 / 1e6)))
