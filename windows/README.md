@@ -191,14 +191,20 @@ with a PLL), the best of 16/64/256-QAM by MER. Then J.83 Annex A: differential q
 byte packing, sync search (0x47 / inverted 0xB8), Forney deinterleaver (I = 12), RS(204,188) and
 energy-dispersal descrambling. The bit mapping is found once per channel and remembered.
 
-On the Ziggo feed (no attenuator) **amp on, LNA 40, VGA 10** gave the best result: about
-28.7 dB MER on 256-QAM, with ~55 % of the packets error free or corrected. That is close to what
-the HackRF's 8-bit ADC and phase noise allow; 256-QAM wants ~30 dB for error-free reception, so
-expect some RS failures. Service names still come through because the SI sections are short and
-CRC protected.
+After Reed-Solomon the decoder makes up to four more passes: the packets it could correct
+say which symbols were sent, and with those as known symbols the phase is tracked again through
+the bursts of HackRF phase noise that broke the other packets, which are then decoded again.
+
+Measured on the Ziggo feed (458 MHz, 256-QAM): the HackRF's MER tops out at about 29 dB
+(phase noise and the 8-bit ADC); 256-QAM wants about 30 dB for error-free reception. Without
+the extra passes about a third of the packets fail; with them about 1 in 10. Best gains depend
+on what is in front of the HackRF: without an amplifier LNA 40, VGA 10; with ~+18 dB of external
+gain LNA 32, VGA 4. Too much gain anywhere in front (a single broadband amplifier straight on
+the cable) overloads it with the whole cable spectrum, and the MER drops to ~21 dB whatever the
+HackRF's own gains. `--catv-amp-test MHz` checks the HackRF's own amplifier with a CW carrier.
 
 Headless (prints to the console): `--catv-sweep [startMHz stopMHz] [--probe]`,
-`--catv-lock MHz [rounds]`, `--catv-capture MHz file.cs8`, `--catv-file file.cs8`, each with
+`--catv-lock MHz [rounds]`, `--catv-capture MHz file.cs8`, `--catv-file file.cs8`, `--catv-amp-test MHz`, each with
 `--amp --lna N --vga N` (default amp off, LNA 8, VGA 12). Example:
 `rfanalyzer.exe --catv-lock 458 12 --amp --lna 40 --vga 10`.
 
