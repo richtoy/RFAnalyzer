@@ -24,6 +24,8 @@ recordings go to `%USERPROFILE%\RFAnalyzer recordings` by default.
   `..._97000000Hz_2304000sps.cu8`.
 
 Good DAB settings: RTL-SDR AGC off, gain 30-40 dB; HackRF amp on, LNA 24, VGA 40.
+Steady carriers inside the block and signals beside it are filtered out before decoding
+(`dab/condition.rs`), so a clock spur in a channel no longer stops it from locking.
 
 ### LAB mode (test signals)
 ![LAB mode decoding 4-FSK from ADF Lab](docs/rfa-lab-4fsk.jpg)

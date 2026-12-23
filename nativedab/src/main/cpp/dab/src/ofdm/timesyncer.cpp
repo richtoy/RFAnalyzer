@@ -24,6 +24,12 @@
 #include	"sample-reader.h"
 
 #define C_LEVEL_SIZE    50
+//	personal fork: were 0.40 and 0.75. With noise in the null period
+//	the level doesn't fall that far (at 6 dB S/N it stays around 0.5),
+//	so weak but decodable ensembles were never found. A false dip is
+//	harmless: the phase reference check (findIndex) rejects it.
+#define	DIP_LEVEL	0.60
+#define	END_LEVEL	0.80
 
 	timeSyncer::timeSyncer (sampleReader *mr) {
 	myReader	= mr;
@@ -52,7 +58,7 @@ int	i;
 	}
 //SyncOnNull:
 	counter      = 0;
-	while (cLevel / C_LEVEL_SIZE  > 0.40 * myReader -> get_sLevel ()) {
+	while (cLevel / C_LEVEL_SIZE  > DIP_LEVEL * myReader -> get_sLevel ()) {
 	   std::complex<float> sample        =
 	         myReader -> getSample (0);
 //	         myReader. getSample (coarseOffset + fineCorrector);
@@ -72,7 +78,7 @@ int	i;
   */
 	counter      = 0;
 //SyncOnEndNull:
-	 while (cLevel / C_LEVEL_SIZE < 0.75 * myReader -> get_sLevel ()) {
+	 while (cLevel / C_LEVEL_SIZE < END_LEVEL * myReader -> get_sLevel ()) {
 	   std::complex<float> sample =
 	           myReader -> getSample (0);
 	   envBuffer [syncBufferIndex] = jan_abs (sample);
