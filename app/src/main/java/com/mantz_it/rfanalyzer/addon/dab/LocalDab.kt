@@ -141,6 +141,10 @@ object LocalDab {
                 }
                 delay(2500) // collect the rest of the services
                 val s = _state.value
+                if (s.ensembleLabel.isEmpty() && s.services.isEmpty()) { // the receiver started afresh meanwhile
+                    note("${ch.name}: DAB signal, but it was lost while reading the station list (SNR ${s.snrDb} dB)")
+                    continue
+                }
                 found += DabEnsembleEntry(ch.name, ch.frequencyHz, s.ensembleLabel.ifEmpty { "(unnamed)" }, s.ensembleId,
                     s.services.map { it.label })
                 note("${ch.name}: ${s.ensembleLabel.ifEmpty { "(unnamed)" }}, ${s.services.size} services (SNR ${s.snrDb} dB)")
