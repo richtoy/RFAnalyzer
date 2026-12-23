@@ -132,6 +132,9 @@ void	WriteAudioMuxLengthBytes () {
 
 	blockFillIndex	= 0;
 	blocksInBuffer	= 0;
+	inPhase		= false;
+	phase		= 0;
+	audioLost	= false;
 	blockCount	= 0;
 	goodFrames	= 0;
 	rsWords		= 0;
@@ -160,18 +163,24 @@ int16_t	nbits	= 24 * bitRate;
 	}
 //
 	blocksInBuffer ++;
+	phase = (phase + 1) % 5;
 	blockFillIndex = (blockFillIndex + 1) % 5;
 //
 //	we take the last five blocks to look at
 	if (blocksInBuffer >= 5) {
-//	OK, we give it a try, check the fire code
-	   if (fc. check (&frameBytes [blockFillIndex * nbits / 8]) &&
+//	OK, we give it a try, check the fire code. Where the next superframe
+//	is expected, a bit error in the header is no reason to skip it: the
+//	reed-solomon decoder may repair it
+	   bool expected = inPhase && (phase == 0);
+	   if ((expected ||
+	        fc. check (&frameBytes [blockFillIndex * nbits / 8])) &&
 	       (processSuperframe (frameBytes. data (),
-	                           blockFillIndex * nbits / 8))) {
+	                           blockFillIndex * nbits / 8, expected))) {
 //	since we processed a full cycle of 5 blocks, we just start a
 //	new sequence, beginning with block blockFillIndex
 	      blocksInBuffer	= 0;
-	      goodFrames ++;
+	      inPhase		= true;
+	      phase		= 0;
 	   }
 	   else {	// virtual shift to left in block sizes
 	      blocksInBuffer  = 4;
@@ -183,7 +192,8 @@ int16_t	nbits	= 24 * bitRate;
 }
 //
 //	Percentages over the last QUALITY_BLOCKS blocks:
-//	frames	superframes decoded, of the number that fits in that time
+//	frames	superframes without errors after the reed-solomon repair, of
+//		the number that fits in that time
 //	rs	reed-solomon words that were correct or could be repaired
 //	aac	audio units with a good crc that the aac decoder accepted
 //	rs and aac are 0 when there was nothing to decode
@@ -204,8 +214,11 @@ int16_t	aac	= aacFrames == 0 ? 0 :
 	aacErrors	= 0;
 }
 //
+//	With acceptDamaged, a superframe with words that could not be repaired
+//	is used as long as its header is good; the crc of each audio unit tells
+//	which ones can be played
 bool	mp4Processor::processSuperframe (uint8_t frameBytes [],
-	                                 int16_t base) {
+	                                 int16_t base, bool acceptDamaged) {
 uint8_t		num_aus;
 int16_t		i, j, k;
 uint8_t		rsIn	[120];
@@ -231,8 +244,12 @@ stream_parms	streamParameters;
 	   for (k = 0; k < 110; k ++) 
 	      outVector [j + k * RSDims] = rsOut [k];
 	}
-	if (rsFailed)
+	if (rsFailed && !acceptDamaged)
 	   return false;
+	if (!fc. check (outVector. data ()))
+	   return false;
+	if (!rsFailed)
+	   goodFrames ++;
 //
 //	OK, the result is N * 110 * 8 bits 
 //	bits 0 .. 15 is firecode
@@ -302,7 +319,8 @@ stream_parms	streamParameters;
 	for (i = 0; i < num_aus; i ++) {
 	   int16_t	aac_frame_length;
 //
-	   if (au_start [i + 1] < au_start [i]) {
+	   if ((au_start [i + 1] < au_start [i]) ||
+	       (au_start [i + 1] > 110 * RSDims)) {
 //	      fprintf (stderr, "%d %d\n", au_start [i + 1], au_start [i]);
 	      return false;
 	   }
@@ -349,6 +367,9 @@ stream_parms	streamParameters;
 	                       &outVector [au_start [i]], aac_frame_length);
 	      memset (&theAudioUnit [aac_frame_length], 0, 10);
 
+	      if (audioLost)
+	         aacDecoder. afterGap ();
+	      audioLost = false;
 	      int tmp = aacDecoder. MP42PCM (&streamParameters,
 	                                     theAudioUnit,
 	                                     aac_frame_length);
@@ -364,6 +385,7 @@ stream_parms	streamParameters;
 	   }
 	   else {
 	      aacErrors ++;
+	      audioLost = true;
 //	      fprintf (stderr, "CRC failure with dab+ frame should not happen\n");
 	   }
 	}
