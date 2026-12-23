@@ -1,5 +1,9 @@
 package com.mantz_it.rfanalyzer.addon.dab
 
+import java.util.Locale
+import java.util.Date
+import java.text.SimpleDateFormat
+import java.io.File
 import android.content.Context
 import android.content.SharedPreferences
 import android.util.Log
@@ -54,6 +58,7 @@ object LocalDab {
     @Volatile internal var requestSerial = 0
 
     private var prefs: SharedPreferences? = null
+    private var logFile: File? = null
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private var scanJob: Job? = null
 
@@ -64,6 +69,7 @@ object LocalDab {
     fun init(context: Context) {
         if (prefs == null) {
             prefs = context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            logFile = File(context.applicationContext.filesDir, "dab_log.txt")
             // The guard stays until the service has played 10 s of audio or the user picks a station:
             // Android restarts a crashed service in a new process, which must not auto-play again.
             crashedSid = prefs?.getLong("playing_guard", -1L) ?: -1L
@@ -76,6 +82,19 @@ object LocalDab {
     }
 
     internal fun publish(s: DabState) { _state.value = s }
+
+    private const val LOG_LIMIT = 1_000_000L
+    /** Adds a line to files/dab_log.txt (kept when logcat has long dropped it); starts over at 1 MB, keeping the last file. */
+    @Synchronized
+    internal fun log(line: String) {
+        val f = logFile ?: return
+        try {
+            if (f.length() > LOG_LIMIT) f.renameTo(File(f.path + ".old"))
+            f.appendText(SimpleDateFormat("MM-dd HH:mm:ss", Locale.US).format(Date()) + " " + line + "\n")
+        } catch (e: Exception) {
+            Log.w(TAG, "log: ${e.message}")
+        }
+    }
     internal fun publishConstellation(points: FloatArray) { _constellation.value = points }
 
     /** Plays [sid]; remembered as this ensemble's choice. */
@@ -119,7 +138,7 @@ object LocalDab {
             val found = ArrayList<DabEnsembleEntry>()
             val log = ArrayList<String>()
             val previous = _scan.value.found
-            fun note(line: String) { log += line; Log.i(TAG, "scan: $line"); _scan.value = _scan.value.copy(log = log.toList()) }
+            fun note(line: String) { log += line; Log.i(TAG, "scan: $line"); log("scan: $line"); _scan.value = _scan.value.copy(log = log.toList()) }
             _scan.value = DabScanState(running = true, channelCount = channels.size, found = emptyList())
             for ((i, ch) in channels.withIndex()) {
                 _scan.value = _scan.value.copy(channelIndex = i, currentChannel = ch.name)
@@ -141,6 +160,10 @@ object LocalDab {
                 }
                 delay(2500) // collect the rest of the services
                 val s = _state.value
+                if (s.ensembleLabel.isEmpty() && s.services.isEmpty()) { // the receiver started afresh meanwhile
+                    note("${ch.name}: DAB signal, but it was lost while reading the station list (SNR ${s.snrDb} dB)")
+                    continue
+                }
                 found += DabEnsembleEntry(ch.name, ch.frequencyHz, s.ensembleLabel.ifEmpty { "(unnamed)" }, s.ensembleId,
                     s.services.map { it.label })
                 note("${ch.name}: ${s.ensembleLabel.ifEmpty { "(unnamed)" }}, ${s.services.size} services (SNR ${s.snrDb} dB)")

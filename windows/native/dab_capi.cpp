@@ -33,6 +33,19 @@ int rfa_dab_push(void *h, const float *iq, int n) {
     return static_cast<DabBridge *>(h)->push(re.data(), im.data(), n);
 }
 
+/* The carrier removal and channel filter in front of the decoder, on its own (for the tests). */
+void *rfa_cond_create() { return new DabConditioner(); }
+void rfa_cond_destroy(void *h) { delete static_cast<DabConditioner *>(h); }
+void rfa_cond_process(void *h, float *iq, int n) {
+    static_cast<DabConditioner *>(h)->process(reinterpret_cast<std::complex<float> *>(iq), n);
+}
+int rfa_cond_carriers(void *h, double *out, int max) {
+    std::vector<double> f = static_cast<DabConditioner *>(h)->carriers();
+    int k = (int) f.size() < max ? (int) f.size() : max;
+    for (int i = 0; i < k; i++) out[i] = f[i];
+    return k;
+}
+
 int rfa_dab_select_sid(void *h, uint32_t sid) { return static_cast<DabBridge *>(h)->selectServiceBySid(sid) ? 1 : 0; }
 int rfa_dab_describe(void *h, uint32_t sid) { return static_cast<DabBridge *>(h)->describeService(sid) ? 1 : 0; }
 

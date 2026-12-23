@@ -101,6 +101,10 @@ void	WriteAudioMuxLengthBytes () {
 
 //
 //	Now for real
+//
+//	The quality is reported every 40 blocks of 24 msec, i.e. about once
+//	a second. A multiple of 5, so that it holds 8 whole superframes
+#define	QUALITY_BLOCKS	40
 /**
   *	\class mp4Processor is the main handler for the aac frames
   *	the class proper processes input and extracts the aac frames
@@ -128,16 +132,15 @@ void	WriteAudioMuxLengthBytes () {
 
 	blockFillIndex	= 0;
 	blocksInBuffer	= 0;
-	frameCount      = 0;
-        frameErrors     = 0;
-        aacErrors       = 0;
-        aacFrames       = 0;
-        successFrames   = 0;
-        rsErrors        = 0;
-
-	frame_quality	= 0;
-	rs_quality	= 0;
-	aac_quality	= 0;
+	inPhase		= false;
+	phase		= 0;
+	audioLost	= false;
+	blockCount	= 0;
+	goodFrames	= 0;
+	rsWords		= 0;
+	rsErrors	= 0;
+	aacFrames	= 0;
+	aacErrors	= 0;
 }
 
 	mp4Processor::~mp4Processor () {
@@ -160,40 +163,62 @@ int16_t	nbits	= 24 * bitRate;
 	}
 //
 	blocksInBuffer ++;
+	phase = (phase + 1) % 5;
 	blockFillIndex = (blockFillIndex + 1) % 5;
 //
 //	we take the last five blocks to look at
 	if (blocksInBuffer >= 5) {
-	   if (++frameCount >= 50) {
-	      frameCount = 0;
-	      frame_quality	= 2 * (50 - frameErrors);
-	      if (mscQuality != nullptr)
-	         mscQuality (frame_quality, rs_quality, aac_quality, ctx);
-	      frameErrors = 0;
-	   }
-
-//	OK, we give it a try, check the fire code
-	   if (fc. check (&frameBytes [blockFillIndex * nbits / 8]) &&
+//	OK, we give it a try, check the fire code. Where the next superframe
+//	is expected, a bit error in the header is no reason to skip it: the
+//	reed-solomon decoder may repair it
+	   bool expected = inPhase && (phase == 0);
+	   if ((expected ||
+	        fc. check (&frameBytes [blockFillIndex * nbits / 8])) &&
 	       (processSuperframe (frameBytes. data (),
-	                           blockFillIndex * nbits / 8))) {
+	                           blockFillIndex * nbits / 8, expected))) {
 //	since we processed a full cycle of 5 blocks, we just start a
 //	new sequence, beginning with block blockFillIndex
 	      blocksInBuffer	= 0;
-	      if (++successFrames > 25) {
-	         rs_quality	= 4 * (25 - rsErrors);
-                 successFrames  = 0;
-                 rsErrors       = 0;
-              }
+	      inPhase		= true;
+	      phase		= 0;
 	   }
 	   else {	// virtual shift to left in block sizes
 	      blocksInBuffer  = 4;
-	      frameErrors ++;
 	   }
 	}
+
+	if (++blockCount >= QUALITY_BLOCKS)
+	   reportQuality ();
 }
 //
+//	Percentages over the last QUALITY_BLOCKS blocks:
+//	frames	superframes without errors after the reed-solomon repair, of
+//		the number that fits in that time
+//	rs	reed-solomon words that were correct or could be repaired
+//	aac	audio units with a good crc that the aac decoder accepted
+//	rs and aac are 0 when there was nothing to decode
+void	mp4Processor::reportQuality	(void) {
+int16_t	frames	= 100 * goodFrames / (QUALITY_BLOCKS / 5);
+int16_t	rs	= rsWords == 0 ? 0 :
+	                    100 * (int32_t)(rsWords - rsErrors) / rsWords;
+int16_t	aac	= aacFrames == 0 ? 0 :
+	                    100 * (int32_t)(aacFrames - aacErrors) / aacFrames;
+
+	if (mscQuality != nullptr)
+	   mscQuality (frames > 100 ? 100 : frames, rs, aac, ctx);
+	blockCount	= 0;
+	goodFrames	= 0;
+	rsWords		= 0;
+	rsErrors	= 0;
+	aacFrames	= 0;
+	aacErrors	= 0;
+}
+//
+//	With acceptDamaged, a superframe with words that could not be repaired
+//	is used as long as its header is good; the crc of each audio unit tells
+//	which ones can be played
 bool	mp4Processor::processSuperframe (uint8_t frameBytes [],
-	                                 int16_t base) {
+	                                 int16_t base, bool acceptDamaged) {
 uint8_t		num_aus;
 int16_t		i, j, k;
 uint8_t		rsIn	[120];
@@ -204,17 +229,27 @@ stream_parms	streamParameters;
   *	OK, what we now have is a vector with RSDims * 120 uint8_t's
   *	Output is a vector with RSDims * 110 uint8_t's
   */
+	bool	rsFailed	= false;
 	for (j = 0; j < RSDims; j ++) {
 	   int16_t ler	= 0;
 	   for (k = 0; k < 120; k ++) 
 	      rsIn [k] = frameBytes [(base + j + k * RSDims) % (RSDims * 120)];
 //
 	   ler = my_rsDecoder. dec (rsIn, rsOut, 135);
-	   if (ler < 0)
-	      return false;
+	   rsWords ++;
+	   if (ler < 0) {
+	      rsErrors ++;
+	      rsFailed = true;
+	   }
 	   for (k = 0; k < 110; k ++) 
 	      outVector [j + k * RSDims] = rsOut [k];
 	}
+	if (rsFailed && !acceptDamaged)
+	   return false;
+	if (!fc. check (outVector. data ()))
+	   return false;
+	if (!rsFailed)
+	   goodFrames ++;
 //
 //	OK, the result is N * 110 * 8 bits 
 //	bits 0 .. 15 is firecode
@@ -284,7 +319,8 @@ stream_parms	streamParameters;
 	for (i = 0; i < num_aus; i ++) {
 	   int16_t	aac_frame_length;
 //
-	   if (au_start [i + 1] < au_start [i]) {
+	   if ((au_start [i + 1] < au_start [i]) ||
+	       (au_start [i + 1] > 110 * RSDims)) {
 //	      fprintf (stderr, "%d %d\n", au_start [i + 1], au_start [i]);
 	      return false;
 	   }
@@ -295,6 +331,7 @@ stream_parms	streamParameters;
 	      return false;
 	   }
 
+	   aacFrames ++;
 //	but first the crc check
 	   if (check_crc_bytes (&(outVector. data ()) [au_start [i]],
 	                        aac_frame_length)) {
@@ -330,6 +367,9 @@ stream_parms	streamParameters;
 	                       &outVector [au_start [i]], aac_frame_length);
 	      memset (&theAudioUnit [aac_frame_length], 0, 10);
 
+	      if (audioLost)
+	         aacDecoder. afterGap ();
+	      audioLost = false;
 	      int tmp = aacDecoder. MP42PCM (&streamParameters,
 	                                     theAudioUnit,
 	                                     aac_frame_length);
@@ -341,14 +381,11 @@ stream_parms	streamParameters;
 	      isStereo (streamParameters. aacChannelMode);
 	      if (err) 
 	         aacErrors ++;
-	      if (++aacFrames > 25) {
-	         aac_quality	= 4 * (25 - aacErrors);
-	         aacErrors	= 0;
-	         aacFrames	= 0;
-	      }
 #endif
 	   }
 	   else {
+	      aacErrors ++;
+	      audioLost = true;
 //	      fprintf (stderr, "CRC failure with dab+ frame should not happen\n");
 	   }
 	}

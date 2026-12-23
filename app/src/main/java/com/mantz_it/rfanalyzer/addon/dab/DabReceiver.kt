@@ -1,5 +1,7 @@
 package com.mantz_it.rfanalyzer.addon.dab
 
+import com.mantz_it.rfanalyzer.database.GlobalPerformanceData
+import java.util.Locale
 import android.util.Log
 import com.mantz_it.nativedab.NativeDab
 
@@ -45,6 +47,11 @@ class DabReceiver {
     private var lastPacketEndMs = 0L
     private var audioInFrames = 0L
     private var audioOutFrames = 0L
+    // for the log file: the samples since [countStartNs], against the time that took
+    private var countStartNs = 0L
+    private var countedSamples = 0L
+    private var lastLogMs = 0L
+    private var pauses = 0
 
     // audio
     private val pcm = ShortArray(16_384)
@@ -123,6 +130,7 @@ class DabReceiver {
             if (state.active && !recreateNative()) return
             state = DabState(active = true, frequencyHz = frequencyHz)
             tuneTimeMs = now
+            countStartNs = 0L; countedSamples = 0L; pauses = 0
             pendingSid = -1; firstServiceMs = 0; handledRequest = LocalDab.requestSerial
             LocalDab.slide = null
             clearAudio()
@@ -132,6 +140,7 @@ class DabReceiver {
         }
 
         inputCount += n
+        if (countStartNs == 0L) countStartNs = System.nanoTime() else countedSamples += n
         var p = 0.0
         var i = 0
         while (i < n) { p += re[i] * re[i] + im[i] * im[i]; i += 16 }
@@ -185,8 +194,20 @@ class DabReceiver {
             )
             lastStatusMs = now
             changed = true
+            if (now - lastLogMs >= 1000) { lastLogMs = now; logStatus() }
         }
         if (changed) LocalDab.publish(state)
+    }
+
+    /** One line per second in files/dab_log.txt: reception, lost samples and audio side by side. */
+    private fun logStatus() {
+        val missingMs = (System.nanoTime() - countStartNs) / 1_000_000 - countedSamples * 1000 / INPUT_RATE
+        val q = state.quality
+        val stalls = GlobalPerformanceData.getAllCounters()
+        LocalDab.log("%s sync %s SNR %d FIC %d%% | frames %d RS %d AAC %d | level %.1f dBFS | behind %d ms, dropped %d, stalls %d (%d ms), queue drops %d | %s buffer %d ms, pauses %d".format(Locale.US,
+            state.channel?.name ?: "-", if (state.sync) "yes" else "no", state.snrDb, q.ficPercent, q.framePercent, q.rsPercent, q.aacPercent,
+            state.inputLevelDb, missingMs, state.droppedSamples, stalls["source.bufferStalls"] ?: 0, stalls["source.bufferStallMs"] ?: 0,
+            stalls["scheduler.demodQueueDrops"] ?: 0, state.selectedService?.label ?: "-", state.audioBufferedMs, pauses))
     }
 
     /** User requests first; else the ensemble's remembered service; else the first audio service after a few seconds. */
@@ -263,7 +284,7 @@ class DabReceiver {
             playing = true
             owedFrames = 0.0
         }
-        if (fifoCount == 0) { playing = false; return 0 }
+        if (fifoCount == 0) { playing = false; pauses++; return 0 }
         val nudge = when {
             fifoCount > 2 * target -> 1.02
             fifoCount < target / 2 -> 0.98

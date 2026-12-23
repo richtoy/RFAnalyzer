@@ -238,7 +238,10 @@ impl HackRfSource {
             };
             s.set_rate(cfg.sample_rate);
             (a.set_freq)(dev, hw_freq(cfg));
-            (a.set_amp_enable)(dev, cfg.hackrf_amp as u8);
+            let rc = (a.set_amp_enable)(dev, cfg.hackrf_amp as u8);
+            if rc != 0 {
+                eprintln!("hackrf_set_amp_enable({}) failed: {rc}", cfg.hackrf_amp);
+            }
             (a.set_lna_gain)(dev, cfg.hackrf_lna);
             (a.set_vga_gain)(dev, cfg.hackrf_vga);
             (a.set_antenna_enable)(dev, cfg.hackrf_bias_tee as u8);
@@ -304,7 +307,10 @@ impl Source for HackRfSource {
                 self.freq.store(hw_freq(cfg), Ordering::Relaxed);
             }
             if cfg.hackrf_amp != old.hackrf_amp {
-                (a.set_amp_enable)(d, cfg.hackrf_amp as u8);
+                let rc = (a.set_amp_enable)(d, cfg.hackrf_amp as u8);
+                if rc != 0 {
+                    eprintln!("hackrf_set_amp_enable({}) failed: {rc}", cfg.hackrf_amp);
+                }
             }
             if cfg.hackrf_lna != old.hackrf_lna {
                 (a.set_lna_gain)(d, cfg.hackrf_lna);

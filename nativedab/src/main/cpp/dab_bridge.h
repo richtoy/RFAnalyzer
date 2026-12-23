@@ -16,6 +16,7 @@
 #include <string>
 #include <vector>
 
+#include "dab_conditioner.h"
 #include "dab-api.h"
 #include "device-handler.h"
 #include "ringbuffer.h"
@@ -35,6 +36,7 @@ public:
 private:
     RingBuffer<std::complex<float>> buffer;
     std::vector<std::complex<float>> scratch;
+    DabConditioner conditioner;
 };
 
 class DabBridge {

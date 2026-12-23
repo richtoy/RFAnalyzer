@@ -829,13 +829,21 @@ impl SpectrumView {
                     [pos2(pos.x, plot.top()), pos2(pos.x, plot.bottom())],
                     Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 40)),
                 );
-                painter.text(
-                    pos2(spec.right() - 8.0, spec.top() + 6.0),
-                    egui::Align2::RIGHT_TOP,
-                    text,
-                    egui::FontId::monospace(14.0),
-                    text_col,
+                // one line below the ensemble name and the zoom indicator, on its own background so
+                // it stays readable over the trace
+                let galley =
+                    painter.layout_no_wrap(text, egui::FontId::monospace(14.0), text_col);
+                let at = pos2(spec.right() - 8.0 - galley.size().x, spec.top() + 26.0);
+                painter.rect_filled(
+                    Rect::from_min_size(at, galley.size()).expand(3.0),
+                    3.0,
+                    if dark {
+                        Color32::from_black_alpha(180)
+                    } else {
+                        Color32::from_white_alpha(200)
+                    },
                 );
+                painter.galley(at, galley, text_col);
             }
         }
 

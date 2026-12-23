@@ -71,6 +71,13 @@ public:
 	NeAACDecClose	(aacHandle);
 }
 
+//	To be called when audio units were lost: the SBR data of the next one
+//	can refer to the unit before it, which gives a loud burst of noise
+void	afterGap	(void) {
+	if (aacInitialized)
+	   NeAACDecPostSeekReset (aacHandle, -1);
+}
+
 int get_aac_channel_configuration (int16_t m_mpeg_surround_config,
 	                           uint8_t aacChannelMode) {
 

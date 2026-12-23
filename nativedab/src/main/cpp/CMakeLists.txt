@@ -72,6 +72,7 @@ set(DAB_SOURCES
     ${DAB}/src/support/viterbi-spiral/spiral-no-sse.c
     kissfft/kiss_fft.c
     dab_bridge.cpp
+    dab_conditioner.cpp
 )
 set(DAB_INCLUDES
     ${CMAKE_CURRENT_SOURCE_DIR}

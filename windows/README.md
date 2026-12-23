@@ -24,6 +24,8 @@ recordings go to `%USERPROFILE%\RFAnalyzer recordings` by default.
   `..._97000000Hz_2304000sps.cu8`.
 
 Good DAB settings: RTL-SDR AGC off, gain 30-40 dB; HackRF amp on, LNA 24, VGA 40.
+Steady carriers inside the block and signals beside it are filtered out before decoding
+(`dab/condition.rs`), so a clock spur in a channel no longer stops it from locking.
 
 ### LAB mode (test signals)
 ![LAB mode decoding 4-FSK from ADF Lab](docs/rfa-lab-4fsk.jpg)
@@ -168,8 +170,60 @@ Both modes play IQ recordings too: record at 20 Msps in WIFI or BT mode, then op
 Developers: `RFA_WIFI=file.cs8 cargo test --release wifi_recording -- --ignored --nocapture`
 (or `RFA_BLE=` / `ble_recording`) prints what the decoders find in a recording.
 
+### CATV mode (HackRF, cable TV)
+Explores a cable TV feed (tested on Ziggo, the Netherlands). The HackRF is connected to the
+cable outlet; check the levels first (a cable carries strong signals) and start with the amp off.
+
+- **Sweep** 100–1000 MHz (20 Msps, 10 MHz per tuning, 100 kHz bins, about 1 s per sweep, can
+  repeat and average). Carriers are classified by shape: 8 MHz single-carrier QAM (DVB-C or
+  EuroDOCSIS 3.0), wide flat blocks (DOCSIS 3.1 OFDM), narrow carriers. Click the overview or a
+  table row to select one.
+- **Probe N QAM**: a quick blind demodulation of every QAM channel: symbol rate (6.900 MS/s =
+  DVB-C, 6.952 MS/s = EuroDOCSIS downstream), QAM order, MER, and whether an MPEG-TS comes out.
+- **Lock**: decodes one channel continuously and shows the constellation, MER, QAM order, symbol
+  clock offset, Reed-Solomon counters, and what the transport stream carries: services from the
+  SDT (this multiplex and, via SDT-other, the rest of the network), the operator's channel list
+  from the NIT (with a Lock button per multiplex), the network time (TDT) and the PIDs. A stream
+  dominated by PID 0x1FFE is reported as DOCSIS.
+
+The receiver is blind (no knowledge of the channel needed): DC and I/Q imbalance correction,
+symbol rate from the cyclic line of |x|², RRC filter (α = 0.15), carrier offset from the x⁴ line,
+Gardner timing, a 64-tap fractionally spaced widely-linear equalizer (CMA, then decision-directed
+with a PLL), the best of 16/64/256-QAM by MER. Then J.83 Annex A: differential quadrant decoding,
+byte packing, sync search (0x47 / inverted 0xB8), Forney deinterleaver (I = 12), RS(204,188) and
+energy-dispersal descrambling. The bit mapping is found once per channel and remembered.
+
+After Reed-Solomon the decoder makes up to four more passes: the packets it could correct
+say which symbols were sent, and with those as known symbols the phase is tracked again through
+the bursts of HackRF phase noise that broke the other packets, which are then decoded again.
+
+Measured on the Ziggo feed (458 MHz, 256-QAM): the HackRF's MER tops out at about 29 dB
+(phase noise and the 8-bit ADC); 256-QAM wants about 30 dB for error-free reception. Without
+the extra passes about a third of the packets fail; with them about 1 in 10. Best gains depend
+on what is in front of the HackRF: without an amplifier LNA 40, VGA 10; with ~+18 dB of external
+gain LNA 32, VGA 4. Too much gain anywhere in front (a single broadband amplifier straight on
+the cable) overloads it with the whole cable spectrum, and the MER drops to ~21 dB whatever the
+HackRF's own gains. `--catv-amp-test MHz` checks the HackRF's own amplifier with a CW carrier.
+
+**Radio.** Once a channel is locked and its PMTs have arrived, each free service with MPEG
+Layer II (MP2) or AAC-LATM sound gets a **▶ Listen** button. The player records 6.4 s at a
+time and decodes it on all cores (16 pieces of 0.5 s in parallel) while the next 6.4 s
+records, then plays it through the normal audio output: the sound starts ~12 s after the click
+and stays that far behind. MP2 goes through symphonia, AAC-LATM through the faad2 that DAB+
+uses. Gaps (packets Reed-Solomon couldn't repair, frames the decoder rejects) become silence,
+placed by the PES time stamps. On Ziggo the Dutch stations are MP2 (434 and 322 MHz), the
+German public ones AAC-LATM (434 MHz). At ~28 dB MER about a third of the TS packets fail:
+MP2 loses ~10–20 % of its frames, AAC (which doesn't tolerate bit errors) ~60 %.
+
+Headless (prints to the console): `--catv-sweep [startMHz stopMHz] [--probe]`,
+`--catv-lock MHz [rounds]`, `--catv-capture MHz file.cs8`, `--catv-file file.cs8`, `--catv-amp-test MHz`,
+`--catv-radio MHz service_id [seconds] [out.wav]` (record, decode, write the sound to a WAV),
+`--catv-listen MHz service_id [seconds]` (the live player without sound output), each with
+`--amp --lna N --vga N` (default amp off, LNA 8, VGA 12). Example:
+`rfanalyzer.exe --catv-lock 458 12 --amp --lna 40 --vga 10`.
+
 ### Command line
-`rfanalyzer.exe [file] [--file F] [--mode am|nfm|wfm|lsb|usb|cw|dab|lab|wifi|bt] [--freq 97.3M] [--dab-channel 12C] [--start]`
+`rfanalyzer.exe [file] [--file F] [--mode am|nfm|wfm|lsb|usb|cw|dab|lab|wifi|bt|catv] [--freq 97.3M] [--dab-channel 12C] [--start]`
 
 Testing helpers: `--fm-scan` (scan the FM band into the presets, log in `%APPDATA%\RFAnalyzer\fm_scan_log.txt`), `--scan N [--scan-lna-step D]` (DAB scans, log in `dab_scan_log.txt`), `--quit-after-scan`.
 

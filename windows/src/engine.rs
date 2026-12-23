@@ -90,6 +90,8 @@ pub enum Cmd {
     WirelessReset,
     /// SA (spectrum analyser) mode settings.
     Analyzer(crate::sa::SaParams),
+    /// CATV mode: sweep / probe / lock / stop.
+    Catv(crate::catv::Action),
 }
 
 /// One FFT line for the spectrum/waterfall. The UI drains these from `Status::frames`.
@@ -171,6 +173,9 @@ pub struct Status {
     /// SA mode: what the analyser is doing, and the latest zero-span trace
     pub sa_info: Option<crate::sa::SaInfo>,
     pub sa_time: Option<crate::sa::TimeTrace>,
+    /// CATV mode: sweep, carriers, probe and lock results (written by the controller and
+    /// the catv analysis thread)
+    pub catv: Option<crate::catv::CatvStatus>,
     /// Snapshot of the RDS station state; None until a PI has been decoded.
     pub rds: Option<RdsStation>,
     pub rds_stats: RdsStats,
@@ -250,6 +255,11 @@ struct Worker {
     /// SA mode analyser (created on first block in SA mode) and its settings
     sa: Option<crate::sa::Analyzer>,
     sa_params: Option<crate::sa::SaParams>,
+    /// CATV mode controller (created on entering CATV, dropped on leaving); it owns the tuning
+    /// while it sweeps, probes or locks
+    catv: Option<crate::catv::Controller>,
+    /// overflow count at the previous block, to tell the CATV capture about dropped blocks
+    catv_overflows: u64,
     /// Created lazily in WFM when RDS is on; dropped (= reset) on station change.
     rds: Option<RdsDecoder>,
     dab: DabReceiver,
@@ -320,6 +330,8 @@ impl Worker {
             chan_key: (0, Mode::Off),
             sa: None,
             sa_params: None,
+            catv: None,
+            catv_overflows: 0,
             rds: None,
             dab: DabReceiver::new(),
             spectrum: SpectrumProcessor::new(8192, 3),
@@ -436,6 +448,10 @@ impl Worker {
             Cmd::Source(mut cfg) => {
                 // SA mode: the analyser owns the tuning
                 if self.demod_params.mode == Mode::Sa && self.sa.is_some() {
+                    cfg.frequency = self.cfg.frequency;
+                }
+                // CATV mode: the controller owns the tuning too
+                if self.demod_params.mode == Mode::Catv && self.catv.is_some() {
                     cfg.frequency = self.cfg.frequency;
                 }
                 if let Some(src) = self.source.as_mut() {
@@ -558,6 +574,14 @@ impl Worker {
                     w.reset();
                 }
             }
+            Cmd::Catv(a) => {
+                let status = self.status.clone();
+                let audio = self.audio.clone();
+                self.catv
+                    .get_or_insert_with(|| crate::catv::Controller::new(status, audio))
+                    .action(a);
+                (self.repaint)();
+            }
             Cmd::Analyzer(p) => {
                 if let Some(a) = self.sa.as_mut() {
                     a.set_params(p.clone(), self.frame_rate);
@@ -620,6 +644,18 @@ impl Worker {
             let mut st = self.status.lock();
             st.sa_info = None;
             st.sa_time = None;
+        }
+
+        // ---- CATV mode: the controller sweeps / captures and may own the tuning
+        if self.demod_params.mode == Mode::Catv {
+            if self.process_catv(&mut blk) {
+                self.load_acc += t0.elapsed().as_secs_f64();
+                self.time_acc += n as f64 / rate;
+                return;
+            }
+        } else if self.catv.is_some() {
+            // leaving CATV: stop the controller (its analysis thread ends with it)
+            self.catv = None;
         }
 
         // ---- spectrum
@@ -703,7 +739,7 @@ impl Worker {
             st.ble = None;
         }
         match p.mode {
-            Mode::Off => {}
+            Mode::Off | Mode::Catv => {}
             Mode::Wifi | Mode::Bt => {
                 if let Some(wp) = self.wl_params.clone().filter(|w| w.mode == p.mode) {
                     // channel scan: the engine owns the source, so it retunes
@@ -916,6 +952,59 @@ impl Worker {
         st.rds_stats = rs;
         drop(st);
         (self.repaint)();
+    }
+
+    /// CATV mode: hand the block to the controller, retune if it asks to, publish its sweep
+    /// frames. Returns true when the block was used up (sweep / probe: no normal spectrum).
+    fn process_catv(&mut self, blk: &mut IqBlock) -> bool {
+        let status = self.status.clone();
+        let audio = self.audio.clone();
+        let ctl = self
+            .catv
+            .get_or_insert_with(|| crate::catv::Controller::new(status, audio));
+        // the engine dropped queued blocks since the last one: a lock capture isn't contiguous
+        let ov = self.status.lock().overflow_blocks;
+        if ov != self.catv_overflows {
+            ctl.gap = true;
+            self.catv_overflows = ov;
+        }
+        let out = ctl.process(&mut blk.samples, blk.frequency, blk.rate);
+        if let Some(f) = out.tune {
+            if self
+                .source
+                .as_ref()
+                .is_some_and(|s| s.fixed_tuning().is_none())
+            {
+                let mut cfg = self.cfg.clone();
+                // the controller works in hardware frequencies; settings hold displayed ones
+                cfg.frequency = (f as i64 + cfg.freq_offset).max(0) as u64;
+                if let Some(src) = self.source.as_mut() {
+                    if let Err(e) = src.apply(&cfg) {
+                        self.status.lock().error = Some(e);
+                    }
+                }
+                self.cfg = cfg;
+            }
+        }
+        if !out.frames.is_empty() || out.consumed {
+            let mut st = self.status.lock();
+            for (db, center, span, complete) in out.frames {
+                if st.frames.len() >= 16 {
+                    st.frames.pop_front();
+                }
+                st.frames.push_back(SpectrumFrame {
+                    db,
+                    center: center + self.cfg.freq_offset as f64,
+                    rate: span,
+                    complete,
+                });
+            }
+            st.sample_rate = blk.rate;
+            st.hw_frequency = blk.frequency;
+            drop(st);
+            (self.repaint)();
+        }
+        out.consumed
     }
 
     /// SA mode: run the analyser on a block, publish its output and retune if it asks to.

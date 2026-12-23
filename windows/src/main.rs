@@ -8,6 +8,7 @@
 //! * `engine` – the processing thread (source → spectrum, demodulation, audio).
 //! * `dsp` – filters, resampling, demodulators, FFT. `rds` – RDS decoder.
 //! * `dab` – Rust side of the native DAB+ decoder. `fmscan` – FM band scan and presets.
+//! * `catv` – CATV mode: cable sweep, DVB-C/DOCSIS QAM receiver, FEC and TS tables.
 //! * `source` – RTL-SDR, HackRF, rtl_tcp and IQ file inputs. `audio` – sound output.
 //! * `settings` – everything persisted to settings.json.
 #![cfg_attr(
@@ -17,6 +18,7 @@
 
 mod app;
 mod audio;
+mod catv;
 mod dab;
 mod dsp;
 mod engine;
@@ -82,6 +84,11 @@ fn gpu_options() -> eframe::egui_wgpu::WgpuConfiguration {
 }
 
 fn main() -> eframe::Result<()> {
+    // headless CATV commands (--catv-sweep, --catv-lock …): run and exit, no window
+    let args: Vec<String> = std::env::args().collect();
+    if catv::cli::run(&args) {
+        return Ok(());
+    }
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_title("RF Analyzer")

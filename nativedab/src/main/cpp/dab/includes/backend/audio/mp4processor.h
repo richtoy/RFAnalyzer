@@ -46,7 +46,7 @@ public:
 			~mp4Processor	(void);
 	void		addtoFrame	(uint8_t *);
 private:
-	bool		processSuperframe (uint8_t [], int16_t);
+	bool		processSuperframe (uint8_t [], int16_t, bool);
 	audioOut_t	soundOut;
 	programQuality_t	mscQuality;
 	void		*ctx;
@@ -62,6 +62,9 @@ private:
 	int16_t		superFramesize;
 	int16_t		blockFillIndex;
 	int16_t		blocksInBuffer;
+	bool		inPhase;	// a superframe was found before
+	int16_t		phase;		// blocks since then, modulo 5
+	bool		audioLost;	// since the last audio unit played
 	int16_t		bitRate;
 	std::vector<uint8_t> frameBytes;
 	std::vector<uint8_t> outVector;
@@ -73,16 +76,14 @@ private:
 //	and for the aac decoder
 	faadDecoder	aacDecoder;
 
-	int16_t		frameCount;
-	int16_t		successFrames;
-	int16_t		frameErrors;
+//	counters for the quality report, see reportQuality
+	int16_t		blockCount;
+	int16_t		goodFrames;
+	int16_t		rsWords;
 	int16_t		rsErrors;
-	int16_t		aacErrors;
 	int16_t		aacFrames;
-
-	int16_t		frame_quality;
-	int16_t		rs_quality;
-	int16_t		aac_quality;
+	int16_t		aacErrors;
+	void		reportQuality	(void);
 
 	void            show_frameErrors        (int);
         void            show_rsErrors           (int);
