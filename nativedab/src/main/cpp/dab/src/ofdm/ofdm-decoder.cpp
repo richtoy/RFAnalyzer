@@ -30,6 +30,16 @@
 #include	"freq-interleaver.h"
 #include	"dab-params.h"
 
+//	Echoes and interference make some carriers much worse than others.
+//	The error of a carrier is the squared distance between its symbols
+//	(normalized to length 1) and the nearest QPSK point, averaged over
+//	about 200 symbols. Pure noise gives about ERROR_NOISE. Soft bits are
+//	scaled down as a carrier gets closer to that, so that the viterbi
+//	decoder relies on the good carriers.
+#define	ERROR_NOISE	0.2f
+#define	ERROR_SPEED	0.005f
+#define	MIN_WEIGHT	0.02f
+
 /**
   */
 	ofdmDecoder::ofdmDecoder	(uint8_t	dabMode,
@@ -46,6 +56,7 @@
 	this	-> T_g			= T_s - T_u;
 	fft_buffer			= my_fftHandler. getVector ();
 	phaseReference. resize (T_u);
+	carrierError. assign (T_u, 0.5f * ERROR_NOISE);
 	cnt				= 0;
 }
 
@@ -106,9 +117,17 @@ std::complex<float> conjVector [T_u];
            conjVector [index] = r1;
 //	The viterbi decoder expects values in the range 0 .. 255,
 //	we present values -127 .. 127 (easy with depuncturing)
-	   float ab1		= abs (r1);
-	   ibits [i]		= - (real (r1) * 128) / ab1;
-	   ibits [carriers + i] = - (imag (r1) * 128) / ab1;
+	   float ab1		= abs (r1) + 1e-20f;
+	   float re		= real (r1) / ab1;
+	   float im		= imag (r1) / ab1;
+	   float error		= 2 - (float) M_SQRT2 * (fabsf (re) + fabsf (im));
+	   float &avg		= carrierError [index];
+	   avg			+= ERROR_SPEED * (error - avg);
+	   float weight		= (ERROR_NOISE - avg) / ERROR_NOISE;
+	   if (weight < MIN_WEIGHT)
+	      weight = MIN_WEIGHT;
+	   ibits [i]		= - re * 127 * weight;
+	   ibits [carriers + i] = - im * 127 * weight;
 	}
 
 	memcpy (phaseReference. data (),

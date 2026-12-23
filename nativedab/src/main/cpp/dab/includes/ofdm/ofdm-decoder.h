@@ -54,6 +54,7 @@ private:
 	int32_t		nrBlocks;
 	int16_t		getMiddle	();
 	std::vector <complex<float> >	phaseReference;
+	std::vector <float>	carrierError;	// smoothed, per carrier
 	std::complex<float>	*fft_buffer;
 	int32_t		blockIndex;
 };
