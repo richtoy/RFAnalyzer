@@ -73,16 +73,14 @@ private:
 //	and for the aac decoder
 	faadDecoder	aacDecoder;
 
-	int16_t		frameCount;
-	int16_t		successFrames;
-	int16_t		frameErrors;
+//	counters for the quality report, see reportQuality
+	int16_t		blockCount;
+	int16_t		goodFrames;
+	int16_t		rsWords;
 	int16_t		rsErrors;
-	int16_t		aacErrors;
 	int16_t		aacFrames;
-
-	int16_t		frame_quality;
-	int16_t		rs_quality;
-	int16_t		aac_quality;
+	int16_t		aacErrors;
+	void		reportQuality	(void);
 
 	void            show_frameErrors        (int);
         void            show_rsErrors           (int);

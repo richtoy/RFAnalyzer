@@ -101,6 +101,10 @@ void	WriteAudioMuxLengthBytes () {
 
 //
 //	Now for real
+//
+//	The quality is reported every 40 blocks of 24 msec, i.e. about once
+//	a second. A multiple of 5, so that it holds 8 whole superframes
+#define	QUALITY_BLOCKS	40
 /**
   *	\class mp4Processor is the main handler for the aac frames
   *	the class proper processes input and extracts the aac frames
@@ -128,16 +132,12 @@ void	WriteAudioMuxLengthBytes () {
 
 	blockFillIndex	= 0;
 	blocksInBuffer	= 0;
-	frameCount      = 0;
-        frameErrors     = 0;
-        aacErrors       = 0;
-        aacFrames       = 0;
-        successFrames   = 0;
-        rsErrors        = 0;
-
-	frame_quality	= 0;
-	rs_quality	= 0;
-	aac_quality	= 0;
+	blockCount	= 0;
+	goodFrames	= 0;
+	rsWords		= 0;
+	rsErrors	= 0;
+	aacFrames	= 0;
+	aacErrors	= 0;
 }
 
 	mp4Processor::~mp4Processor () {
@@ -164,14 +164,6 @@ int16_t	nbits	= 24 * bitRate;
 //
 //	we take the last five blocks to look at
 	if (blocksInBuffer >= 5) {
-	   if (++frameCount >= 50) {
-	      frameCount = 0;
-	      frame_quality	= 2 * (50 - frameErrors);
-	      if (mscQuality != nullptr)
-	         mscQuality (frame_quality, rs_quality, aac_quality, ctx);
-	      frameErrors = 0;
-	   }
-
 //	OK, we give it a try, check the fire code
 	   if (fc. check (&frameBytes [blockFillIndex * nbits / 8]) &&
 	       (processSuperframe (frameBytes. data (),
@@ -179,17 +171,37 @@ int16_t	nbits	= 24 * bitRate;
 //	since we processed a full cycle of 5 blocks, we just start a
 //	new sequence, beginning with block blockFillIndex
 	      blocksInBuffer	= 0;
-	      if (++successFrames > 25) {
-	         rs_quality	= 4 * (25 - rsErrors);
-                 successFrames  = 0;
-                 rsErrors       = 0;
-              }
+	      goodFrames ++;
 	   }
 	   else {	// virtual shift to left in block sizes
 	      blocksInBuffer  = 4;
-	      frameErrors ++;
 	   }
 	}
+
+	if (++blockCount >= QUALITY_BLOCKS)
+	   reportQuality ();
+}
+//
+//	Percentages over the last QUALITY_BLOCKS blocks:
+//	frames	superframes decoded, of the number that fits in that time
+//	rs	reed-solomon words that were correct or could be repaired
+//	aac	audio units with a good crc that the aac decoder accepted
+//	rs and aac are 0 when there was nothing to decode
+void	mp4Processor::reportQuality	(void) {
+int16_t	frames	= 100 * goodFrames / (QUALITY_BLOCKS / 5);
+int16_t	rs	= rsWords == 0 ? 0 :
+	                    100 * (int32_t)(rsWords - rsErrors) / rsWords;
+int16_t	aac	= aacFrames == 0 ? 0 :
+	                    100 * (int32_t)(aacFrames - aacErrors) / aacFrames;
+
+	if (mscQuality != nullptr)
+	   mscQuality (frames > 100 ? 100 : frames, rs, aac, ctx);
+	blockCount	= 0;
+	goodFrames	= 0;
+	rsWords		= 0;
+	rsErrors	= 0;
+	aacFrames	= 0;
+	aacErrors	= 0;
 }
 //
 bool	mp4Processor::processSuperframe (uint8_t frameBytes [],
@@ -204,17 +216,23 @@ stream_parms	streamParameters;
   *	OK, what we now have is a vector with RSDims * 120 uint8_t's
   *	Output is a vector with RSDims * 110 uint8_t's
   */
+	bool	rsFailed	= false;
 	for (j = 0; j < RSDims; j ++) {
 	   int16_t ler	= 0;
 	   for (k = 0; k < 120; k ++) 
 	      rsIn [k] = frameBytes [(base + j + k * RSDims) % (RSDims * 120)];
 //
 	   ler = my_rsDecoder. dec (rsIn, rsOut, 135);
-	   if (ler < 0)
-	      return false;
+	   rsWords ++;
+	   if (ler < 0) {
+	      rsErrors ++;
+	      rsFailed = true;
+	   }
 	   for (k = 0; k < 110; k ++) 
 	      outVector [j + k * RSDims] = rsOut [k];
 	}
+	if (rsFailed)
+	   return false;
 //
 //	OK, the result is N * 110 * 8 bits 
 //	bits 0 .. 15 is firecode
@@ -295,6 +313,7 @@ stream_parms	streamParameters;
 	      return false;
 	   }
 
+	   aacFrames ++;
 //	but first the crc check
 	   if (check_crc_bytes (&(outVector. data ()) [au_start [i]],
 	                        aac_frame_length)) {
@@ -341,14 +360,10 @@ stream_parms	streamParameters;
 	      isStereo (streamParameters. aacChannelMode);
 	      if (err) 
 	         aacErrors ++;
-	      if (++aacFrames > 25) {
-	         aac_quality	= 4 * (25 - aacErrors);
-	         aacErrors	= 0;
-	         aacFrames	= 0;
-	      }
 #endif
 	   }
 	   else {
+	      aacErrors ++;
 //	      fprintf (stderr, "CRC failure with dab+ frame should not happen\n");
 	   }
 	}
