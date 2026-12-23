@@ -1,6 +1,7 @@
 package com.mantz_it.rfanalyzer.ui
 
 import com.mantz_it.rfanalyzer.digiext.DigitalFeatures
+import android.view.WindowManager
 import android.Manifest
 import android.annotation.SuppressLint
 import android.content.BroadcastReceiver
@@ -745,6 +746,12 @@ class MainActivity: ComponentActivity() {
         }
 
         // Observe App State
+        // The screen stays on while the analyzer runs and the app is in front; the power button still
+        // turns it off (reception goes on in the service).
+        lifecycleScope.collectAppState(appStateRepository.analyzerRunning) { running ->
+            if (running) window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            else window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
         lifecycleScope.collectAppState(appStateRepository.screenOrientation) {
             setScreenOrientation(it)
         }
