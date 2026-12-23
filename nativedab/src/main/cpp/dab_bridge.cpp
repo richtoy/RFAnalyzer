@@ -27,6 +27,7 @@ void PushDevice::resetBuffer() {
 int32_t PushDevice::push(const float *re, const float *im, int32_t n) {
     if ((int32_t) scratch.size() < n) scratch.resize(n);
     for (int32_t i = 0; i < n; i++) scratch[i] = std::complex<float>(re[i], im[i]);
+    conditioner.process(scratch.data(), n);
     int32_t space = buffer.GetRingBufferWriteAvailable();
     int32_t toWrite = n < space ? n : space;
     buffer.putDataIntoBuffer(scratch.data(), toWrite);

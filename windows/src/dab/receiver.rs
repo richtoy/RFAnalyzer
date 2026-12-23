@@ -2,7 +2,6 @@
 //! samples, folds its events into a DabState, plays the selected service and paces its audio by
 //! the input sample clock. A new channel gets a fresh native receiver (as in the Android fork).
 
-use super::condition::Conditioner;
 use super::ffi::Native;
 use super::model::DabState;
 use crate::dsp::C32;
@@ -22,9 +21,6 @@ const PREBUFFER_MS: usize = 300;
 pub struct DabReceiver {
     /// The C++ receiver; None until the first samples arrive, or after `release`.
     native: Option<Native>,
-    /// Carrier removal and channel filter in front of the decoder, and its output buffer.
-    conditioner: Conditioner,
-    filtered: Vec<C32>,
     /// Ensemble state built from the decoder's events (see model.rs).
     pub state: DabState,
     start: Instant,
@@ -87,8 +83,6 @@ impl DabReceiver {
             .and_then(|s| s.trim().parse::<u32>().ok());
         Self {
             native: None,
-            conditioner: Conditioner::new(),
-            filtered: Vec::new(),
             state: DabState::default(),
             start: Instant::now(),
             tune_time: 0.0,
@@ -217,7 +211,6 @@ impl DabReceiver {
                 ..Default::default()
             };
             self.tune_time = now;
-            self.conditioner.reset();
             self.pending_sid = None;
             self.first_service = 0.0;
             self.clear_audio();
@@ -235,8 +228,7 @@ impl DabReceiver {
         self.input_power += p;
         self.input_power_n += samples.len().div_ceil(16) as u64;
         let native = self.native.as_ref().unwrap();
-        self.conditioner.process(samples, &mut self.filtered);
-        native.push(&self.filtered);
+        native.push(samples);
 
         // events arrive as a block of JSON lines; apply each to the state
         if let Some(ev) = native.poll_events() {
