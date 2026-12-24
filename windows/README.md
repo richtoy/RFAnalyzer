@@ -147,8 +147,9 @@ Tested live (network names and addresses blurred above):
 
 Tips: keep the VGA gain around 30 dB (at very low gain the signal sinks into the HackRF's 8-bit
 quantisation); on 5 GHz switch the RF amplifier on and use an antenna made for 5 GHz. A 2.4 GHz
-antenna was about 13 dB weaker there, and the 5 GHz antenna about 14 dB weaker at 2.4 GHz. Lower the
-threshold to 5 dB for weak networks.
+antenna was about 13 dB weaker there, and the 5 GHz antenna about 14 dB weaker at 2.4 GHz. On 5 GHz
+lower the threshold to 5 dB for weak networks; on a busy 2.4 GHz channel keep it at 8 dB, because
+lower settings run packets together and fewer decode.
 
 **Survey from the command line.** `rfanalyzer.exe --wifi-survey --band 5 --amp --lna 32 --vga 20
 --threshold 5 > survey.txt` visits every channel of a band (or `--channels 1,6,11`) for
