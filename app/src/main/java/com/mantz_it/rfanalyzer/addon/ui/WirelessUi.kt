@@ -26,10 +26,10 @@ import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.SecondaryTabRow
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Tab
-import androidx.compose.material3.TabRow
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -172,7 +172,7 @@ private fun FullScreen(title: String, subtitle: String, tabs: List<String>, onDi
                     TextButton(onClick = onDismiss) { Text("Close") }
                 }
                 val shown = tab.coerceAtMost(tabs.lastIndex)
-                TabRow(selectedTabIndex = shown) {
+                SecondaryTabRow(selectedTabIndex = shown) {
                     tabs.forEachIndexed { i, t -> Tab(selected = shown == i, onClick = { tab = i }, text = { Text(t, maxLines = 1) }) }
                 }
                 Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(12.dp)) { page(shown) }
@@ -472,6 +472,7 @@ private fun ClassicEntry(c: BtClassicNet) = Entry(
         when (c.state) {
             "Calling this device" -> "Some device is trying to reach the one with this address."
             "Looking for devices" -> "A search for anything nearby."
+            "Idle connection" -> "Linked, but hardly any packet carries data."
             else -> ""
         },
     ),

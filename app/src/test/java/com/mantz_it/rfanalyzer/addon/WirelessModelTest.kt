@@ -32,7 +32,7 @@ class WirelessModelTest {
     fun bluetoothTablesFromTheDecoder() {
         val t = tables("bt") as BtTables
         assertEquals(38, t.channel)
-        assertEquals("Test tag", t.devices.single().about)
+        assertEquals("Test tag · Espressif Systems (Shanghai)", t.devices.single().about)
         assertEquals(listOf(37, 38, 39), t.perChannel.map { it.channel })
         assertEquals(3, t.strip.size)
     }
