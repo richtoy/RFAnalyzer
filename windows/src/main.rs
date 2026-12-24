@@ -10,6 +10,7 @@
 //! * `dab` – Rust side of the native DAB+ decoder. `fmscan` – FM band scan and presets.
 //! * `catv` – CATV mode: cable sweep, DVB-C/DOCSIS QAM receiver, FEC and TS tables.
 //! * `wireless` – WIFI and BT modes. `wifi_survey` – headless Wi-Fi survey (--wifi-survey).
+//!   `bt_survey` – the same for Bluetooth (--bt-survey).
 //! * `source` – RTL-SDR, HackRF, rtl_tcp and IQ file inputs. `audio` – sound output.
 //! * `settings` – everything persisted to settings.json. `window` – start size of the main window.
 #![cfg_attr(
@@ -19,6 +20,7 @@
 
 mod app;
 mod audio;
+mod bt_survey;
 mod catv;
 mod dab;
 mod dsp;
@@ -87,9 +89,9 @@ fn gpu_options() -> eframe::egui_wgpu::WgpuConfiguration {
 }
 
 fn main() -> eframe::Result<()> {
-    // headless commands (--catv-sweep, --catv-lock …, --wifi-survey): run and exit, no window
+    // headless commands (--catv-sweep, --catv-lock …, --wifi-survey, --bt-survey): run and exit, no window
     let args: Vec<String> = std::env::args().collect();
-    if catv::cli::run(&args) || wifi_survey::run(&args) {
+    if catv::cli::run(&args) || wifi_survey::run(&args) || bt_survey::run(&args) {
         return Ok(());
     }
     let options = eframe::NativeOptions {

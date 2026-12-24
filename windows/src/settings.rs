@@ -82,7 +82,7 @@ impl Mode {
                 "Wi-Fi 2.4 and 5 GHz: networks, devices, channel occupancy, packet timing (HackRF)"
             }
             Mode::Bt => {
-                "Bluetooth LE advertising: devices, names, manufacturers, intervals (HackRF)"
+                "Bluetooth: devices nearby and classic connections (HackRF)"
             }
             Mode::Catv => {
                 "Cable TV: sweep, DVB-C and DOCSIS carriers, QAM constellation, MER, services (HackRF)"
@@ -677,7 +677,8 @@ pub struct WirelessConfig {
     pub wifi_dwell_ms: u32,
     /// burst detector threshold above the noise floor, dB
     pub threshold_db: f32,
-    /// BLE advertising channel 37/38/39, 0 = cycle through all three
+    /// BT mode: BLE advertising channel 37/38/39, 0 = cycle through all three; or classic
+    /// Bluetooth, see [`crate::wireless::CLASSIC_CYCLE`]
     pub ble_channel: u8,
     pub ble_dwell_ms: u32,
     /// width of the Wi-Fi packet timing strip, ms

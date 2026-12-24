@@ -1,0 +1,811 @@
+# Bluetooth 16-bit service UUIDs, standard ones and companies' own
+# From the Bluetooth SIG's assigned numbers (bitbucket.org/bluetooth-SIG/public), 2026-12-24;
+# company forms such as "Inc." left out. One per line: hexadecimal number, tab, name.
+1800	GAP
+1801	GATT
+1802	Immediate Alert
+1803	Link Loss
+1804	Tx Power
+1805	Current Time
+1806	Reference Time Update
+1807	Next DST Change
+1808	Glucose
+1809	Health Thermometer
+180A	Device Information
+180D	Heart Rate
+180E	Phone Alert Status
+180F	Battery
+1810	Blood Pressure
+1811	Alert Notification
+1812	Human Interface Device
+1813	Scan Parameters
+1814	Running Speed and Cadence
+1815	Automation IO
+1816	Cycling Speed and Cadence
+1818	Cycling Power
+1819	Location and Navigation
+181A	Environmental Sensing
+181B	Body Composition
+181C	User Data
+181D	Weight Scale
+181E	Bond Management
+181F	Continuous Glucose Monitoring
+1820	Internet Protocol Support
+1821	Indoor Positioning
+1822	Pulse Oximeter
+1823	HTTP Proxy
+1824	Transport Discovery
+1825	Object Transfer
+1826	Fitness Machine
+1827	Mesh Provisioning
+1828	Mesh Proxy
+1829	Reconnection Configuration
+183A	Insulin Delivery
+183B	Binary Sensor
+183C	Emergency Configuration
+183D	Authorization Control
+183E	Physical Activity Monitor
+183F	Elapsed Time
+1840	Generic Health Sensor
+1843	Audio Input Control
+1844	Volume Control
+1845	Volume Offset Control
+1846	Coordinated Set Identification
+1847	Device Time
+1848	Media Control
+1849	Generic Media Control
+184A	Constant Tone Extension
+184B	Telephone Bearer
+184C	Generic Telephone Bearer
+184D	Microphone Control
+184E	Audio Stream Control
+184F	Broadcast Audio Scan
+1850	Published Audio Capabilities
+1851	Basic Audio Announcement
+1852	Broadcast Audio Announcement
+1853	Common Audio
+1854	Hearing Access
+1855	Telephony and Media Audio
+1856	Public Broadcast Announcement
+1857	Electronic Shelf Label
+1858	Gaming Audio
+1859	Mesh Proxy Solicitation
+185A	Industrial Measurement Device
+185B	Ranging
+185C	HID ISO
+185D	Cookware
+185E	Voice Assistant
+185F	Generic Voice Assistant
+1860	Tire Pressure Monitoring System
+FC13	OpenBikeControl UG
+FC14	Senti Technologies Private
+FC15	SpartanLync Technologies
+FC16	Onera
+FC17	Spotify Europe Ab
+FC18	Apple
+FC19	Shenzhen Deltron Intelligent Innovation
+FC1A	Hitachi Industrial Equipment Systems
+FC1B	InVue Security Products
+FC1C	DS TAGS Group
+FC1D	BKS
+FC1E	Atomis
+FC1F	Eight Sleep
+FC20	PreStartGo
+FC21	Plejd
+FC22	InPlay
+FC23	Helvar Oy Ab
+FC24	Electronics and Telecommunications Research Institute
+FC25	Trackonomy Systems
+FC26	Hudl
+FC27	Barking Labs
+FC28	TechnoPartner Tecnologia Ltda.
+FC29	Google
+FC2A	Troo
+FC2B	Elder Technologies
+FC2C	Verkada
+FC2D	Arashi Vision
+FC2E	Arashi Vision
+FC2F	Arashi Vision
+FC30	Arashi Vision
+FC31	Ford Motor
+FC32	InPlay
+FC34	Mitsubishi Electric
+FC35	Metabowerke
+FC36	PharmaSens
+FC37	TANlock
+FC38	SetPoint Medical
+FC39	Harman
+FC3A	C.O.B.O. SpA
+FC3B	BONX
+FC3C	Eforthink
+FC3D	Reelables
+FC3E	Google
+FC3F	Milwaukee Electric Tools
+FC40	Yoto
+FC41	Yoto
+FC42	Atmosic Technologies
+FC43	Atmosic Technologies
+FC44	Block
+FC45	Mitsubishi Electric
+FC46	Xiaomi
+FC47	Shanghai Ingeek
+FC48	Michelin
+FC49	Golioth
+FC4A	Shenzhen Shokz
+FC4B	WinMagic
+FC4C	HP
+FC4D	Lodestar
+FC4E	Lodestar
+FC4F	WaveRF
+FC50	Ant Group
+FC51	Ant Group
+FC52	LG
+FC53	LEGIC Identsystems
+FC54	Shenzhen Yinwang Intelligent Technologies
+FC55	BYD
+FC56	Google
+FC57	Ambient Life
+FC58	Shenzhen Minew Technologies
+FC59	Ant Group
+FC5A	LAST LOCK
+FC5B	Time Location Systems
+FC5C	PLASTIC RESEARCH AND DEVELOPMENT CORPORATION
+FC5D	GP Acoustics
+FC5E	KUBU SMART LIMITED
+FC5F	PI-CRYSTAL
+FC60	Ohme Operations UK
+FC61	QIKCONNEX
+FC62	SPRiNTUS
+FC63	Volvo
+FC64	Volvo
+FC65	Robor
+FC66	Xiaomi
+FC67	Guangdong Hengqin Xingtong Technology Co.,ltd.
+FC68	RIGH
+FC69	Harman
+FC6A	Sonos
+FC6B	Sonos
+FC6C	Powerstick.com
+FC6D	MOTIVE TECHNOLOGIES
+FC6E	stryker
+FC6F	NextSense
+FC70	MOTIVE TECHNOLOGIES
+FC71	Hive-Zox
+FC72	iodyne
+FC73	Google
+FC74	EMBEINT
+FC75	Xiaomi
+FC76	Weber-Stephen Products
+FC77	SING SUN TECHNOLOGY (INTERNATIONAL) LIMITED
+FC78	DHL
+FC79	LG
+FC7B	Testo SE & Co. KGaA
+FC7C	Motorola Mobility
+FC7D	MML US
+FC7E	Harman
+FC7F	Southco
+FC80	TELE System Communications Pte.
+FC81	Axon Enterprise
+FC82	Zwift
+FC83	iHealth Labs
+FC84	NINGBO FOTILE KITCHENWARE
+FC85	Zhejiang Huanfu
+FC88	CCC del Uruguay
+FC89	Intel
+FC8A	Intel
+FC8B	Kaspersky Lab Middle East FZ-LLC
+FC8C	VusionGroup
+FC8D	Caire
+FC8E	Blue Iris Labs
+FC8F	Bose
+FC90	Wiliot
+FC91	Samsung
+FC92	Furuno Electric
+FC93	Komatsu
+FC94	Apple
+FC95	Hippo Camp Software
+FC96	LEGO System
+FC97	Japan Display
+FC98	Ruuvi Innovations
+FC99	Badger Meter
+FC9A	Koppli
+FC9B	Merry Electronics (S) Pte
+FC9D	Lenovo (Singapore) Pte
+FC9E	Dell Computer
+FC9F	Delta Development Team
+FCA0	Apple
+FCA1	PF SCHWEISSTECHNOLOGIE
+FCA2	Meizu
+FCA3	Gunnebo Aktiebolag
+FCA4	HP
+FCA5	HAYWARD INDUSTRIES
+FCA6	Hubble Network
+FCA7	Hubble Network
+FCA8	Medtronic
+FCA9	Medtronic
+FCAA	Spintly
+FCAB	IRISS
+FCAC	IRISS
+FCAD	Beijing 99help Safety
+FCAE	Imagine Marketing
+FCAF	AltoBeam
+FCB0	Ford Motor
+FCB1	Google
+FCB2	Apple
+FCB3	SWEEN
+FCB4	OMRON HEALTHCARE
+FCB5	OMRON HEALTHCARE
+FCB6	OMRON HEALTHCARE
+FCB7	T-Mobile USA
+FCB8	Ribbiot
+FCB9	Lumi United
+FCBA	BlueID
+FCBB	SharkNinja Operating
+FCBC	Drowsy Digital
+FCBD	Toshiba
+FCBE	Musen Connect
+FCBF	ASSA ABLOY Opening Solutions Sweden
+FCC0	Xiaomi
+FCC1	TIMECODE SYSTEMS LIMITED
+FCC2	Qualcomm Technologies
+FCC3	HP
+FCC4	OMRON(DALIAN) CO,.LTD.
+FCC5	OMRON(DALIAN) CO,.LTD.
+FCC6	Wiliot
+FCC7	PB
+FCC8	Allthenticate
+FCC9	SkyHawke Technologies
+FCCA	Cosmed s.r.l.
+FCCB	TOTO
+FCCD	Marshall Group
+FCCE	Luna Health
+FCCF	Google
+FCD0	Laerdal Medical
+FCD1	Shenzhen Benwei Media
+FCD2	Allterco Robotics ltd
+FCD3	Fisher & Paykel Healthcare
+FCD4	OMRON HEALTHCARE
+FCD5	Nortek Security & Control
+FCD6	SWISSINNO SOLUTIONS
+FCD7	PowerPal
+FCD8	Appex Factory S.L.
+FCD9	Huso
+FCDA	Draeger
+FCDB	aconno
+FCDC	Amazon.com Services
+FCDD	Mobilaris
+FCDE	ARCTOP
+FCDF	NIO USA
+FCE0	Akciju sabiedriba \"SAF TEHNIKA\"
+FCE1	Sony Group
+FCE2	Baracoda Daily Healthtech
+FCE3	Smith & Nephew Medical
+FCE6	Guard RFID Solutions
+FCE7	TKH Security
+FCE8	ITT Industries
+FCE9	MindRhythm
+FCEA	Chess Wise
+FCEB	Avi-On
+FCEC	Griffwerk
+FCED	Workaround Gmbh
+FCEE	Velentium
+FCEF	Divesoft s.r.o.
+FCF0	Security Enhancement Systems
+FCF1	Google
+FCF2	Bitwards
+FCF3	Armatura
+FCF4	Allegion
+FCF5	Trident Communication
+FCF6	The Linux Foundation
+FCF7	Honor Device
+FCF8	Honor Device
+FCF9	Leupold & Stevens
+FCFA	Leupold & Stevens
+FCFB	Shenzhen Benwei Media
+FCFC	Barrot
+FCFD	Barrot
+FCFE	Sonova Consumer Hearing
+FCFF	701x
+FD00	FUTEK Advanced Sensor
+FD01	Sanvita Medical
+FD02	LEGO System
+FD03	Quuppa
+FD04	Shure
+FD05	Qualcomm Technologies
+FD06	RACE-AI
+FD07	Swedlock
+FD08	Bull Group Incorporated
+FD09	Cousins and Sears
+FD0A	Luminostics
+FD0B	Luminostics
+FD0C	OSM HK
+FD0D	Blecon
+FD0E	HerdDogg
+FD0F	AEON MOTOR
+FD10	AEON MOTOR
+FD11	AEON MOTOR
+FD12	AEON MOTOR
+FD13	BRG Sports
+FD14	BRG Sports
+FD15	Panasonic
+FD16	Sensitech
+FD17	LEGIC Identsystems
+FD18	LEGIC Identsystems
+FD19	Smith & Nephew Medical
+FD1A	CSIRO
+FD1B	Helios Sports
+FD1C	Brady Worldwide
+FD1D	Samsung
+FD1E	Plume Design
+FD1F	3M
+FD20	GN Hearing
+FD21	Huawei Technologies
+FD22	Huawei Technologies
+FD23	DOM Sicherheitstechnik GmbH & Co. KG
+FD24	GD Midea Air-Conditioning Equipment
+FD25	GD Midea Air-Conditioning Equipment
+FD26	Novo Nordisk
+FD27	Integrated Illumination Systems
+FD28	Julius Blum
+FD29	Asahi Kasei
+FD2A	Sony
+FD2B	The Access Technologies
+FD2C	The Access Technologies
+FD2D	Xiaomi
+FD2E	Bitstrata Systems
+FD2F	Bitstrata Systems
+FD30	Sesam Solutions
+FD31	LG
+FD32	Gemalto Holding
+FD33	DashLogic
+FD34	Aerosens
+FD35	Transsion Holdings
+FD36	Google
+FD37	TireCheck
+FD38	Danfoss
+FD39	PREDIKTAS
+FD3A	Verkada
+FD3B	Verkada
+FD3C	Redline Communications
+FD3D	Woan Technology (Shenzhen)
+FD3E	Pure Watercraft, inc.
+FD3F	Cognosos
+FD40	Beflex
+FD41	Amazon Lab126
+FD42	Globe (Jiangsu)
+FD43	Apple
+FD44	Apple
+FD45	GB Solution co.
+FD46	Lemco IKE
+FD47	Liberty Global
+FD48	Geberit
+FD49	Panasonic
+FD4A	Sigma Elektro
+FD4B	Samsung
+FD4C	Adolf Wuerth GmbH & Co KG
+FD4D	70mai
+FD4E	70mai
+FD4F	SONITOR TECHNOLOGIES
+FD50	Hangzhou Tuya Information
+FD51	UTC Fire and Security
+FD52	UTC Fire and Security
+FD53	PCI Private
+FD54	Qingdao Haier
+FD55	Braveheart Wireless
+FD56	Resmed
+FD57	Volvo Car
+FD58	Volvo Car
+FD59	Samsung
+FD5A	Samsung
+FD5B	V2SOFT
+FD5C	React Mobile
+FD5D	maxon motor ltd.
+FD5E	Tapkey
+FD5F	Meta Platforms Technologies
+FD60	Sercomm
+FD61	Arendi
+FD62	Google
+FD63	Google
+FD64	INRIA
+FD65	Razer
+FD66	Zebra Technologies
+FD67	Montblanc Simplo
+FD68	Ubique Innovation
+FD69	Samsung
+FD6A	Emerson
+FD6B	rapitag
+FD6C	Samsung
+FD6D	Sigma Elektro
+FD6E	Polidea sp. z o.o.
+FD6F	Apple
+FD70	GuangDong Oppo Mobile Telecommunications
+FD71	GN Hearing
+FD72	Logitech
+FD73	BRControls Products
+FD74	BRControls Products
+FD75	Insulet
+FD76	Insulet
+FD77	Withings
+FD78	Withings
+FD79	Withings
+FD7A	Withings
+FD7B	WYZE LABS
+FD7C	Toshiba Information Systems(Japan)
+FD7D	Center for Advanced Research Wernher Von Braun
+FD7E	Samsung
+FD7F	Husqvarna
+FD80	Phindex Technologies
+FD81	CANDY HOUSE
+FD82	Sony
+FD83	iNFORM
+FD84	Tile
+FD85	Husqvarna
+FD86	Abbott
+FD87	Google
+FD88	Urbanminded
+FD89	Urbanminded
+FD8A	Signify Netherlands
+FD8B	Jigowatts
+FD8C	Google
+FD8D	quip NYC
+FD8E	Motorola Solutions
+FD90	Guangzhou SuperSound Information
+FD91	Groove X
+FD92	Qualcomm Technologies International, Ltd. (QTIL)
+FD93	Bayerische Motoren Werke
+FD94	Hewlett Packard Enterprise
+FD95	Rigado
+FD96	Google
+FD97	June Life
+FD98	Disney Worldwide Services
+FD99	ABB
+FD9A	Huawei Technologies
+FD9B	Huawei Technologies
+FD9C	Huawei Technologies
+FD9D	Gastec
+FD9E	The Coca-Cola
+FD9F	VitalTech Affiliates
+FDA0	Secugen
+FDA1	Groove X
+FDA2	Groove X
+FDA3	Inseego
+FDA4	Inseego
+FDA5	Neurostim OAB
+FDA6	WWZN Information
+FDA7	WWZN Information
+FDA8	PSA Peugeot Citroën
+FDA9	Rhombus Systems
+FDAA	Xiaomi
+FDAB	Xiaomi
+FDAC	Tentacle Sync
+FDAD	Houwa System Design, k.k.
+FDAE	Houwa System Design, k.k.
+FDAF	Wiliot
+FDB0	Oura Health
+FDB1	Oura Health
+FDB2	Portable Multimedia
+FDB3	Audiodo
+FDB4	HP
+FDB5	ECSG
+FDB6	GWA Hygiene
+FDB7	LivaNova USA
+FDB8	LivaNova USA
+FDBB	Profoto
+FDBC	Emerson
+FDBD	Clover Network
+FDBE	California Things
+FDBF	California Things
+FDC0	Hunter Douglas
+FDC1	Hunter Douglas
+FDC2	Baidu Online Network Technology (Beijing)
+FDC3	Baidu Online Network Technology (Beijing)
+FDC4	Simavita (Aust)
+FDC5	Automatic Labs
+FDC6	Eli Lilly and
+FDC7	Eli Lilly and
+FDC8	Hach – Danaher
+FDC9	Busch-Jaeger Elektro
+FDCA	Fortin Electronic Systems
+FDCB	Meggitt
+FDCC	Shoof Technologies
+FDCD	Qingping Technology (Beijing)
+FDCE	SENNHEISER electronic GmbH & Co. KG
+FDCF	Nalu Medical
+FDD0	Huawei Technologies
+FDD1	Huawei Technologies
+FDD2	Bose
+FDD3	FUBA Automotive
+FDD4	LX Solutions
+FDD5	Brompton Bicycle
+FDD6	Ministry of Supply
+FDD7	Copeland Cold Chain LP
+FDD8	Jiangsu Teranovo Tech
+FDD9	Jiangsu Teranovo Tech
+FDDA	MHCS
+FDDB	Samsung
+FDDC	4iiii Innovations
+FDDD	Arch Systems
+FDDE	Noodle
+FDDF	Harman
+FDE0	John Deere
+FDE1	Fortin Electronic Systems
+FDE2	Google
+FDE3	Abbott Diabetes Care
+FDE4	JUUL Labs
+FDE5	SMK
+FDE6	Intelletto Technologies
+FDE7	SECOM
+FDE8	Robert Bosch
+FDE9	Spacesaver
+FDEA	SeeScan
+FDEB	Syntronix
+FDEC	Mannkind
+FDED	Pole Star
+FDEE	Huawei Technologies
+FDEF	ART AND PROGRAM
+FDF0	Google
+FDF1	LAMPLIGHT
+FDF2	AMICCOM
+FDF3	Amersports
+FDF4	O. E. M. Controls
+FDF5	Milwaukee Electric Tools
+FDF6	AIAIAI
+FDF7	HP
+FDF8	Onvocal
+FDF9	INIA
+FDFA	Tandem Diabetes Care
+FDFB	Tandem Diabetes Care
+FDFC	Optrel
+FDFD	RecursiveSoft
+FDFE	ADHERIUM(NZ) LIMITED
+FDFF	OSRAM
+FE00	Amazon.com Services
+FE01	Duracell U.S. Operations
+FE02	Robert Bosch
+FE03	Amazon.com Services
+FE04	Motorola Solutions
+FE05	CORE Transport Technologies NZ
+FE06	Qualcomm Technologies
+FE07	Sonos
+FE08	Microsoft
+FE09	Pillsy
+FE0A	ruwido austria gmbh
+FE0B	ruwido austria gmbh
+FE0C	Procter & Gamble
+FE0D	Procter & Gamble
+FE0E	Setec
+FE0F	Signify Netherlands B.V. (formerly Philips Lighting B.V.)
+FE10	LAPIS
+FE11	GMC-I Messtechnik
+FE12	M-Way Solutions
+FE13	Apple
+FE14	Flextronics International USA
+FE15	Amazon.com Services, Inc..
+FE16	Footmarks
+FE17	Telit Wireless Solutions
+FE18	Runtime
+FE19	Google
+FE1A	Tyto Life
+FE1B	Tyto Life
+FE1C	NetMedia
+FE1D	Illuminati Instrument
+FE1E	LAMPLIGHT
+FE1F	Garmin
+FE20	Emerson
+FE21	Bose
+FE22	Zoll Medical
+FE23	Zoll Medical
+FE24	August Home
+FE25	Apple
+FE26	Google
+FE27	Google
+FE28	Ayla Networks
+FE29	Gibson Innovations
+FE2A	DaisyWorks
+FE2B	ITT Industries
+FE2C	Google
+FE2D	LAMPLIGHT
+FE2E	ERi
+FE2F	CRESCO Wireless
+FE30	Volkswagen
+FE31	Volkswagen
+FE32	Pro-Mark
+FE33	CHIPOLO d.o.o.
+FE34	SmallLoop
+FE35	HUAWEI Technologies
+FE36	HUAWEI Technologies
+FE39	TTS Tooltechnic Systems AG & Co. KG
+FE3A	TTS Tooltechnic Systems AG & Co. KG
+FE3B	Dolby Laboratories
+FE3C	alibaba
+FE3D	BD Medical
+FE3E	BD Medical
+FE3F	Friday Labs
+FE40	Inugo Systems
+FE41	Inugo Systems
+FE42	Nets
+FE43	Andreas Stihl AG & Co. KG
+FE44	SK Telecom
+FE45	Snapchat
+FE46	B&O Play
+FE47	General Motors
+FE48	General Motors
+FE49	SenionLab
+FE4A	OMRON HEALTHCARE
+FE4B	Signify Netherlands B.V. (formerly Philips Lighting B.V.)
+FE4C	Volkswagen
+FE4D	Casambi Technologies
+FE4E	NTT docomo
+FE4F	Molekule
+FE50	Google
+FE51	SRAM
+FE52	SetPoint Medical
+FE53	3M
+FE54	Motiv
+FE55	Google
+FE56	Google
+FE57	Dotted Labs
+FE58	Nordic Semiconductor
+FE59	Nordic Semiconductor
+FE5A	Cronologics
+FE5B	GT-tronics HK
+FE5C	million hunters
+FE5D	Grundfos
+FE5E	Plastc
+FE5F	Eyefi
+FE60	Lierda Science & Technology Group
+FE61	Logitech
+FE62	Indagem Tech
+FE63	Connected Yard
+FE64	Siemens
+FE65	CHIPOLO d.o.o.
+FE66	Intel
+FE67	Lab Sensor Solutions
+FE68	Capsle Technologies
+FE69	Capsle Technologies
+FE6A	Kontakt Micro-Location Sp. z o.o.
+FE6B	TASER
+FE6C	TASER
+FE6D	The University of Tokyo
+FE6E	The University of Tokyo
+FE6F	LINE
+FE70	Beijing Jingdong Century Trading
+FE71	Plume Design
+FE72	Abbott Medical (formerly St. Jude Medical, Inc.)
+FE73	Abbott Medical (formerly St. Jude Medical, Inc.)
+FE74	unwire
+FE75	TangoMe
+FE76	TangoMe
+FE77	Hewlett-Packard
+FE78	Hewlett-Packard
+FE79	Zebra Technologies
+FE7A	Bragi
+FE7B	Orion Labs
+FE7C	Telit Wireless Solutions (Formerly Stollmann E+V GmbH)
+FE7D	Aterica Health
+FE7E	Awear Solutions
+FE7F	Doppler Lab
+FE80	Doppler Lab
+FE81	Medtronic
+FE82	Medtronic
+FE83	Blue Bite
+FE84	RF Digital
+FE85	RF Digital
+FE86	HUAWEI Technologies
+FE87	Qingdao Yeelink Information Technology Co., Ltd. ( 青岛亿联客信息技术有限公司 )
+FE88	SALTO SYSTEMS S.L.
+FE89	B&O Play
+FE8A	Apple
+FE8B	Apple
+FE8C	TRON Forum
+FE8D	Interaxon
+FE8E	ARM
+FE8F	CSR
+FE90	JUMA
+FE91	Shanghai Imilab
+FE92	Jarden Safety & Security
+FE93	OttoQ In
+FE94	OttoQ In
+FE95	Xiaomi
+FE96	Tesla Motors
+FE97	Tesla Motors
+FE98	Currant
+FE99	Currant
+FE9A	Estimote
+FE9C	GSI Laboratories
+FE9D	Mobiquity Networks
+FE9E	Renesas Design Netherlands
+FE9F	Google
+FEA0	Google
+FEA3	ITT Industries
+FEA4	Paxton Access
+FEA5	GoPro
+FEA6	GoPro
+FEA7	UTC Fire and Security
+FEA8	Savant Systems
+FEA9	Savant Systems
+FEAA	Google
+FEAB	Nokia
+FEAC	Nokia
+FEAD	Nokia
+FEAE	Nokia
+FEAF	Nest Labs
+FEB0	Nest Labs
+FEB1	Electronics Tomorrow
+FEB2	Microsoft
+FEB3	Taobao
+FEB4	WiSilica
+FEB5	WiSilica
+FEB6	Vencer
+FEB7	Meta Platforms
+FEB8	Meta Platforms
+FEB9	LG
+FEBA	Tencent Holdings
+FEBB	adafruit industries
+FEBC	Dexcom
+FEBD	Clover Network
+FEBE	Bose
+FEBF	Nod
+FEC0	KDDI
+FEC1	KDDI
+FEC2	Blue Spark Technologies
+FEC3	360fly
+FEC4	PLUS Location Systems
+FEC5	Realtek Semiconductor
+FEC6	Kocomojo
+FEC7	Apple
+FEC8	Apple
+FEC9	Apple
+FECA	Apple
+FECB	Apple
+FECC	Apple
+FECD	Apple
+FECE	Apple
+FECF	Apple
+FED0	Apple
+FED1	Apple
+FED2	Apple
+FED3	Apple
+FED4	Apple
+FED5	Plantronics
+FED6	Broadcom
+FED7	Broadcom
+FED8	Google
+FED9	Pebble
+FEDA	ISSC Technologies
+FEDB	Perka
+FEDC	Jawbone
+FEDD	Jawbone
+FEDE	Coin
+FEE0	Anhui Huami Information
+FEE1	Anhui Huami Information
+FEE2	Anki
+FEE3	Anki
+FEE4	Nordic Semiconductor
+FEE5	Nordic Semiconductor
+FEE6	Silvair
+FEE7	Tencent Holdings Limited.
+FEE8	Quintic
+FEE9	Quintic
+FEEA	Swirl Networks
+FEEB	Swirl Networks
+FEEC	Tile
+FEED	Tile
+FEEE	Polar Electro
+FEEF	Polar Electro
+FEF0	Intel
+FEF1	CSR
+FEF2	CSR
+FEF3	Google
+FEF4	Google
+FEF5	Dialog Semiconductor
+FEF6	Wicentric
+FEF7	Aplix
+FEF8	Aplix
+FEF9	PayPal
+FEFA	PayPal
+FEFB	Telit Wireless Solutions (Formerly Stollmann E+V GmbH)
+FEFC	Gimbal
+FEFD	Gimbal
+FEFE	GN Hearing
+FEFF	GN Netcom

@@ -9,10 +9,10 @@
 //! `self.ble`); only the controls write to the settings.
 
 use crate::app::RfaApp;
-use crate::dsp::ble::fmt_addr;
+use crate::dsp::ble::{addr_kind, fmt_addr};
 use crate::dsp::wifi::{band_channels, channel_freq, fmt_mac};
 use crate::settings::SourceKind;
-use crate::wireless::{BleStatus, WifiStatus};
+use crate::wireless::{BleStatus, CLASSIC_CYCLE, WifiStatus, bt_freq, is_classic};
 use eframe::egui::{self, Color32, RichText, Sense, Stroke, pos2, vec2};
 
 const GOOD: Color32 = Color32::from_rgb(46, 157, 87);
@@ -58,6 +58,14 @@ fn hdr(ui: &mut egui::Ui, cols: &[&str]) {
 
 fn mono(s: impl Into<String>) -> RichText {
     RichText::new(s.into()).monospace()
+}
+
+/// Cuts a text to `max` characters, the last one an ellipsis.
+fn shorten(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        return s.into();
+    }
+    s.chars().take(max - 1).chain(['…']).collect()
 }
 
 impl RfaApp {
@@ -398,29 +406,30 @@ impl RfaApp {
         ui.add_space(6.0);
         let s = self.ble.clone().unwrap_or_default();
         let ch = self.ble_channel_now();
+        let classic = is_classic(ch);
         ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new(format!("Channel {ch}")).size(18.0).strong());
-            ui.label(
-                RichText::new(format!(
-                    "{:.0} MHz",
-                    crate::dsp::ble::adv_freq(ch) as f64 / 1e6
-                ))
-                .weak(),
-            );
+            let mhz = bt_freq(ch) / 1_000_000;
+            let (title, freq) = if classic {
+                ("Classic".into(), format!("{}–{} MHz", mhz - 9, mhz + 9))
+            } else {
+                (format!("Channel {ch}"), format!("{mhz} MHz"))
+            };
+            ui.label(RichText::new(title).size(18.0).strong());
+            ui.label(RichText::new(freq).weak());
             if s.cycling {
-                ui.label(RichText::new("cycling 37/38/39").color(WARN));
+                ui.label(RichText::new("cycling").color(WARN));
             }
             ui.label(RichText::new(format!("load {:.0} %", s.load * 100.0)).weak());
         });
         let good: u64 = s.per_channel.iter().map(|c| c.0).sum();
         let bad: u64 = s.per_channel.iter().map(|c| c.1).sum();
-        ui.label(
-            RichText::new(format!(
-                "{good} packets, {bad} CRC errors · {} devices",
-                s.devices.len()
-            ))
-            .weak(),
-        );
+        let summary = if classic {
+            format!("{} piconets in {:.0} s", s.classic.len(), s.classic_s)
+        } else {
+            let n = s.devices.len();
+            format!("{good} packets, {bad} CRC errors · {n} devices")
+        };
+        ui.label(RichText::new(summary).weak());
         self.wireless_warnings(ui, s.rate_ok, s.dropped_blocks, s.load);
         ui.separator();
 
@@ -428,18 +437,48 @@ impl RfaApp {
         {
             let w = &mut self.s.wireless;
             ui.horizontal_wrapped(|ui| {
-                ui.label("Advertising channel");
-                for (c, name) in [(37u8, "37"), (38, "38"), (39, "39"), (0, "Cycle")] {
+                ui.selectable_label(!classic, "Low Energy")
+                    .on_hover_text(
+                        "Devices announcing themselves: phones, watches, trackers, sensors",
+                    )
+                    .clicked()
+                    .then(|| w.ble_channel = if classic { 37 } else { w.ble_channel });
+                ui.selectable_label(classic, "Classic")
+                    .on_hover_text("Connections of headphones, car kits and the like")
+                    .clicked()
+                    .then(|| {
+                        w.ble_channel = if classic {
+                            w.ble_channel
+                        } else {
+                            CLASSIC_CYCLE
+                        }
+                    });
+            });
+            ui.horizontal_wrapped(|ui| {
+                let list: &[(u8, &str)] = if classic {
+                    ui.label("Range (MHz)");
+                    &[
+                        (101, "2402–2420"),
+                        (102, "2422–2440"),
+                        (103, "2442–2460"),
+                        (104, "2462–2480"),
+                        (CLASSIC_CYCLE, "Cycle"),
+                    ]
+                } else {
+                    ui.label("Advertising channel");
+                    &[(37, "37"), (38, "38"), (39, "39"), (0, "Cycle")]
+                };
+                for &(c, name) in list {
                     ui.selectable_value(&mut w.ble_channel, c, name);
                 }
-                if w.ble_channel == 0 {
+                if matches!(w.ble_channel, 0 | CLASSIC_CYCLE) {
                     ui.add(
                         egui::DragValue::new(&mut w.ble_dwell_ms)
                             .range(200..=20_000)
                             .speed(20.0)
                             .suffix(" ms"),
                     )
-                    .on_hover_text("Time on each channel");
+                    .on_hover_text("Time on each channel or range");
                 }
                 if ui
                     .small_button("Reset")
@@ -452,6 +491,10 @@ impl RfaApp {
         }
         if reset {
             self.engine.send(crate::engine::Cmd::WirelessReset);
+        }
+        if classic {
+            classic_table(ui, &s);
+            return;
         }
         ui.label(RichText::new("Devices advertise on all three channels in turn (37 → 38 → 39) within a few milliseconds, so one channel already shows every device. The HackRF covers one channel at a time.").weak().small());
         ui.add_space(4.0);
@@ -486,49 +529,49 @@ impl RfaApp {
         ble_timeline(ui, &s);
         ui.separator();
 
-        ui.label(RichText::new(format!("Devices ({})", s.devices.len())).strong()).on_hover_text("From ADV_IND, ADV_NONCONN_IND, ADV_SCAN_IND and SCAN_RSP packets. Phones change their random address every 15 minutes or so, so one phone can appear more than once.");
+        ui.label(RichText::new(format!("Devices ({})", s.devices.len())).strong()).on_hover_text("From ADV_IND, ADV_NONCONN_IND, ADV_SCAN_IND and SCAN_RSP packets. The letter after the address: P = public, S = static random, R and N = private, changing every 15 minutes or so, so one phone can appear more than once. SNR: signal over the noise in the packet's bandwidth.");
         if s.devices.is_empty() {
             ui.label(RichText::new("None yet.").weak());
         } else {
             egui::Grid::new("bledev")
                 .striped(true)
-                .num_columns(8)
+                .num_columns(6)
                 .spacing([10.0, 2.0])
                 .show(ui, |ui| {
                     hdr(
                         ui,
-                        &[
-                            "Address", "Name", "Maker", "Signal", "Packets", "Interval", "Seen",
-                            "Kind",
-                        ],
+                        &["Address", "Device", "SNR", "Packets", "Interval", "Seen"],
                     );
                     for d in s.devices.iter().take(80) {
-                        let r = ui.label(mono(format!(
-                            "{} {}",
-                            fmt_addr(&d.addr),
-                            if d.random { "R" } else { "P" }
-                        )));
-                        r.on_hover_text(format!(
-                            "{} address\nfrequency error {:+.1} kHz{}{}",
-                            if d.random { "Random" } else { "Public" },
-                            d.cfo_khz,
-                            d.tx_power
-                                .map(|p| format!("\nTX power {p} dBm"))
-                                .unwrap_or_default(),
-                            if d.services.is_empty() {
-                                String::new()
-                            } else {
-                                format!("\nservices: {}", d.services.join(", "))
-                            }
-                        ));
-                        ui.label(
-                            d.name
-                                .clone()
-                                .map(RichText::new)
-                                .unwrap_or(RichText::new("—").weak()),
-                        );
-                        ui.label(d.company.clone().unwrap_or_default());
-                        ui.label(format!("{:.0} dB", d.rssi_db));
+                        let (letter, kind) = addr_kind(&d.addr, d.random);
+                        ui.label(mono(format!("{} {letter}", fmt_addr(&d.addr))))
+                            .on_hover_text(format!(
+                                "{kind}\npackets: {}\nfrequency error {:+.1} kHz{}{}",
+                                d.kinds.join(", "),
+                                d.cfo_khz,
+                                d.tx_power
+                                    .map(|p| format!("\nTX power {p} dBm"))
+                                    .unwrap_or_default(),
+                                if d.services.is_empty() {
+                                    String::new()
+                                } else {
+                                    format!("\nservices: {}", d.services.join(", "))
+                                }
+                            ));
+                        // name, what it is and maker share a column, so that the table fits
+                        let about: Vec<&str> = [d.name.as_deref(), d.what, d.company.as_deref()]
+                            .into_iter()
+                            .flatten()
+                            .filter(|t| !t.is_empty())
+                            .collect();
+                        if about.is_empty() {
+                            ui.label(RichText::new("—").weak());
+                        } else {
+                            let all = about.join(" · ");
+                            ui.label(shorten(&all, 26)).on_hover_text(&all);
+                        }
+                        ui.label(format!("{:.0} dB", d.rssi_db - s.noise_db))
+                            .on_hover_text(format!("{:.0} dBFS", d.rssi_db));
                         ui.label(d.count.to_string()).on_hover_text(format!(
                             "37: {}  38: {}  39: {}",
                             d.per_ch[0], d.per_ch[1], d.per_ch[2]
@@ -539,7 +582,6 @@ impl RfaApp {
                             "—".into()
                         });
                         ui.label(ago(s.now, d.last_s));
-                        ui.label(RichText::new(d.kinds.join(" ")).small());
                         ui.end_row();
                     }
                 });
@@ -553,13 +595,16 @@ impl RfaApp {
             .show(ui, |ui| {
                 hdr(
                     ui,
-                    &["Time", "Ch", "Type", "Address", "Name", "Length", "Signal"],
+                    &["Time", "Ch", "Type", "Address", "Name", "Length", "SNR"],
                 );
                 for p in s.packets.iter().take(60) {
                     ui.label(mono(format!("{:9.3}", p.t)));
                     ui.label(p.channel.to_string());
                     ui.label(if p.crc_ok {
-                        RichText::new(p.pdu)
+                        RichText::new(match p.aux {
+                            Some(a) => format!("{} → ch {} ({})", p.pdu, a.channel, a.phy),
+                            None => p.pdu.to_string(),
+                        })
                     } else {
                         RichText::new(p.pdu).color(BAD)
                     });
@@ -568,9 +613,12 @@ impl RfaApp {
                     if let Some(peer) = p.peer {
                         r.on_hover_text(format!("from/to {}", fmt_addr(&peer)));
                     }
-                    ui.label(p.name.clone().unwrap_or_default());
-                    ui.label(format!("{} B", p.bytes));
-                    ui.label(format!("{:.0} dB", p.rssi_db));
+                    ui.label(shorten(p.name.as_deref().unwrap_or_default(), 20));
+                    let len = ui.label(format!("{} B", p.bytes));
+                    if p.fixed > 0 {
+                        len.on_hover_text(format!("{} uncertain bit(s) corrected", p.fixed));
+                    }
+                    ui.label(format!("{:.0} dB", p.rssi_db - s.noise_db));
                     ui.end_row();
                 }
             });
@@ -740,6 +788,44 @@ fn timing_strip(ui: &mut egui::Ui, s: &WifiStatus, ms: u32) {
         egui::FontId::proportional(10.0),
         Color32::GRAY,
     );
+}
+
+/// Classic Bluetooth connections, from the access codes their packets start with.
+fn classic_table(ui: &mut egui::Ui, s: &BleStatus) {
+    ui.label(RichText::new("Classic connections hop over 79 channels, 1600 times a second. The HackRF hears 19 of them at a time, so about a quarter of the packets. Shown is part of the address of the device in charge; names and contents are not sent in the clear.").weak().small());
+    ui.add_space(4.0);
+    if s.classic.is_empty() {
+        ui.label(RichText::new("None yet.").weak());
+        return;
+    }
+    egui::Grid::new("btclassic")
+        .striped(true)
+        .num_columns(6)
+        .spacing([10.0, 2.0])
+        .show(ui, |ui| {
+            hdr(
+                ui,
+                &["Address part", "State", "Signal", "Packets", "Seen", "Packet types"],
+            );
+            for c in s.classic.iter().take(60) {
+                let (hi, lo) = (c.lap >> 16, c.lap & 0xFFFF);
+                let lap = format!("{hi:02X}:{:02X}:{:02X}", lo >> 8, lo & 0xFF);
+                let uap = c.uap.map_or("??".into(), |u| format!("{u:02X}"));
+                ui.label(mono(format!("??:??:{uap}:{lap}")))
+                    .on_hover_text("The first two bytes are never sent in the clear.");
+                ui.label(c.state).on_hover_text("Connection: packets with a header, so two devices are linked.\nCalling this device: only bare access codes. Another device is trying to reach the one with this address.\nLooking for devices: a search for anything nearby.");
+                ui.label(format!("{:.0} dB", c.rssi_db));
+                ui.label(c.packets.to_string()).on_hover_text(format!(
+                    "heard on {} of 79 channels\nlongest packet {:.0} µs",
+                    c.channels, c.longest_us
+                ));
+                ui.label(ago(s.now, c.last_s));
+                let kinds: Vec<_> = c.kinds.iter().take(3).map(|(k, n)| format!("{k}: {n}")).collect();
+                ui.label(RichText::new(kinds.join("  ")).small())
+                    .on_hover_text("2-DH5 and 3-DH5 usually carry music or files, EV3 and 2-EV3 a call. NULL and POLL keep an idle connection alive.");
+                ui.end_row();
+            }
+        });
 }
 
 /// Good BLE packets over the last 10 s: one row per advertising channel.

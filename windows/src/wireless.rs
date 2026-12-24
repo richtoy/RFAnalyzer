@@ -12,6 +12,7 @@
 
 use crate::dsp::C32;
 use crate::dsp::ble::{self, BlePacket, BleReceiver};
+use crate::dsp::btclassic::{self, ClassicPacket, ClassicReceiver, Piconet};
 use crate::dsp::wifi::{self, Burst, BurstKind, DsssResult, WifiReceiver};
 use crate::settings::Mode;
 use crossbeam_channel::{Receiver, Sender, TrySendError, bounded};
@@ -21,6 +22,31 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 pub const RATE: u32 = 20_000_000;
+
+/// "Channel" numbers above the BLE ones stand for classic Bluetooth: 100 cycles through the four
+/// ranges 101–104, which together cover its 79 channels, 19 MHz at a time.
+pub const CLASSIC_CYCLE: u8 = 100;
+pub const CLASSIC_RANGES: [u8; 4] = [101, 102, 103, 104];
+
+pub fn is_classic(ch: u8) -> bool {
+    ch >= CLASSIC_CYCLE
+}
+/// The channels of the same kind (BLE advertising or classic ranges) as `ch`.
+pub fn bt_channels(ch: u8) -> &'static [u8] {
+    if is_classic(ch) {
+        &CLASSIC_RANGES
+    } else {
+        &[37, 38, 39]
+    }
+}
+/// Centre frequency of a BLE advertising channel or classic range.
+pub fn bt_freq(ch: u8) -> u64 {
+    match ch {
+        101..=104 => 2_411_000_000 + (ch - 101) as u64 * 20_000_000,
+        CLASSIC_CYCLE => 2_411_000_000,
+        _ => ble::adv_freq(ch),
+    }
+}
 
 /// Settings the UI sends (whole struct on every change).
 #[derive(Clone, Debug, PartialEq)]
@@ -35,7 +61,8 @@ pub struct WirelessParams {
     pub wifi_dwell_ms: u32,
     /// burst detector threshold above the noise floor
     pub threshold_db: f32,
-    /// BLE advertising channel 37/38/39, or 0 to cycle through all three
+    /// BLE advertising channel 37/38/39, or 0 to cycle through all three; for classic Bluetooth
+    /// one of [`CLASSIC_RANGES`], or [`CLASSIC_CYCLE`]
     pub ble_channel: u8,
     pub ble_dwell_ms: u32,
 }
@@ -54,14 +81,17 @@ impl WirelessParams {
                     list[0]
                 }
             }
-            _ if self.ble_channel == 0 => [37, 38, 39][step % 3],
+            _ if self.scanning() => {
+                let list = bt_channels(self.ble_channel);
+                list[step % list.len()]
+            }
             _ => self.ble_channel,
         }
     }
     pub fn scanning(&self) -> bool {
         match self.mode {
             Mode::Wifi => self.wifi_scan,
-            _ => self.ble_channel == 0,
+            _ => matches!(self.ble_channel, 0 | CLASSIC_CYCLE),
         }
     }
     pub fn dwell(&self) -> Duration {
@@ -74,6 +104,7 @@ impl WirelessParams {
     pub fn tune_freq(&self, ch: u8) -> u64 {
         match self.mode {
             Mode::Wifi => wifi::channel_freq(ch),
+            _ if is_classic(ch) => bt_freq(ch),
             _ => ble::adv_freq(ch) - ble::TUNE_OFFSET,
         }
     }
@@ -215,6 +246,8 @@ pub struct BleDevice {
     pub random: bool,
     pub name: Option<String>,
     pub company: Option<String>,
+    /// kind of device, where its data tells
+    pub what: Option<&'static str>,
     pub services: Vec<String>,
     /// PDU types seen
     pub kinds: Vec<&'static str>,
@@ -238,9 +271,100 @@ pub struct BlePacketRow {
     pub addr: Option<[u8; 6]>,
     pub peer: Option<[u8; 6]>,
     pub name: Option<String>,
+    /// extended advertising: where the data is sent
+    pub aux: Option<ble::AuxPtr>,
     pub rssi_db: f32,
     pub crc_ok: bool,
+    /// bits corrected
+    pub fixed: u8,
     pub bytes: usize,
+}
+
+/// A classic Bluetooth connection, or attempts to make one.
+#[derive(Clone, Debug)]
+pub struct ClassicNet {
+    /// lower 24 address bits of the master (or, when calling, of the device called)
+    pub lap: u32,
+    /// address bits 24–31, once known
+    pub uap: Option<u8>,
+    pub state: &'static str,
+    pub packets: u64,
+    pub rssi_db: f32,
+    pub last_s: f64,
+    /// how many of the 79 channels it was heard on
+    pub channels: u32,
+    /// longest packet, µs: about 70 for calls, up to 2900 for busy connections
+    pub longest_us: f32,
+    /// packet types seen, most frequent first
+    pub kinds: Vec<(&'static str, u64)>,
+}
+
+/// Running record behind a [`ClassicNet`].
+struct ClassicTrack {
+    net: Piconet,
+    with_header: u64,
+    rssi_db: f32,
+    last_s: f64,
+    kinds: [u64; 16],
+    /// one bit per MHz from 2400 up
+    channels: u128,
+    longest_us: f32,
+}
+
+impl ClassicTrack {
+    fn new() -> Self {
+        Self {
+            net: Piconet::new(),
+            with_header: 0,
+            rssi_db: 0.0,
+            last_s: 0.0,
+            kinds: [0; 16],
+            channels: 0,
+            longest_us: 0.0,
+        }
+    }
+
+    /// `mhz`: the packet's frequency; `t`: its time, seconds.
+    fn add(&mut self, p: &ClassicPacket, mhz: i32, t: f64) {
+        self.channels |= 1 << (mhz - 2400).clamp(0, 127);
+        self.longest_us = self.longest_us.max(p.dur_us);
+        self.rssi_db = if self.net.packets == 0 {
+            p.rssi_db
+        } else {
+            self.rssi_db * 0.9 + p.rssi_db * 0.1
+        };
+        self.last_s = t;
+        self.with_header += p.header.is_some() as u64;
+        if let Some(k) = self.net.add(p) {
+            self.kinds[k as usize & 15] += 1;
+        }
+    }
+
+    fn snapshot(&self, lap: u32) -> ClassicNet {
+        let mut kinds: Vec<_> = self
+            .kinds
+            .iter()
+            .enumerate()
+            .filter(|k| *k.1 > 0)
+            .map(|(k, &n)| (btclassic::type_name(k as u8), n))
+            .collect();
+        kinds.sort_by_key(|k| std::cmp::Reverse(k.1));
+        ClassicNet {
+            lap,
+            uap: self.net.uap(),
+            state: match lap {
+                btclassic::LAP_INQUIRY | btclassic::LAP_INQUIRY_LIMITED => "Looking for devices",
+                _ if self.with_header * 5 < self.net.packets => "Calling this device",
+                _ => "Connection",
+            },
+            packets: self.net.packets,
+            rssi_db: self.rssi_db,
+            last_s: self.last_s,
+            channels: self.channels.count_ones(),
+            longest_us: self.longest_us,
+            kinds,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -250,9 +374,15 @@ pub struct BleStatus {
     pub cycling: bool,
     pub rate_ok: bool,
     pub now: f64,
+    /// classic Bluetooth, heard at least twice
+    pub classic: Vec<ClassicNet>,
+    /// time listened for classic Bluetooth, s
+    pub classic_s: f64,
     pub devices: Vec<BleDevice>,
     /// newest first
     pub packets: Vec<BlePacketRow>,
+    /// noise floor in a packet's bandwidth on the current channel, dBFS
+    pub noise_db: f32,
     /// per advertising channel 37/38/39: (good packets, CRC errors, seconds listened)
     pub per_channel: [(u64, u64, f64); 3],
     /// (time, channel, rssi) of good packets, last 10 s
@@ -343,6 +473,7 @@ struct Decoder {
     channel: u8,
     wifi_rx: Option<WifiReceiver>,
     ble_rx: Option<BleReceiver>,
+    classic_rx: Option<ClassicReceiver>,
     bursts: Vec<Burst>,
     packets: Vec<BlePacket>,
     // Wi-Fi tables
@@ -364,6 +495,10 @@ struct Decoder {
     ble_rows: VecDeque<BlePacketRow>,
     ble_per_ch: [(u64, u64, f64); 3],
     ble_timeline: VecDeque<(f64, u8, f32)>,
+    classic: HashMap<u32, ClassicTrack>,
+    classic_s: f64,
+    /// signal time at which `classic_rx` started
+    classic_t0: f64,
     // publishing
     serial: u64,
     published: Instant,
@@ -387,6 +522,7 @@ impl Decoder {
             channel: 0,
             wifi_rx: None,
             ble_rx: None,
+            classic_rx: None,
             bursts: Vec::new(),
             packets: Vec::new(),
             networks: HashMap::new(),
@@ -406,6 +542,9 @@ impl Decoder {
             ble_rows: VecDeque::new(),
             ble_per_ch: [(0, 0, 0.0); 3],
             ble_timeline: VecDeque::new(),
+            classic: HashMap::new(),
+            classic_s: 0.0,
+            classic_t0: 0.0,
             serial: 0,
             published: Instant::now(),
             busy_acc: 0.0,
@@ -442,6 +581,7 @@ impl Decoder {
                     if p.mode != self.params.mode || p.threshold_db != self.params.threshold_db {
                         self.wifi_rx = None;
                         self.ble_rx = None;
+                        self.classic_rx = None;
                     }
                     if p.mode != self.params.mode {
                         *self.dropped.lock() = 0;
@@ -474,6 +614,8 @@ impl Decoder {
         self.ble_rows.clear();
         self.ble_per_ch = [(0, 0, 0.0); 3];
         self.ble_timeline.clear();
+        self.classic.clear();
+        self.classic_s = 0.0;
         *self.dropped.lock() = 0;
     }
 
@@ -485,6 +627,7 @@ impl Decoder {
             self.skip = true;
             self.wifi_rx = None;
             self.ble_rx = None;
+            self.classic_rx = None;
         }
         if rate != RATE {
             self.clock += dt;
@@ -779,7 +922,37 @@ impl Decoder {
 
     // ---------------------------------------------------------------- BLE
 
+    fn classic_block(&mut self, x: &[C32]) {
+        self.classic_s += x.len() as f64 / RATE as f64;
+        let mut found: Vec<ClassicPacket> = Vec::new();
+        self.classic_rx
+            .get_or_insert_with(ClassicReceiver::new)
+            .process(x, &mut found);
+        for mut p in found {
+            // on this thread's clock, so that a piconet can be followed from range to range
+            p.t_us += self.classic_t0 * 1e6;
+            let t = p.t_us / 1e6;
+            let mhz = (self.center / 1_000_000) as i32 + ClassicReceiver::offset_mhz(p.channel);
+            self.classic
+                .entry(p.lap)
+                .or_insert_with(ClassicTrack::new)
+                .add(&p, mhz, t);
+        }
+        // chance finds: one packet, never again
+        let now = self.clock;
+        self.classic
+            .retain(|_, c| c.net.packets > 1 || now - c.last_s < 60.0);
+    }
+
     fn ble_block(&mut self, x: &[C32], center: u64) {
+        if let Some(ch) = CLASSIC_RANGES.into_iter().find(|&c| bt_freq(c) == center) {
+            self.channel = ch;
+            if self.classic_rx.is_none() {
+                self.classic_t0 = self.clock;
+            }
+            self.classic_block(x);
+            return;
+        }
         let ch = [37u8, 38, 39]
             .into_iter()
             .find(|&c| ble::adv_freq(c) - ble::TUNE_OFFSET == center)
@@ -812,8 +985,10 @@ impl Decoder {
                 addr: None,
                 peer: None,
                 name: None,
+                aux: None,
                 rssi_db: p.rssi_db,
                 crc_ok: false,
+                fixed: 0,
                 bytes: p.payload.len(),
             });
             self.ble_rows.truncate(300);
@@ -829,8 +1004,10 @@ impl Decoder {
             addr: a.adv_addr,
             peer: a.peer_addr,
             name: a.name.clone(),
+            aux: a.aux,
             rssi_db: p.rssi_db,
             crc_ok: true,
+            fixed: p.fixed,
             bytes: p.payload.len(),
         });
         self.ble_rows.truncate(300);
@@ -866,6 +1043,9 @@ impl Decoder {
                     .map(|s| s.to_string())
                     .unwrap_or(format!("0x{c:04X}")),
             );
+        }
+        if a.what.is_some() {
+            d.what = a.what;
         }
         for u in a.uuids16 {
             let s = ble::service_name(u)
@@ -961,14 +1141,24 @@ impl Decoder {
             Mode::Bt => {
                 let mut devices: Vec<_> = self.devices.values().cloned().collect();
                 devices.sort_by(|a, b| b.rssi_db.total_cmp(&a.rssi_db));
+                let mut classic: Vec<_> = self
+                    .classic
+                    .iter()
+                    .filter(|c| c.1.net.packets > 1)
+                    .map(|(&lap, c)| c.snapshot(lap))
+                    .collect();
+                classic.sort_by_key(|c| std::cmp::Reverse(c.packets));
                 let st = BleStatus {
                     serial: self.serial,
                     channel: self.channel,
-                    cycling: self.params.ble_channel == 0,
+                    cycling: self.params.scanning(),
+                    classic,
+                    classic_s: self.classic_s,
                     rate_ok,
                     now: self.clock,
                     devices,
                     packets: self.ble_rows.iter().take(200).cloned().collect(),
+                    noise_db: self.ble_rx.as_ref().map(|r| r.noise_db()).unwrap_or(-100.0),
                     per_channel: self.ble_per_ch,
                     timeline: self.ble_timeline.iter().copied().collect(),
                     dropped_blocks: dropped,
@@ -1096,6 +1286,39 @@ mod tests {
     }
 
     #[test]
+    fn classic_channels() {
+        let mut p = params(Mode::Bt);
+        p.ble_channel = CLASSIC_CYCLE;
+        assert!(p.scanning());
+        assert_eq!((p.channel_at(0), p.channel_at(5)), (101, 102));
+        assert_eq!(p.tune_freq(104), 2_471_000_000);
+        p.ble_channel = 0;
+        assert_eq!((p.channel_at(1), p.tune_freq(38)), (38, 2_421_000_000));
+        p.ble_channel = 103;
+        assert!(!p.scanning());
+        assert_eq!(p.channel_at(7), 103);
+    }
+
+    #[test]
+    fn classic_table() {
+        use crate::dsp::btclassic::tests::piconet_signal;
+        let status: Shared = Arc::new(Mutex::new(Default::default()));
+        let mut d = Decoder::new(status.clone(), params(Mode::Bt), Arc::new(Mutex::new(0)));
+        let f = bt_freq(102);
+        d.block(&vec![C32::new(0.0, 0.0); 131_072], f, RATE); // skipped after the retune
+        for b in piconet_signal(0x3A5C71, 0x5E, 23, 40, 8.0).chunks(131_072) {
+            d.block(b, f, RATE);
+        }
+        d.publish();
+        let b = status.lock().ble.clone().unwrap();
+        assert_eq!(b.classic.len(), 1);
+        let c = &b.classic[0];
+        assert_eq!((c.lap, c.state), (0x3A5C71, "Connection"));
+        assert!(c.uap == Some(0x5E) && c.channels > 5 && c.kinds.len() == 2);
+        assert_eq!(b.channel, 102);
+    }
+
+    #[test]
     fn ble_tables_from_adverts() {
         use crate::dsp::ble::tests::{adv_pdu, ble_signal};
         let status: Shared = Arc::new(Mutex::new(crate::engine::Status::default()));
@@ -1124,7 +1347,7 @@ mod tests {
         assert_eq!(b.devices.len(), 1);
         let dev = &b.devices[0];
         assert_eq!(dev.name.as_deref(), Some("ESP32"));
-        assert_eq!(dev.company.as_deref(), Some("Espressif"));
+        assert_eq!(dev.company.as_deref(), Some("Espressif Systems (Shanghai)"));
         assert!(dev.random);
         assert!(dev.count >= 3);
         assert!(
@@ -1280,35 +1503,49 @@ mod recorded {
             );
         }
     }
+    /// RFA_BLE=file.cs8 [RFA_CH=38] cargo test --release ble_recording -- --ignored --nocapture
+    /// Counts what a recording holds; no names or addresses.
     #[test]
     #[ignore]
     fn ble_recording() {
         let Some(x) = load("RFA_BLE") else { return };
-        let mut rx = BleReceiver::new(37);
+        let ch = std::env::var("RFA_CH")
+            .ok()
+            .and_then(|c| c.parse().ok())
+            .unwrap_or(37);
+        let mut rx = BleReceiver::new(ch);
         let mut out = Vec::new();
         for b in x.chunks(131_072) {
             rx.process(b, &mut out);
         }
-        let good = out.iter().filter(|p| p.crc_ok).count();
+        let good: Vec<_> = out.iter().filter(|p| p.crc_ok).collect();
+        let mut devices = std::collections::HashMap::<_, u32>::new();
+        let mut kinds = std::collections::BTreeMap::<_, u32>::new();
+        for p in &good {
+            *kinds.entry(ble::pdu_name(p.pdu_type())).or_default() += 1;
+            if let (Some(a), 0 | 1 | 2 | 4 | 6) = (ble::parse_adv(p).adv_addr, p.pdu_type()) {
+                *devices.entry(a).or_default() += 1;
+            }
+        }
         eprintln!(
-            "packets {} good {} bad {}",
-            out.len(),
-            good,
-            out.len() - good
+            "{:.1} s, noise {:.1} dBFS: {} good ({} corrected), {} bad, {} devices ({} heard once)",
+            x.len() as f64 / RATE as f64,
+            rx.noise_db(),
+            good.len(),
+            good.iter().filter(|p| p.fixed > 0).count(),
+            out.len() - good.len(),
+            devices.len(),
+            devices.values().filter(|&&n| n == 1).count(),
         );
-        for p in out.iter().take(60) {
-            let a = ble::parse_adv(p);
-            eprintln!(
-                "t {:8.4} ok {} {:16} len {:2} rssi {:6.1} cfo {:7.0} {:?} {:?}",
-                p.t as f64 / 20e6,
-                p.crc_ok,
-                ble::pdu_name(p.pdu_type()),
-                p.payload.len(),
-                p.rssi_db,
-                p.cfo_hz,
-                a.adv_addr.map(|a| ble::fmt_addr(&a)),
-                a.name
-            );
+        eprintln!("{kinds:?}");
+        // packets by signal over noise, 3 dB steps
+        let mut snr = std::collections::BTreeMap::<i32, [u32; 2]>::new();
+        for p in &out {
+            let step = ((p.rssi_db - rx.noise_db()) / 3.0).floor() as i32 * 3;
+            snr.entry(step).or_default()[p.crc_ok as usize] += 1;
+        }
+        for (s, [bad, good]) in snr {
+            eprintln!("  {s:3} dB: {good:5} good {bad:5} bad");
         }
     }
 }

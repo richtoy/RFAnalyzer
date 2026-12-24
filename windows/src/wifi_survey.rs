@@ -116,8 +116,8 @@ pub fn run(args: &[String]) -> bool {
     true
 }
 
-/// The HackRF, streaming at 20 MS/s.
-struct Radio {
+/// The HackRF, streaming at 20 MS/s. Shared with the Bluetooth survey.
+pub(crate) struct Radio {
     cfg: SourceConfig,
     src: Box<dyn Source>,
     rx: Receiver<IqBlock>,
@@ -132,27 +132,60 @@ struct Visit {
 
 impl Radio {
     fn open(o: &Opts) -> Result<Self, String> {
+        let radio = Self::open_at(wifi::channel_freq(o.channels[0]), o.amp, o.lna, o.vga)?;
+        println!("threshold {} dB", o.threshold_db);
+        Ok(radio)
+    }
+
+    /// Starts the HackRF at a frequency with the given gains.
+    pub(crate) fn open_at(freq: u64, amp: bool, lna: u32, vga: u32) -> Result<Self, String> {
         let cfg = SourceConfig {
             kind: SourceKind::HackRf,
             sample_rate: RATE,
-            frequency: wifi::channel_freq(o.channels[0]),
-            hackrf_amp: o.amp,
-            hackrf_lna: o.lna,
-            hackrf_vga: o.vga,
+            frequency: freq,
+            hackrf_amp: amp,
+            hackrf_lna: lna,
+            hackrf_vga: vga,
             ..SourceConfig::default()
         };
         let mut src = source::open(&cfg)?;
         let (tx, rx) = crossbeam_channel::bounded(64);
         src.start(tx)?;
-        println!(
-            "{} | 20 MS/s | threshold {} dB",
-            src.description(),
-            o.threshold_db
-        );
+        println!("{} | 20 MS/s", src.description());
         Ok(Self { cfg, src, rx })
     }
 
-    fn next(&self) -> Result<IqBlock, String> {
+    /// Retunes and throws the samples away that arrive while the hardware settles.
+    pub(crate) fn tune(&mut self, freq: u64, amp: bool) -> Result<(), String> {
+        self.cfg.frequency = freq;
+        self.cfg.hackrf_amp = amp;
+        self.src.apply(&self.cfg)?;
+        let t0 = Instant::now();
+        while t0.elapsed() < SETTLE {
+            self.next()?;
+        }
+        Ok(())
+    }
+
+    /// Saves the coming samples (signed 8-bit IQ, 40 MB per second). Returns the share of
+    /// values that were clipped, in percent.
+    pub(crate) fn save(&mut self, path: &str, dwell: Duration) -> Result<f64, String> {
+        let err = |e: std::io::Error| format!("{path}: {e}");
+        let mut f =
+            std::io::BufWriter::with_capacity(1 << 22, std::fs::File::create(path).map_err(err)?);
+        let want = (dwell.as_secs_f64() * RATE as f64) as usize;
+        let (mut n, mut clipped) = (0usize, 0usize);
+        while n < want {
+            let b = self.next()?;
+            f.write_all(&b.raw).map_err(err)?;
+            n += b.samples.len();
+            clipped += b.raw.iter().filter(|&&v| v == 0x7F || v == 0x80).count();
+        }
+        f.flush().map_err(err)?;
+        Ok(50.0 * clipped as f64 / n as f64)
+    }
+
+    pub(crate) fn next(&self) -> Result<IqBlock, String> {
         self.rx
             .recv_timeout(Duration::from_secs(2))
             .map_err(|_| "no samples from the HackRF".to_string())
@@ -161,13 +194,7 @@ impl Radio {
     /// Listens to one channel for the dwell time. Each visit gets a new decoder, so its tables
     /// hold this channel (and these gains) only.
     fn visit(&mut self, ch: u8, amp: bool, o: &Opts) -> Result<Visit, String> {
-        self.cfg.frequency = wifi::channel_freq(ch);
-        self.cfg.hackrf_amp = amp;
-        self.src.apply(&self.cfg)?;
-        let t0 = Instant::now();
-        while t0.elapsed() < SETTLE {
-            self.next()?;
-        }
+        self.tune(wifi::channel_freq(ch), amp)?;
 
         let shared: Shared = Arc::new(Mutex::new(Default::default()));
         let worker = Worker::spawn(
@@ -256,7 +283,7 @@ fn signal_db(power_db: f32, noise_db: f32) -> f32 {
 }
 
 /// Network names come from strangers' transmitters: no control characters in the console.
-fn show_name(s: &str) -> String {
+pub(crate) fn show_name(s: &str) -> String {
     if s.is_empty() {
         return "(hidden)".into();
     }
@@ -374,28 +401,14 @@ fn survey(o: &Opts) -> Result<(), String> {
 
 /// Saves the dwell time's samples of the first channel (signed 8-bit IQ, 40 MB per second).
 fn record(o: &Opts, path: &str) -> Result<(), String> {
-    let err = |e: std::io::Error| format!("{path}: {e}");
-    let mut f =
-        std::io::BufWriter::with_capacity(1 << 22, std::fs::File::create(path).map_err(err)?);
-    let radio = Radio::open(o)?;
-    let t0 = Instant::now();
-    while t0.elapsed() < SETTLE {
-        radio.next()?;
-    }
-    let want = (o.dwell.as_secs_f64() * RATE as f64) as usize;
-    let (mut n, mut clipped) = (0usize, 0usize);
-    while n < want {
-        let b = radio.next()?;
-        f.write_all(&b.raw).map_err(err)?;
-        n += b.samples.len();
-        clipped += b.raw.iter().filter(|&&v| v == 0x7F || v == 0x80).count();
-    }
-    f.flush().map_err(err)?;
+    let freq = wifi::channel_freq(o.channels[0]);
+    let mut radio = Radio::open_at(freq, o.amp, o.lna, o.vga)?;
+    radio.tune(freq, o.amp)?;
+    let clipped = radio.save(path, o.dwell)?;
     println!(
-        "channel {}: {:.1} s saved to {path}, {:.2} % of values clipped",
+        "channel {}: {:.1} s saved to {path}, {clipped:.2} % of values clipped",
         o.channels[0],
-        n as f64 / RATE as f64,
-        50.0 * clipped as f64 / n as f64
+        o.dwell.as_secs_f64()
     );
     Ok(())
 }
