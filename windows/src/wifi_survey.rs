@@ -17,9 +17,9 @@
 //! of other people's networks: keep it private.
 
 use crate::dsp::wifi;
-use crate::settings::{Mode, SourceConfig, SourceKind};
+use crate::settings::{SourceConfig, SourceKind};
 use crate::source::{self, IqBlock, Source};
-use crate::wireless::{ChanStat, RATE, Shared, WifiNetwork, WifiStatus, WirelessParams, Worker};
+use crate::wireless::{ChanStat, Mode, RATE, Shared, WifiNetwork, WifiStatus, WirelessParams, Worker};
 use crossbeam_channel::Receiver;
 use parking_lot::Mutex;
 use std::collections::BTreeMap;

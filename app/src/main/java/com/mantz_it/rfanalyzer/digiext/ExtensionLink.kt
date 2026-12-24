@@ -1,6 +1,7 @@
 package com.mantz_it.rfanalyzer.digiext
 
 import android.content.Context
+import com.mantz_it.nativewireless.NativeWireless
 import com.mantz_it.rfanalyzer.BuildConfig
 import com.mantz_it.rfanalyzer.ui.tabs.DemodulationMode
 import com.mantz_it.rfanalyzer_ipc.DigitalDemodulationConfiguration
@@ -41,7 +42,7 @@ interface ExtensionLink {
 
 /**
  * The local (in-process) decoders of this fork. In the FOSS build they replace the closed
- * extension: FM stereo + RDS (WFM with "Stereo & RDS") and DAB/DAB+.
+ * extension: FM stereo + RDS (WFM with "Stereo & RDS"), DAB/DAB+, WiFi and Bluetooth.
  */
 object LocalDecoders {
     val enabled: Boolean = BuildConfig.IS_FOSS
@@ -49,6 +50,7 @@ object LocalDecoders {
     /** Digital demodulation modes the local decoders handle (WFM stereo/RDS is not a digital mode). */
     fun decodes(mode: DemodulationMode): Boolean = when (mode.name) {
         "DAB" -> true
+        "WIFI", "BT" -> NativeWireless.isAvailable
         else -> false
     }
 }

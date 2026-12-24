@@ -47,6 +47,14 @@ impl Mode {
         Mode::Bt,
         Mode::Catv,
     ];
+    /// What the Wi-Fi / Bluetooth decoder receives in this mode, if anything.
+    pub fn wireless(self) -> Option<crate::wireless::Mode> {
+        match self {
+            Mode::Wifi => Some(crate::wireless::Mode::Wifi),
+            Mode::Bt => Some(crate::wireless::Mode::Bt),
+            _ => None,
+        }
+    }
     pub fn name(self) -> &'static str {
         match self {
             Mode::Off => "OFF",

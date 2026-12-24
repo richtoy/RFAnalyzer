@@ -4,17 +4,16 @@
 //! IQ from the source → `resampler::Channelizer` (shift + decimate to the mode's rate) →
 //! `demod::Demod` (audio at 48 kHz). In WFM, `mpx::MpxDemodulator` also exposes the MPX
 //! signal, which `crate::rds` decodes. `spectrum::SpectrumProcessor` works on the raw IQ.
-pub mod ble;
-pub mod btclassic;
 pub mod demod;
 pub mod filters;
 pub mod lab;
 pub mod mpx;
-pub mod ofdm;
 pub mod resampler;
 pub mod sincos;
 pub mod spectrum;
-pub mod wifi;
+
+/// The Wi-Fi and Bluetooth decoders, shared with the Android app.
+pub use rfa_wireless::{ble, wifi};
 
 /// One complex IQ sample (re = I, im = Q), 32-bit floats, full scale ±1.
 pub type C32 = rustfft::num_complex::Complex32;

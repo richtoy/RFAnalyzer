@@ -1509,7 +1509,7 @@ pub mod tests {
             .iter()
             .filter_map(|b| match (&b.dsss, &b.ofdm) {
                 (DsssResult::Frame(f), _) if f.fcs_ok => parse_mac(&f.psdu)?.ssid,
-                (_, Some(crate::dsp::ofdm::OfdmResult::Frame(f))) if f.fcs_ok => {
+                (_, Some(crate::ofdm::OfdmResult::Frame(f))) if f.fcs_ok => {
                     parse_mac(&f.psdu)?.ssid
                 }
                 _ => None,
@@ -1539,7 +1539,7 @@ pub mod tests {
 
     #[test]
     fn packets_that_run_together_are_both_read() {
-        use crate::dsp::ofdm::tests::{channel, ofdm_packet};
+        use crate::ofdm::tests::{channel, ofdm_packet};
         // a weak OFDM packet with a stronger one starting before it ends: one burst
         let a = ofdm_packet(&beacon_psdu("first", [2, 0, 0, 0, 0, 1], 6), 6);
         let b = ofdm_packet(&beacon_psdu("second", [2, 0, 0, 0, 0, 2], 6), 6);
@@ -1559,7 +1559,7 @@ pub mod tests {
 
     #[test]
     fn ofdm_packet_is_recognised() {
-        use crate::dsp::ofdm::tests::{channel, ofdm_packet};
+        use crate::ofdm::tests::{channel, ofdm_packet};
         let psdu = beacon_psdu("ofdm", [2, 0, 0, 0, 0, 9], 36);
         let b = run(&channel(&ofdm_packet(&psdu, 6), 30_000.0, 20.0, 4));
         assert_eq!(b.len(), 1);
@@ -1661,7 +1661,7 @@ mod micro {
     #[test]
     #[ignore]
     fn burst_anatomy() {
-        use crate::dsp::ofdm::OfdmResult;
+        use crate::ofdm::OfdmResult;
         let Ok(p) = std::env::var("RFA_WIFI") else {
             return;
         };
@@ -1751,7 +1751,7 @@ mod micro {
     #[test]
     #[ignore]
     fn dsss_search() {
-        use crate::dsp::ofdm::OfdmResult;
+        use crate::ofdm::OfdmResult;
         use std::collections::BTreeMap;
         let Ok(p) = std::env::var("RFA_WIFI") else {
             return;

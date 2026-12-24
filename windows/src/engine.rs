@@ -167,9 +167,9 @@ pub struct Status {
     pub mpx_spectrum: Vec<f32>,
     /// LAB mode analysis, refreshed about 10 times a second while LAB is on.
     pub lab: Option<LabStatus>,
-    /// WIFI / BT mode tables, refreshed 4 times a second by the wireless thread.
-    pub wifi: Option<crate::wireless::WifiStatus>,
-    pub ble: Option<crate::wireless::BleStatus>,
+    /// WIFI / BT mode tables, refreshed 4 times a second by the wireless thread. Each decoder
+    /// thread gets a new one, so one that is ending can't write into the next mode's tables.
+    pub wireless: crate::wireless::Shared,
     /// SA mode: what the analyser is doing, and the latest zero-span trace
     pub sa_info: Option<crate::sa::SaInfo>,
     pub sa_time: Option<crate::sa::TimeTrace>,
@@ -734,14 +734,12 @@ impl Worker {
         self.audio_buf.clear();
         if !matches!(p.mode, Mode::Wifi | Mode::Bt) && self.wireless.is_some() {
             self.wireless = None;
-            let mut st = self.status.lock();
-            st.wifi = None;
-            st.ble = None;
+            self.status.lock().wireless = Default::default();
         }
         match p.mode {
             Mode::Off | Mode::Catv => {}
             Mode::Wifi | Mode::Bt => {
-                if let Some(wp) = self.wl_params.clone().filter(|w| w.mode == p.mode) {
+                if let Some(wp) = self.wl_params.clone().filter(|w| Some(w.mode) == p.mode.wireless()) {
                     // channel scan: the engine owns the source, so it retunes
                     if wp.scanning() && self.wl_since.elapsed() >= wp.dwell() {
                         self.wl_step += 1;
@@ -763,10 +761,12 @@ impl Worker {
                         }
                         self.cfg = cfg;
                     }
-                    let status = self.status.clone();
-                    let w = self
-                        .wireless
-                        .get_or_insert_with(|| crate::wireless::Worker::spawn(status, wp.clone()));
+                    let status = &self.status;
+                    let w = self.wireless.get_or_insert_with(|| {
+                        let tables = crate::wireless::Shared::default();
+                        status.lock().wireless = tables.clone();
+                        crate::wireless::Worker::spawn(tables, wp.clone())
+                    });
                     w.block(std::mem::take(&mut blk.samples), center as u64, blk.rate);
                 }
             }

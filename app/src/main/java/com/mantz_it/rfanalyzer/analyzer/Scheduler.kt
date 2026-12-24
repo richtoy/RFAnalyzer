@@ -1,6 +1,7 @@
 package com.mantz_it.rfanalyzer.analyzer
 
 import android.util.Log
+import com.mantz_it.rfanalyzer.addon.wireless.LocalWireless
 import com.mantz_it.rfanalyzer.util.RateLimitedLog
 import com.mantz_it.rfanalyzer.database.GlobalPerformanceData
 import com.mantz_it.rfanalyzer.source.IQSourceInterface
@@ -315,6 +316,9 @@ class Scheduler(
 
             ///// FFT //////////////////////////////////////////////////////////////////////////////
             source.fillPacketIntoInterleavedBuffer(packet, interleavedFftBuffer)
+            // Personal fork: the WiFi and Bluetooth modes decode the whole band, not a demodulated channel.
+            if (LocalWireless.receiving)
+                LocalWireless.onSamples(interleavedFftBuffer, validByteCount / source.bytesPerSample * 2, source.frequency, source.sampleRate)
             putNewFftSamples(interleavedFftBuffer, validByteCount / source.bytesPerSample * 2)
 
             // Return the packet back to the source buffer pool:

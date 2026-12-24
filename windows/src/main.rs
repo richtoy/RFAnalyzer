@@ -9,7 +9,7 @@
 //! * `dsp` – filters, resampling, demodulators, FFT. `rds` – RDS decoder.
 //! * `dab` – Rust side of the native DAB+ decoder. `fmscan` – FM band scan and presets.
 //! * `catv` – CATV mode: cable sweep, DVB-C/DOCSIS QAM receiver, FEC and TS tables.
-//! * `wireless` – WIFI and BT modes. `wifi_survey` – headless Wi-Fi survey (--wifi-survey).
+//! * `wireless` – WIFI and BT modes (crate `nativewireless/rust`). `wifi_survey` – headless Wi-Fi survey (--wifi-survey).
 //!   `bt_survey` – the same for Bluetooth (--bt-survey).
 //! * `source` – RTL-SDR, HackRF, rtl_tcp and IQ file inputs. `audio` – sound output.
 //! * `settings` – everything persisted to settings.json. `window` – start size of the main window.
@@ -35,7 +35,9 @@ mod source;
 mod ui;
 mod wifi_survey;
 mod window;
-mod wireless;
+
+// WIFI and BT modes: the decoder thread and its tables, shared with the Android app
+use rfa_wireless::worker as wireless;
 
 // libusb (built from source by libusb1-sys) for the built-in RTL-SDR and HackRF drivers
 #[cfg(feature = "static-sdr")]

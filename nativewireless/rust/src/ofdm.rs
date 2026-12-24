@@ -962,7 +962,7 @@ mod bench {
 #[cfg(test)]
 mod weak {
     use super::*;
-    use crate::dsp::wifi;
+    use crate::wifi;
 
     /// Looks for every OFDM preamble in a recording, whatever its level: correlates all samples
     /// with the known long training symbol (at three frequency offsets), then hands each hit to

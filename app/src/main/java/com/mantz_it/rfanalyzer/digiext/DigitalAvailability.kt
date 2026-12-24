@@ -4,6 +4,7 @@ import android.content.Context
 import android.util.Log
 import androidx.compose.runtime.mutableStateOf
 import com.mantz_it.rfanalyzer.BuildConfig
+import com.mantz_it.rfanalyzer.addon.wireless.LocalWireless.isWireless
 import com.mantz_it.rfanalyzer.database.AppStateRepository
 import com.mantz_it.rfanalyzer.ui.tabs.DemodulationMode
 import com.mantz_it.rfanalyzer_ipc.digiext.DigitalExtensionApps
@@ -133,9 +134,10 @@ data class DigitalStatus(
     val unsupportedMode: DigitalMode? = null,
 )
 
-/** Whether [mode] (with Stereo & RDS for WFM) needs the extension. */
+/** Whether [mode] (with Stereo & RDS for WFM) needs the extension. Personal fork: WiFi and Bluetooth
+ *  get their samples elsewhere (LocalWireless). */
 fun usesDigitalExtension(mode: DemodulationMode, wfmStereoAndRds: Boolean): Boolean =
-    mode.isDigitalExtension || (mode == DemodulationMode.WFM && wfmStereoAndRds)
+    (mode.isDigitalExtension && !mode.isWireless()) || (mode == DemodulationMode.WFM && wfmStereoAndRds)
 
 /** The digital mode [mode] needs (with Stereo & RDS for WFM) if it is not among [supported] - the
  *  installed extension's modes - else null. */

@@ -12,6 +12,7 @@ image = { version = "0.25", default-features = false, features = ["jpeg", "png"]
 libloading = "0.9"
 libusb1-sys = { version = "0.7", features = ["vendored"], optional = true }
 parking_lot = "0.13.0"
+rfa-wireless = { path = "../nativewireless/rust" }
 rfd = "0.18.0"
 rustfft = "6"
 serde = { version = "1.0.229", features = ["derive"] }
