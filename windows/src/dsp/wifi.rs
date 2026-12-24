@@ -688,7 +688,8 @@ pub struct MacInfo {
     pub addr3: Option<[u8; 6]>,
     /// network name; Some("") = hidden network or wildcard probe
     pub ssid: Option<String>,
-    /// channel from the DS Parameter Set element
+    /// channel from the DS Parameter Set element, or else (5 GHz) the primary channel from the
+    /// HT Operation element
     pub channel: Option<u8>,
     /// beacon interval, time units of 1024 µs
     pub interval_tu: Option<u16>,
@@ -782,6 +783,7 @@ pub fn parse_mac_header(b: &[u8]) -> Option<MacInfo> {
         }
         let mut rsn: Option<&'static str> = None;
         let mut wpa = false;
+        let mut ht_primary = None;
         let mut i = ies_at;
         while i + 2 <= b.len() {
             let id = b[i];
@@ -800,11 +802,13 @@ pub fn parse_mac_header(b: &[u8]) -> Option<MacInfo> {
                 }
                 3 if len == 1 => m.channel = Some(v[0]),
                 48 => rsn = Some(rsn_kind(v)),
+                61 if len >= 1 => ht_primary = Some(v[0]),
                 221 if len >= 4 && v[..4] == [0x00, 0x50, 0xF2, 0x01] => wpa = true,
                 _ => {}
             }
             i += 2 + len;
         }
+        m.channel = m.channel.or(ht_primary);
         if fixed {
             m.security = Some(match (rsn, wpa, privacy) {
                 (Some(k), _, _) => k,
@@ -1140,6 +1144,26 @@ pub mod tests {
         let b = run(&x);
         assert_eq!(b.len(), 1);
         assert_eq!(b[0].kind, BurstKind::Ofdm);
+    }
+
+    #[test]
+    fn channel_from_ht_operation() {
+        // a 5 GHz beacon: HT Operation (61) instead of the DS Parameter Set (3)
+        let mut f = beacon_psdu("five", [2, 0, 0, 0, 0, 5], 7);
+        f.truncate(f.len() - 4);
+        let ds = f.windows(3).position(|w| w == [3, 1, 7]).unwrap();
+        let mut ht = vec![61, 22, 120];
+        ht.extend([0; 21]);
+        let mut five = f.clone();
+        five.splice(ds..ds + 3, ht.iter().copied());
+        assert_eq!(parse_mac_header(&five).unwrap().channel, Some(120));
+        // with both, the DS Parameter Set wins, whichever comes first
+        let mut both = f.clone();
+        both.splice(ds..ds, ht);
+        assert_eq!(parse_mac_header(&both).unwrap().channel, Some(7));
+        // neither: unknown
+        f.drain(ds..ds + 3);
+        assert_eq!(parse_mac_header(&f).unwrap().channel, None);
     }
 }
 
