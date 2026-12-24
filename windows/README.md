@@ -149,6 +149,15 @@ quantisation); on 5 GHz switch the RF amplifier on and use an antenna made for 5
 antenna was about 13 dB weaker there, and the 5 GHz antenna about 14 dB weaker at 2.4 GHz. Lower the
 threshold to 5 dB for weak networks.
 
+**Survey from the command line.** `rfanalyzer.exe --wifi-survey --band 5 --amp --lna 32 --vga 20
+--threshold 5 > survey.txt` visits every channel of a band (or `--channels 1,6,11`) for
+`--dwell-ms` (default 2000) with the same decoder and prints, per channel, the noise floor, clipping,
+occupancy, packets by generation and FCS results, then a table of the access points with the share of
+their beacons that was decoded. `--amp-compare` listens with the RF amplifier off and on in turn and
+gives its gain from the beacons of the same access points. Receive only. The output holds other
+people's network names: keep it private. Below a threshold of 5 dB noise is counted as packets; for
+occupancy at 2.4 GHz use 8 dB.
+
 ### BT mode (HackRF)
 ![BT mode on advertising channel 37](docs/rfa-ble.jpg)
 
