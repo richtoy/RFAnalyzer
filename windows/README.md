@@ -134,6 +134,12 @@ estimate → per symbol: 64-point FFT, equaliser, pilot phase tracking, soft dem
 packets are decoded in full up to 800 bytes, longer ones as far as their MAC header; 802.11n/ac/ax
 packets give their length from the L-SIG and their generation from the next symbols.
 
+Where the power detector leads to nothing, a second search looks for the preambles themselves (the
+Barker code's 1 µs comb, the short training field's 0.8 µs period). It finds 802.11b beacons near
+the noise level and packets that run together; only frames with a good FCS are kept. On six 2.4 GHz
+recordings this raised the number of good frames by two thirds, for about a quarter to a third of one
+CPU core.
+
 ![WIFI mode on 5 GHz channel 100](docs/rfa-wifi-5ghz.jpg)
 
 Tested live (network names and addresses blurred above):
@@ -148,8 +154,8 @@ Tested live (network names and addresses blurred above):
 Tips: keep the VGA gain around 30 dB (at very low gain the signal sinks into the HackRF's 8-bit
 quantisation); on 5 GHz switch the RF amplifier on and use an antenna made for 5 GHz. A 2.4 GHz
 antenna was about 13 dB weaker there, and the 5 GHz antenna about 14 dB weaker at 2.4 GHz. On 5 GHz
-lower the threshold to 5 dB for weak networks; on a busy 2.4 GHz channel keep it at 8 dB, because
-lower settings run packets together and fewer decode.
+lower the threshold to 5 dB for weak networks; at 2.4 GHz keep it at 8 dB, weak beacons are found
+anyway. Good gains with the amplifier on: LNA 32 dB, VGA 20 dB in both bands.
 
 **Survey from the command line.** `rfanalyzer.exe --wifi-survey --band 5 --amp --lna 32 --vga 20
 --threshold 5 > survey.txt` visits every channel of a band (or `--channels 1,6,11`) for
