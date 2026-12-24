@@ -118,6 +118,12 @@ class AirspySource : UsbSdrSource<AirspyDevice>(UsbSdrType.AIRSPY, TAG, Signed16
         device.setFrequency(frequency.toInt())
     }
 
+    override fun settingsDescription() = buildString {
+        if (advancedGainEnabled) append("LNA $lnaGain, mixer $mixerGain, VGA $vgaGain")
+        else append("$gainPreset gain ").append(if (gainPreset == AirspyGainPreset.LINEARITY) linearityGain else sensitivityGain)
+        append(", bias-T ").append(if (rfBias) "on" else "off")
+    }
+
     override fun applySettings(device: AirspyDevice) {
         applyGains()
         device.setRfBias(rfBias)
@@ -126,11 +132,9 @@ class AirspySource : UsbSdrSource<AirspyDevice>(UsbSdrType.AIRSPY, TAG, Signed16
     override val name: String
         get() = versionString ?: "Airspy"
 
-    override val maxFrequency: Long
-        get() = MAX_FREQUENCY + frequencyOffset
+    override val deviceMaxFrequency: Long get() = MAX_FREQUENCY
 
-    override val minFrequency: Long
-        get() = MIN_FREQUENCY + frequencyOffset
+    override val deviceMinFrequency: Long get() = MIN_FREQUENCY
 
     override val supportedSampleRates: IntArray
         get() = device?.getSupportedSampleRates()?.takeIf { it.isNotEmpty() }?.sorted()?.toIntArray() ?: intArrayOf(0)

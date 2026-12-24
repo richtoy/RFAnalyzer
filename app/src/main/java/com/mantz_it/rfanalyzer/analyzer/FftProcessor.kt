@@ -1,6 +1,7 @@
 package com.mantz_it.rfanalyzer.analyzer
 
 import android.util.Log
+import com.mantz_it.rfanalyzer.util.RateLimitedLog
 import com.mantz_it.nativedsp.NativeDsp
 import com.mantz_it.rfanalyzer.database.GlobalPerformanceData
 import java.util.concurrent.atomic.AtomicInteger
@@ -61,6 +62,7 @@ class FftProcessor(
     initialFftSize: Int,
     initialSampleRate: Long,
     initialFrequency: Long,
+    initialConverterOffset: Long,
     initialFftFramesPerSecond: Float,
     initialChannelFrequencyRange: Pair<Long, Long>,
     initialFftPaddingRatio: Float,
@@ -98,8 +100,18 @@ class FftProcessor(
     @Volatile
     var sampleRate: Long = initialSampleRate
 
+    /** The source's frequency and the converter offset in it (ConverterOffsetSource), in one value:
+     *  a frame sees both changes of a relabel or neither. */
+    private class Tuning(val frequency: Long, val converterOffset: Long)
+
     @Volatile
-    var frequency: Long = initialFrequency
+    private var tuning = Tuning(initialFrequency, initialConverterOffset)
+
+    /** The waterfall history moves with the device's frequency: not with a changed offset, which
+     *  only relabels the band. */
+    fun tune(frequency: Long, converterOffset: Long) {
+        tuning = Tuning(frequency, converterOffset)
+    }
 
     @Volatile
     var channelFrequencyRange: Pair<Long, Long> = initialChannelFrequencyRange
@@ -171,10 +183,16 @@ class FftProcessor(
         LockSupport.unpark(this) // don't sit out the rest of a frame period (up to 1 s at low fps)
     }
 
+    // per frame or packet: the first, then at most one line per 10 s
+    private val addSamplesErrors = RateLimitedLog(LOGTAG)
+    private val fftErrors = RateLimitedLog(LOGTAG)
+
     fun putNewFftSamples(samples: FloatArray, count: Int) {
         val ret = nativeDsp.addNewSamples(samples, count)
-        if (ret < 0) {
-            Log.e(LOGTAG, "putNewFftSamples: error=${availableSamples.get()}")
+        if (ret == -1) {
+            // not initialized: the processor ended (a stop) while the Scheduler hands on its last packet
+        } else if (ret < 0) {
+            addSamplesErrors.e("putNewFftSamples: native error $ret")
         } else {
             if (ret >= FFT_BUFFER_CAPACITY) GlobalPerformanceData.incrementCounter("fft.ringOverflows")
             availableSamples.set(ret)
@@ -241,6 +259,7 @@ class FftProcessor(
         var magBytes = ByteArray(fftSize)
 
         var lastFrequency: Long? = null
+        var lastDeviceFrequency: Long? = null
         var lastSampleRate: Long? = null
         var lastAppliedAnalysisWindowSize = computeAnalysisWindowSize(fftSize, fftPaddingRatio)
 
@@ -251,7 +270,9 @@ class FftProcessor(
         while (!stopRequested) {
             val currentFftSize = fftSize
             val currentSampleRate = sampleRate
-            val currentFrequency = frequency
+            val currentTuning = tuning
+            val currentFrequency = currentTuning.frequency
+            val currentDeviceFrequency = currentTuning.frequency - currentTuning.converterOffset
             val currentAnalysisWindowSize = computeAnalysisWindowSize(currentFftSize, fftPaddingRatio)
             if (magBytes.size != currentFftSize || currentAnalysisWindowSize != lastAppliedAnalysisWindowSize) {
                 if (magBytes.size != currentFftSize) magBytes = ByteArray(currentFftSize)
@@ -284,7 +305,7 @@ class FftProcessor(
                 LockSupport.parkNanos(missingNs.coerceIn(1_000_000L, 50_000_000L))
                 continue
             } else if (actualConsumedSamples < 0) {
-                Log.e(LOGTAG, "run: nativePerformWindowedFftAndReturnMag returned error code $actualConsumedSamples")
+                fftErrors.e("run: nativePerformWindowedFftAndReturnMag returned error code $actualConsumedSamples")
                 LockSupport.parkNanos(10_000_000L) // don't spin on a persistent error
                 continue
             } else if (actualConsumedSamples != hop) {
@@ -342,8 +363,9 @@ class FftProcessor(
                     frequencyChanged || sampleRateChanged
 
                 val frequencyDiff =
-                    if (lastFrequency != null) lastFrequency - currentFrequency else 0L
+                    if (lastDeviceFrequency != null) lastDeviceFrequency - currentDeviceFrequency else 0L
                 lastFrequency = currentFrequency
+                lastDeviceFrequency = currentDeviceFrequency
                 lastSampleRate = currentSampleRate
 
                 // update waterfallBuffer if fftSize changed
