@@ -87,6 +87,10 @@ class AirspyHfSource : UsbSdrSource<AirspyHFDevice>(UsbSdrType.AIRSPYHF, TAG, Fl
         device.setFrequency(frequency.toInt())
     }
 
+    override fun settingsDescription() =
+        "HF AGC ${if (agcEnabled) "on" else "off"} (threshold ${if (agcThreshold) "high" else "low"}), " +
+            "attenuation step $attenuation, HF LNA ${if (lnaEnabled) "on" else "off"}"
+
     override fun applySettings(device: AirspyHFDevice) {
         device.setHfAgcEnabled(agcEnabled)
         if (agcEnabled) {
@@ -99,17 +103,18 @@ class AirspyHfSource : UsbSdrSource<AirspyHFDevice>(UsbSdrType.AIRSPYHF, TAG, Fl
 
     override fun onStreamStarted(device: AirspyHFDevice) {
         device.setFrequency(tunedFrequency.toInt())
-        Thread.sleep(1000) // the AirspyHF takes about a second to deliver its first samples
     }
+
+    // The HF+ measured delivered its first samples after 50 ms; 2 s leaves room for slower units
+    // or firmware before the Scheduler gives up on a start.
+    override val maxPacketGapMs: Int get() = 2000
 
     override val name: String
         get() = versionString?.let { "AirspyHF ($it)" } ?: "AirspyHF"
 
-    override val maxFrequency: Long
-        get() = MAX_FREQUENCY + frequencyOffset
+    override val deviceMaxFrequency: Long get() = MAX_FREQUENCY
 
-    override val minFrequency: Long
-        get() = MIN_FREQUENCY + frequencyOffset
+    override val deviceMinFrequency: Long get() = MIN_FREQUENCY
 
     override val supportedSampleRates: IntArray
         get() = device?.getSupportedSampleRates()?.takeIf { it.isNotEmpty() }?.sorted()?.toIntArray() ?: intArrayOf(0)

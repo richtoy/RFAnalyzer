@@ -20,6 +20,7 @@ import com.mantz_it.rfanalyzer_ipc.IqSharedMemoryRingReader
 import com.mantz_it.rfanalyzer_ipc.IqSharedMemoryRingWriter
 import com.mantz_it.rfanalyzer_ipc.SamplePacket
 import com.mantz_it.rfanalyzer_ipc.digiext.DemodStatus
+import com.mantz_it.rfanalyzer_ipc.digiext.DigitalMode
 import com.mantz_it.rfanalyzer_ipc.digiext.DigitalPacket
 import com.mantz_it.rfanalyzer_ipc.digiext.Event
 import com.mantz_it.rfanalyzer_ipc.digiext.PipelineHealth
@@ -35,11 +36,11 @@ import kotlinx.coroutines.withTimeoutOrNull
  *
  * Module:      DigitalExtensionConnection.kt
  * Description: The Binder connection to the digital extension's service: checks without binding
- *              whether the installed extension can be used (signature, IPC protocol version), binds
- *              and starts it, passes it the demodulation configuration, exchanges IQ samples with
- *              it through the shared-memory rings and hands its packets, stream elements and
- *              demodulator status to the callbacks. [ExtensionConnectionState] is the connection
- *              health it reports.
+ *              whether the installed extension can be used (signature, IPC protocol version, the
+ *              modes it demodulates), binds and starts it, passes it the demodulation
+ *              configuration, exchanges IQ samples with it through the shared-memory rings and
+ *              hands its packets, stream elements and demodulator status to the callbacks.
+ *              [ExtensionConnectionState] is the connection health it reports.
  *
  * @author Dennis Mantz
  * Copyright (C) 2026 Dennis Mantz
@@ -81,6 +82,15 @@ class DigitalExtensionConnection(
         private const val SERVICE_PACKAGE = "com.mantz_it.rfanalyzer_digital"
         /** The protocol the extension speaks, in its service's manifest entry (see [checkPackage]). */
         private const val PROTOCOL_VERSION_META_DATA = "com.mantz_it.rfanalyzer_digital.IPC_PROTOCOL_VERSION"
+        /** The modes it demodulates, next to it (see [supportedModes]). */
+        private const val SUPPORTED_MODES_META_DATA = "com.mantz_it.rfanalyzer_digital.SUPPORTED_MODES"
+
+        /** The modes of IPC protocol 1: what an extension without [SUPPORTED_MODES_META_DATA]
+         *  (1.0beta1, 1.0beta2) demodulates. Fixed - a mode added to [DigitalMode] later is not in it. */
+        val IPC_V1_MODES: Set<DigitalMode> = setOf(
+            DigitalMode.FT8, DigitalMode.AX25, DigitalMode.RDS, DigitalMode.R09, DigitalMode.RTTY,
+            DigitalMode.PSK31, DigitalMode.ADSB, DigitalMode.POCSAG, DigitalMode.LORA,
+        )
 
         fun isDigitalExtensionPackageInstalled(context: Context): Boolean =
             try {
@@ -121,6 +131,31 @@ class DigitalExtensionConnection(
             }
         }
 
+        /**
+         * The modes the installed extension demodulates, read like [checkPackage] without binding.
+         * The parameters of any other mode would not unparcel there (the binding breaks and
+         * reconnecting gives up), so those modes are offered with a hint to update RFA Digital
+         * instead. Without an extension: every mode - [checkPackage] tells what is missing, and
+         * Google Play installs the newest one.
+         */
+        fun supportedModes(context: Context): Set<DigitalMode> {
+            if (!DigitalFeatures.inBuild || !isDigitalExtensionPackageInstalled(context)) return DigitalMode.entries.toSet()
+            return try {
+                val metaData = context.packageManager.getServiceInfo(ComponentName(SERVICE_PACKAGE, SERVICE_CLASS), PackageManager.GET_META_DATA).metaData
+                parseSupportedModes(metaData?.getString(SUPPORTED_MODES_META_DATA))
+            } catch (_: PackageManager.NameNotFoundException) {
+                DigitalMode.entries.toSet() // no such service: checkPackage asks for an update
+            }
+        }
+
+        /** [value]: the meta-data, comma-separated [DigitalMode] names. Missing (null): the modes
+         *  of IPC protocol 1. Names this app doesn't know (a newer extension's) are left out. */
+        internal fun parseSupportedModes(value: String?): Set<DigitalMode> {
+            if (value == null) return IPC_V1_MODES
+            val byName = DigitalMode.entries.associateBy { it.name }
+            return value.split(',').mapNotNullTo(mutableSetOf()) { byName[it.trim()] }
+        }
+
         /** Installed extension's version name, or null when it isn't installed. Recorded per
          *  capture session so a stored packet can be traced back to the decoder that produced it -
          *  which matters for the modes decoded inside the extension, where the interpretation is
@@ -137,6 +172,12 @@ class DigitalExtensionConnection(
         private set
     private val _connectionState = MutableStateFlow(ExtensionConnectionState.DISCONNECTED)
     override val connectionState: StateFlow<ExtensionConnectionState> = _connectionState.asStateFlow()
+
+    private fun setConnectionState(state: ExtensionConnectionState) {
+        val old = _connectionState.value
+        if (old != state) Log.i(TAG, "connection: $old -> $state")
+        _connectionState.value = state
+    }
     private var control: IDigitalExtensionService? = null
     private var iqSharedMemoryOutputReader: IqSharedMemoryRingReader? = null
     private var iqSharedMemoryInputWriter: IqSharedMemoryRingWriter? = null
@@ -163,7 +204,7 @@ class DigitalExtensionConnection(
                 // silence after a real one is caught by AnalyzerService's watchdog within seconds.
                 Event.Type.STOPPED -> { stoppedSignal?.complete(Unit) }
                 Event.Type.ERROR -> {
-                    Log.d(TAG, "onEvent: ERROR: $event")
+                    Log.w(TAG, "onEvent: ERROR from the extension: $event")
                     // TODO: not wired to connectionState. The extension crashes rather than sending
                     // ERROR, and onServiceDisconnected/onBindingDied catch that.
                 }
@@ -211,7 +252,7 @@ class DigitalExtensionConnection(
         }
         if (!isDigitalExtensionPackageInstalled(context)) {
             Log.w(TAG, "bind: Digital Extension package is not installed.")
-            _connectionState.value = ExtensionConnectionState.NOT_INSTALLED
+            setConnectionState(ExtensionConnectionState.NOT_INSTALLED)
             return false
         }
         // Checked at every bind, not only at the first: the package may have been replaced since
@@ -219,7 +260,7 @@ class DigitalExtensionConnection(
         // with this app's key.
         if (!isSignedLikeThisApp(context)) {
             Log.e(TAG, "bind: the installed extension is signed with another key")
-            _connectionState.value = ExtensionConnectionState.NOT_PERMITTED
+            setConnectionState(ExtensionConnectionState.NOT_PERMITTED)
             return false
         }
         Log.d(TAG, "bind: Binding to Digital Extension Service...")
@@ -232,15 +273,15 @@ class DigitalExtensionConnection(
         val ret = try {
             context.bindService(intent, this, Context.BIND_AUTO_CREATE)
         } catch (e: SecurityException) {
-            Log.e(TAG, "bind: not permitted - the extension is signed with another key: ${e.message}")
-            _connectionState.value = ExtensionConnectionState.NOT_PERMITTED
+            Log.e(TAG, "bind: not permitted - the extension is signed with another key: $e")
+            setConnectionState(ExtensionConnectionState.NOT_PERMITTED)
             return false
         }
         Log.d(TAG, "bind: bindService() = $ret")
         bound = ret
         lastBindMs = System.currentTimeMillis()
         if (!ret) {
-            _connectionState.value = ExtensionConnectionState.DISCONNECTED
+            setConnectionState(ExtensionConnectionState.DISCONNECTED)
         }
         return ret
     }
@@ -254,7 +295,7 @@ class DigitalExtensionConnection(
         context.unbindService(this)
         bound = false
         control = null
-        _connectionState.value = ExtensionConnectionState.DISCONNECTED
+        setConnectionState(ExtensionConnectionState.DISCONNECTED)
     }
 
     /**
@@ -296,17 +337,17 @@ class DigitalExtensionConnection(
         control = null
         if (bound) safeUnbindService()
         bound = false
-        _connectionState.value = ExtensionConnectionState.DISCONNECTED
+        setConnectionState(ExtensionConnectionState.DISCONNECTED)
     }
 
     /** Called by the reconnect loop right before it starts retrying. */
     override fun markReconnecting() {
-        _connectionState.value = ExtensionConnectionState.RECONNECTING
+        setConnectionState(ExtensionConnectionState.RECONNECTING)
     }
 
     /** Called by the reconnect loop once its retry budget is exhausted. */
     override fun markUnavailable() {
-        _connectionState.value = ExtensionConnectionState.UNAVAILABLE
+        setConnectionState(ExtensionConnectionState.UNAVAILABLE)
     }
 
     /**
@@ -315,7 +356,7 @@ class DigitalExtensionConnection(
      * actually bound (unbind() already transitions state correctly in that case).
      */
     override fun markIdle() {
-        if (!bound) _connectionState.value = ExtensionConnectionState.DISCONNECTED
+        if (!bound) setConnectionState(ExtensionConnectionState.DISCONNECTED)
     }
 
     // Best-effort: releases the binding on the framework side, so a later bind() with this
@@ -332,7 +373,7 @@ class DigitalExtensionConnection(
         if (name.packageName != SERVICE_PACKAGE || !isSignedLikeThisApp(context)) {
             Log.e(TAG, "onServiceConnected: $name is not the extension signed with this app's key")
             unbind()
-            _connectionState.value = ExtensionConnectionState.NOT_PERMITTED
+            setConnectionState(ExtensionConnectionState.NOT_PERMITTED)
             return
         }
         try {
@@ -346,11 +387,11 @@ class DigitalExtensionConnection(
                     ExtensionConnectionState.VERSION_MISMATCH_UPDATE_EXTENSION
                 control = null
                 unbind() // don't attempt to use an incompatible connection; no auto-retry, this needs a user update
-                _connectionState.value = mismatchState // unbind() above resets to DISCONNECTED - override with the more specific state
+                setConnectionState(mismatchState) // unbind() above resets to DISCONNECTED - override with the more specific state
                 return
             }
 
-            Log.d(TAG, "onServiceConnected: version=$remoteVersion")
+            Log.i(TAG, "onServiceConnected: RFA Digital ${digitalExtensionVersionName(context)}, IPC protocol $remoteVersion")
             control!!.registerEventCallback(eventCallback)
 
             val shmInput = control!!.initIqSharedMemoryInput()
@@ -367,8 +408,7 @@ class DigitalExtensionConnection(
             val startSuccess = control!!.start()
             if (startSuccess) {
                 lastSignOfLifeMs = System.currentTimeMillis()
-                _connectionState.value = ExtensionConnectionState.CONNECTED
-                Log.d(TAG, "onServiceConnected: Digital Extension started! (start() == true)")
+                setConnectionState(ExtensionConnectionState.CONNECTED)
             } else {
                 Log.w(TAG, "onServiceConnected: start() failed!")
                 control = null
@@ -380,7 +420,7 @@ class DigitalExtensionConnection(
             Log.e(TAG, "onServiceConnected: ${e.javaClass.simpleName} while setting up connection: ${e.message}")
             control = null
             bound = false
-            _connectionState.value = ExtensionConnectionState.DISCONNECTED
+            setConnectionState(ExtensionConnectionState.DISCONNECTED)
             safeUnbindService()
         }
     }
@@ -389,14 +429,14 @@ class DigitalExtensionConnection(
         Log.d(TAG, "onServiceDisconnected")
         control = null
         bound = false
-        _connectionState.value = ExtensionConnectionState.DISCONNECTED
+        setConnectionState(ExtensionConnectionState.DISCONNECTED)
     }
 
     override fun onBindingDied(name: ComponentName?) {
         Log.w(TAG, "onBindingDied")
         control = null
         bound = false
-        _connectionState.value = ExtensionConnectionState.DISCONNECTED
+        setConnectionState(ExtensionConnectionState.DISCONNECTED)
         safeUnbindService()
     }
 
@@ -444,11 +484,12 @@ class DigitalExtensionConnection(
         iqSharedMemoryOutputReader = null
         control = null
         bound = false
-        _connectionState.value = ExtensionConnectionState.DISCONNECTED
+        setConnectionState(ExtensionConnectionState.DISCONNECTED)
         safeUnbindService()
     }
 
     override fun setDigitalDemodulationConfiguration(configuration: DigitalDemodulationConfiguration) {
+        if (configuration != digitalDemodulationConfiguration) Log.i(TAG, "configuration: ${configuration.demodulationParams}, audio ${if (configuration.enableAudioOutput) "on" else "off"}")
         digitalDemodulationConfiguration = configuration
         try {
             control?.setConfiguration(configuration)
@@ -456,7 +497,7 @@ class DigitalExtensionConnection(
             Log.w(TAG, "setDigitalDemodulationConfiguration: ${e.javaClass.simpleName}: ${e.message}")
             control = null
             bound = false
-            _connectionState.value = ExtensionConnectionState.DISCONNECTED
+            setConnectionState(ExtensionConnectionState.DISCONNECTED)
             safeUnbindService()
         }
     }
