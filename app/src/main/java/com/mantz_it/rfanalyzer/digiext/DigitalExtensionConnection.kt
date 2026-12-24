@@ -139,6 +139,8 @@ class DigitalExtensionConnection(
          * Google Play installs the newest one.
          */
         fun supportedModes(context: Context): Set<DigitalMode> {
+            // Personal fork: the local decoders don't depend on which RFA Digital is installed.
+            if (LocalDecoders.enabled) return DigitalMode.entries.toSet()
             if (!DigitalFeatures.inBuild || !isDigitalExtensionPackageInstalled(context)) return DigitalMode.entries.toSet()
             return try {
                 val metaData = context.packageManager.getServiceInfo(ComponentName(SERVICE_PACKAGE, SERVICE_CLASS), PackageManager.GET_META_DATA).metaData

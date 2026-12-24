@@ -169,6 +169,17 @@ class TestDigitalAvailability {
         assertEquals(DigitalAction.UPDATE_APP, DigitalStatus(DigitalAvailability.UPDATE_APP, unsupportedMode = DigitalMode.POCSAG).notice()!!.action)
     }
 
+    /** Richard's fork: DAB is decoded in the app, so no list of extension modes may lock it out. */
+    @Test
+    fun dabIsAlwaysSelectable() {
+        assertTrue(isSelectableMode(DemodulationMode.DAB, DigitalMode.entries.toSet()))
+        assertTrue(isSelectableMode(DemodulationMode.DAB, DigitalExtensionConnection.IPC_V1_MODES))
+        assertTrue(isSelectableMode(DemodulationMode.DAB, emptySet()))
+        // analog modes too; a mode only the extension decodes still asks for its update
+        assertTrue(isSelectableMode(DemodulationMode.WFM, emptySet()))
+        assertFalse(isSelectableMode(DemodulationMode.POCSAG, DigitalMode.entries.toSet() - DigitalMode.POCSAG))
+    }
+
     @Test
     fun wfmNeedsTheExtensionOnlyForStereoAndRds() {
         assertTrue(usesDigitalExtension(DemodulationMode.POCSAG, wfmStereoAndRds = false))

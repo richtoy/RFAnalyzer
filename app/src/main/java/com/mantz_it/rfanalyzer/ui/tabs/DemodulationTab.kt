@@ -6,7 +6,7 @@ import com.mantz_it.rfanalyzer.digiext.rds.RdsPtyTable
 import com.mantz_it.rfanalyzer.digiext.DigitalAction
 import com.mantz_it.rfanalyzer.digiext.DigitalFeatures
 import com.mantz_it.rfanalyzer.digiext.DigitalNotice
-import com.mantz_it.rfanalyzer.digiext.digitalMode
+import com.mantz_it.rfanalyzer.digiext.isSelectableMode
 import com.mantz_it.rfanalyzer_ipc.digiext.DigitalMode
 import androidx.compose.material3.TextButton
 import com.mantz_it.rfanalyzer.ui.composable.DigitalStatusNotice
@@ -955,7 +955,7 @@ private fun ModePickerDialog(
                     ) {
                         items(listedModes) { mode ->
                             val selected = mode == demodulationMode
-                            val supported = !mode.isDigitalExtension || mode.digitalMode(stereoAndRdsEnabled = true) in supportedDigitalModes
+                            val supported = isSelectableMode(mode, supportedDigitalModes)
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
                                 modifier = Modifier

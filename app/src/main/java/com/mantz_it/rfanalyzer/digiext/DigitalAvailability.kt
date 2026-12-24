@@ -142,6 +142,12 @@ fun usesDigitalExtension(mode: DemodulationMode, wfmStereoAndRds: Boolean): Bool
 internal fun unsupportedModeOf(mode: DemodulationMode, wfmStereoAndRds: Boolean, supported: Set<DigitalMode>): DigitalMode? =
     mode.digitalMode(wfmStereoAndRds)?.takeIf { it !in supported }
 
+/** Whether the mode list offers [mode] for selection, given the installed extension's modes
+ *  ([supported]). Personal fork: DAB has no [DigitalMode] - it is decoded in this app and never
+ *  needs a newer RFA Digital. */
+internal fun isSelectableMode(mode: DemodulationMode, supported: Set<DigitalMode>): Boolean =
+    !mode.isDigitalExtension || unsupportedModeOf(mode, wfmStereoAndRds = true, supported) == null
+
 /**
  * Whether the service binds the extension for [mode] (with Stereo & RDS for WFM). Only one that
  * can work: missing, too old or too new, or signed with another key it would just never deliver
