@@ -5,6 +5,7 @@
 //! `demod::Demod` (audio at 48 kHz). In WFM, `mpx::MpxDemodulator` also exposes the MPX
 //! signal, which `crate::rds` decodes. `spectrum::SpectrumProcessor` works on the raw IQ.
 pub mod ble;
+pub mod btclassic;
 pub mod demod;
 pub mod filters;
 pub mod lab;

@@ -1280,35 +1280,49 @@ mod recorded {
             );
         }
     }
+    /// RFA_BLE=file.cs8 [RFA_CH=38] cargo test --release ble_recording -- --ignored --nocapture
+    /// Counts what a recording holds; no names or addresses.
     #[test]
     #[ignore]
     fn ble_recording() {
         let Some(x) = load("RFA_BLE") else { return };
-        let mut rx = BleReceiver::new(37);
+        let ch = std::env::var("RFA_CH")
+            .ok()
+            .and_then(|c| c.parse().ok())
+            .unwrap_or(37);
+        let mut rx = BleReceiver::new(ch);
         let mut out = Vec::new();
         for b in x.chunks(131_072) {
             rx.process(b, &mut out);
         }
-        let good = out.iter().filter(|p| p.crc_ok).count();
+        let good: Vec<_> = out.iter().filter(|p| p.crc_ok).collect();
+        let mut devices = std::collections::HashMap::<_, u32>::new();
+        let mut kinds = std::collections::BTreeMap::<_, u32>::new();
+        for p in &good {
+            *kinds.entry(ble::pdu_name(p.pdu_type())).or_default() += 1;
+            if let (Some(a), 0 | 1 | 2 | 4 | 6) = (ble::parse_adv(p).adv_addr, p.pdu_type()) {
+                *devices.entry(a).or_default() += 1;
+            }
+        }
         eprintln!(
-            "packets {} good {} bad {}",
-            out.len(),
-            good,
-            out.len() - good
+            "{:.1} s, noise {:.1} dBFS: {} good ({} corrected), {} bad, {} devices ({} heard once)",
+            x.len() as f64 / RATE as f64,
+            rx.noise_db(),
+            good.len(),
+            good.iter().filter(|p| p.fixed > 0).count(),
+            out.len() - good.len(),
+            devices.len(),
+            devices.values().filter(|&&n| n == 1).count(),
         );
-        for p in out.iter().take(60) {
-            let a = ble::parse_adv(p);
-            eprintln!(
-                "t {:8.4} ok {} {:16} len {:2} rssi {:6.1} cfo {:7.0} {:?} {:?}",
-                p.t as f64 / 20e6,
-                p.crc_ok,
-                ble::pdu_name(p.pdu_type()),
-                p.payload.len(),
-                p.rssi_db,
-                p.cfo_hz,
-                a.adv_addr.map(|a| ble::fmt_addr(&a)),
-                a.name
-            );
+        eprintln!("{kinds:?}");
+        // packets by signal over noise, 3 dB steps
+        let mut snr = std::collections::BTreeMap::<i32, [u32; 2]>::new();
+        for p in &out {
+            let step = ((p.rssi_db - rx.noise_db()) / 3.0).floor() as i32 * 3;
+            snr.entry(step).or_default()[p.crc_ok as usize] += 1;
+        }
+        for (s, [bad, good]) in snr {
+            eprintln!("  {s:3} dB: {good:5} good {bad:5} bad");
         }
     }
 }
