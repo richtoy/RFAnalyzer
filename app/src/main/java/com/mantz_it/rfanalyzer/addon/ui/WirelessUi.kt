@@ -35,6 +35,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -151,10 +152,13 @@ private fun Entry(title: String, right: String, below: String, rightColor: Color
 private fun EntryList(content: @Composable ColumnScope.() -> Unit) =
     Column(Modifier.fillMaxWidth().border(1.dp, MaterialTheme.colorScheme.outlineVariant, RoundedCornerShape(8.dp)), content = content)
 
+/** [id] tells the items apart (an address), so that an opened entry stays with its item when the order changes. */
 @Composable
-private fun <T> ColumnScope.Entries(items: List<T>, entry: @Composable (T) -> Unit) = items.forEachIndexed { i, item ->
-    if (i > 0) HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-    entry(item)
+private fun <T> ColumnScope.Entries(items: List<T>, id: (T) -> String, entry: @Composable (T) -> Unit) = items.forEachIndexed { i, item ->
+    key(id(item)) {
+        if (i > 0) HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+        entry(item)
+    }
 }
 
 @Composable
@@ -205,7 +209,7 @@ fun WifiControls(modifier: Modifier = Modifier) {
         OccupancyChart(s, set)
         Heading("Networks (${s.networks.size})")
         if (s.networks.isEmpty()) Hint("None yet. Each network announces itself about 10 times a second.")
-        else EntryList { Entries(s.networks.take(12)) { NetworkEntry(it) } }
+        else EntryList { Entries(s.networks.take(12), { it.bssid }) { NetworkEntry(it) } }
         if (s.networks.size > 12) TextButton(onClick = { showDetails = true }) { Text("All ${s.networks.size} networks") }
     }
     if (showDetails) WifiDetails(onDismiss = { showDetails = false })
@@ -230,7 +234,8 @@ private fun WifiChannelPicker(set: WirelessSettings) {
 @Composable
 private fun WifiStatus(s: WifiTables, set: WirelessSettings) {
     val channel = if (s.channel > 0) s.channel else set.wifiChannel
-    Text("${if (set.wifiScan) "Scanning · channel" else "Channel"} $channel · ${WirelessChannels.wifiFrequency(channel) / 1_000_000} MHz",
+    val scanning = set.wifiScan && LocalWireless.radio?.isFile() != true // a file stays on its channel
+    Text("${if (scanning) "Scanning · channel" else "Channel"} $channel · ${WirelessChannels.wifiFrequency(channel) / 1_000_000} MHz",
         style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(top = 6.dp))
     Hint("${s.ok} packets read, ${s.bad} failed · ${s.burstsPerS.toInt()} bursts/s")
     Warnings(s.rateOk, s.dropped, s.load)
@@ -261,7 +266,7 @@ private fun WifiDetails(onDismiss: () -> Unit) {
         when (page) {
             0 -> if (s.networks.isEmpty()) Hint("None yet.") else {
                 Hint("Tap a network for its address and beacons. The number is the signal over the noise.")
-                EntryList { Entries(s.networks) { NetworkEntry(it) } }
+                EntryList { Entries(s.networks, { it.bssid }) { NetworkEntry(it) } }
             }
             1 -> WifiDevicesPage(s)
             2 -> WifiChannelsPage(s, set)
@@ -275,14 +280,14 @@ private fun WifiDevicesPage(s: WifiTables) {
     Heading("Sending data (${s.stations.size})")
     Hint("From the headers of data packets; the data itself is encrypted. Devices that only send 802.11n/ac/ax packets don't show up.")
     if (s.stations.isNotEmpty()) EntryList {
-        Entries(s.stations) { d ->
+        Entries(s.stations, { it.mac }) { d ->
             Entry(d.mac, "%.0f dBFS".format(Locale.US, d.dbfs), "${d.network.ifEmpty { d.bssid }} · ${d.frames} frames · up to ${d.maxMbps} Mbit/s · ${agoText(d.ago)}")
         }
     }
     Heading("Looking for networks (${s.clients.size})")
     Hint("Phones and laptops searching. Most use a random address that changes.")
     if (s.clients.isNotEmpty()) EntryList {
-        Entries(s.clients) { c ->
+        Entries(s.clients, { it.mac }) { c ->
             Entry(c.mac, "%.0f dBFS".format(Locale.US, c.dbfs),
                 "asks for ${c.probes.joinToString(", ") { it.ifEmpty { "any" } }.ifEmpty { "any" }} · ${agoText(c.ago)}" + if (c.random) " · random" else "")
         }
@@ -418,7 +423,7 @@ fun BluetoothControls(modifier: Modifier = Modifier) {
         BluetoothStatus(s, set)
         if (classic) ClassicList(s) else {
             Heading("Devices (${s.devices.size})")
-            if (s.devices.isEmpty()) Hint("None yet.") else EntryList { Entries(s.devices.take(15)) { BtDeviceEntry(it) } }
+            if (s.devices.isEmpty()) Hint("None yet.") else EntryList { Entries(s.devices.take(15), { it.addr + it.letter }) { BtDeviceEntry(it) } }
             if (s.devices.size > 15) TextButton(onClick = { showDetails = true }) { Text("All ${s.devices.size} devices") }
         }
     }
@@ -427,8 +432,9 @@ fun BluetoothControls(modifier: Modifier = Modifier) {
 
 @Composable
 private fun BluetoothStatus(s: BtTables, set: WirelessSettings) {
-    val now = if (set.btCycling && s.channel > 0) s.channel else set.btChannel
     val classic = WirelessChannels.isClassic(set.btChannel)
+    // just after a change between Low Energy and classic, the tables are still of the other kind
+    val now = if (set.btCycling && s.channel > 0 && WirelessChannels.isClassic(s.channel) == classic) s.channel else set.btChannel
     val title = when {
         classic && now == WirelessChannels.CLASSIC_CYCLE || now == WirelessChannels.BLE_CYCLE -> "Cycling through the channels"
         classic -> "Classic · ${WirelessChannels.btName(now)} MHz"
@@ -459,7 +465,7 @@ private fun BtDeviceEntry(d: BtDevice) = Entry(
 private fun ClassicList(s: BtTables) {
     Heading("Connections (${s.classic.size})")
     Hint("Classic connections (headphones, car kits) hop over 79 channels; about a quarter of their packets is heard. Only part of the address is sent in the clear, names and contents are not.")
-    if (s.classic.isEmpty()) Hint("None yet.") else EntryList { Entries(s.classic) { ClassicEntry(it) } }
+    if (s.classic.isEmpty()) Hint("None yet.") else EntryList { Entries(s.classic, { it.addr.takeLast(8) }) { ClassicEntry(it) } }
 }
 
 @Composable
@@ -487,7 +493,7 @@ private fun BluetoothDetails(classic: Boolean, onDismiss: () -> Unit) {
             "Connections" -> ClassicList(s)
             "Devices" -> if (s.devices.isEmpty()) Hint("None yet.") else {
                 Hint("Tap a device for more. After the address: P = public, S = static random, R and N = private, changing every 15 minutes or so, so one phone can appear more than once.")
-                EntryList { Entries(s.devices) { BtDeviceEntry(it) } }
+                EntryList { Entries(s.devices, { it.addr + it.letter }) { BtDeviceEntry(it) } }
             }
             "Packets" -> {
                 Heading("The last 10 s, a mark per packet")
