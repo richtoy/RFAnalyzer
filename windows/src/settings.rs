@@ -82,7 +82,7 @@ impl Mode {
                 "Wi-Fi 2.4 and 5 GHz: networks, devices, channel occupancy, packet timing (HackRF)"
             }
             Mode::Bt => {
-                "Bluetooth LE advertising: devices, names, manufacturers, intervals (HackRF)"
+                "Bluetooth: devices nearby and classic connections (HackRF)"
             }
             Mode::Catv => {
                 "Cable TV: sweep, DVB-C and DOCSIS carriers, QAM constellation, MER, services (HackRF)"

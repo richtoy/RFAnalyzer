@@ -60,6 +60,14 @@ fn mono(s: impl Into<String>) -> RichText {
     RichText::new(s.into()).monospace()
 }
 
+/// Cuts a text to `max` characters, the last one an ellipsis.
+fn shorten(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        return s.into();
+    }
+    s.chars().take(max - 1).chain(['…']).collect()
+}
+
 impl RfaApp {
     fn wireless_warnings(&self, ui: &mut egui::Ui, rate_ok: bool, dropped: u64, load: f32) {
         if self.s.source.kind != SourceKind::HackRf && self.s.source.kind != SourceKind::File {
@@ -527,43 +535,41 @@ impl RfaApp {
         } else {
             egui::Grid::new("bledev")
                 .striped(true)
-                .num_columns(9)
+                .num_columns(6)
                 .spacing([10.0, 2.0])
                 .show(ui, |ui| {
                     hdr(
                         ui,
-                        &[
-                            "Address", "Name", "Maker", "What", "SNR", "Packets", "Interval",
-                            "Seen", "Kind",
-                        ],
+                        &["Address", "Device", "SNR", "Packets", "Interval", "Seen"],
                     );
                     for d in s.devices.iter().take(80) {
-                        let r = ui.label(mono(format!(
-                            "{} {}",
-                            fmt_addr(&d.addr),
-                            addr_kind(&d.addr, d.random).0
-                        )));
-                        r.on_hover_text(format!(
-                            "{}\nfrequency error {:+.1} kHz{}{}",
-                            addr_kind(&d.addr, d.random).1,
-                            d.cfo_khz,
-                            d.tx_power
-                                .map(|p| format!("\nTX power {p} dBm"))
-                                .unwrap_or_default(),
-                            if d.services.is_empty() {
-                                String::new()
-                            } else {
-                                format!("\nservices: {}", d.services.join(", "))
-                            }
-                        ));
-                        ui.label(
-                            d.name
-                                .clone()
-                                .map(RichText::new)
-                                .unwrap_or(RichText::new("—").weak()),
-                        );
-                        ui.label(d.company.clone().unwrap_or_default());
-                        ui.label(d.what.unwrap_or_default());
+                        let (letter, kind) = addr_kind(&d.addr, d.random);
+                        ui.label(mono(format!("{} {letter}", fmt_addr(&d.addr))))
+                            .on_hover_text(format!(
+                                "{kind}\npackets: {}\nfrequency error {:+.1} kHz{}{}",
+                                d.kinds.join(", "),
+                                d.cfo_khz,
+                                d.tx_power
+                                    .map(|p| format!("\nTX power {p} dBm"))
+                                    .unwrap_or_default(),
+                                if d.services.is_empty() {
+                                    String::new()
+                                } else {
+                                    format!("\nservices: {}", d.services.join(", "))
+                                }
+                            ));
+                        // name, what it is and maker share a column, so that the table fits
+                        let about: Vec<&str> = [d.name.as_deref(), d.what, d.company.as_deref()]
+                            .into_iter()
+                            .flatten()
+                            .filter(|t| !t.is_empty())
+                            .collect();
+                        if about.is_empty() {
+                            ui.label(RichText::new("—").weak());
+                        } else {
+                            let all = about.join(" · ");
+                            ui.label(shorten(&all, 26)).on_hover_text(&all);
+                        }
                         ui.label(format!("{:.0} dB", d.rssi_db - s.noise_db))
                             .on_hover_text(format!("{:.0} dBFS", d.rssi_db));
                         ui.label(d.count.to_string()).on_hover_text(format!(
@@ -576,7 +582,6 @@ impl RfaApp {
                             "—".into()
                         });
                         ui.label(ago(s.now, d.last_s));
-                        ui.label(RichText::new(d.kinds.join(" ")).small());
                         ui.end_row();
                     }
                 });
@@ -608,7 +613,7 @@ impl RfaApp {
                     if let Some(peer) = p.peer {
                         r.on_hover_text(format!("from/to {}", fmt_addr(&peer)));
                     }
-                    ui.label(p.name.clone().unwrap_or_default());
+                    ui.label(shorten(p.name.as_deref().unwrap_or_default(), 20));
                     let len = ui.label(format!("{} B", p.bytes));
                     if p.fixed > 0 {
                         len.on_hover_text(format!("{} uncertain bit(s) corrected", p.fixed));
@@ -795,29 +800,27 @@ fn classic_table(ui: &mut egui::Ui, s: &BleStatus) {
     }
     egui::Grid::new("btclassic")
         .striped(true)
-        .num_columns(8)
+        .num_columns(6)
         .spacing([10.0, 2.0])
         .show(ui, |ui| {
             hdr(
                 ui,
-                &["Address part", "State", "Signal", "Packets", "Channels", "Longest", "Seen", "Packet types"],
+                &["Address part", "State", "Signal", "Packets", "Seen", "Packet types"],
             );
             for c in s.classic.iter().take(60) {
                 let (hi, lo) = (c.lap >> 16, c.lap & 0xFFFF);
                 let lap = format!("{hi:02X}:{:02X}:{:02X}", lo >> 8, lo & 0xFF);
-                match c.uaps {
-                    Some([a, b]) => ui
-                        .label(mono(format!("??:??:{a:02X}:{lap}")))
-                        .on_hover_text(format!("The third byte is {a:02X} or {b:02X}. The first two are never sent.")),
-                    None => ui.label(mono(format!("??:??:??:{lap}"))),
-                };
+                let uap = c.uap.map_or("??".into(), |u| format!("{u:02X}"));
+                ui.label(mono(format!("??:??:{uap}:{lap}")))
+                    .on_hover_text("The first two bytes are never sent in the clear.");
                 ui.label(c.state).on_hover_text("Connection: packets with a header, so two devices are linked.\nCalling this device: only bare access codes. Another device is trying to reach the one with this address.\nLooking for devices: a search for anything nearby.");
                 ui.label(format!("{:.0} dB", c.rssi_db));
-                ui.label(c.packets.to_string());
-                ui.label(c.channels.to_string());
-                ui.label(format!("{:.0} µs", c.longest_us));
+                ui.label(c.packets.to_string()).on_hover_text(format!(
+                    "heard on {} of 79 channels\nlongest packet {:.0} µs",
+                    c.channels, c.longest_us
+                ));
                 ui.label(ago(s.now, c.last_s));
-                let kinds: Vec<_> = c.kinds.iter().take(4).map(|(k, n)| format!("{k}: {n}")).collect();
+                let kinds: Vec<_> = c.kinds.iter().take(3).map(|(k, n)| format!("{k}: {n}")).collect();
                 ui.label(RichText::new(kinds.join("  ")).small())
                     .on_hover_text("2-DH5 and 3-DH5 usually carry music or files, EV3 and 2-EV3 a call. NULL and POLL keep an idle connection alive.");
                 ui.end_row();

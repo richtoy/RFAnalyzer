@@ -185,13 +185,12 @@ fn survey(o: &Opts) -> Result<(), String> {
         status.dropped_blocks
     );
     if wireless::is_classic(o.channels[0]) {
-        println!("\nLAP     UAP    dBFS  packets  channels  longest  state / packet types");
+        println!("\nLAP     UAP   dBFS  packets  channels  longest  state / packet types");
         for c in &status.classic {
             println!(
-                "{:06X}  {}  {:>5.1}  {:>7}  {:>8}  {:>4.0} us  {} / {}",
+                "{:06X}  {}   {:>5.1}  {:>7}  {:>8}  {:>4.0} us  {} / {}",
                 c.lap,
-                c.uaps
-                    .map_or("?    ".into(), |u| format!("{:02X}/{:02X}", u[0], u[1])),
+                c.uap.map_or("? ".into(), |u| format!("{u:02X}")),
                 c.rssi_db,
                 c.packets,
                 c.channels,

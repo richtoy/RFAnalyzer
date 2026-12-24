@@ -371,6 +371,23 @@ pub fn type_name(kind: u8) -> &'static str {
     ][kind as usize & 15]
 }
 
+/// Packet type of a clear header.
+fn packet_type(data: u32) -> u8 {
+    ((data >> 3) & 15) as u8
+}
+
+/// Can a packet of this type last this long? NULL and POLL are access code and header alone,
+/// 126 µs; the others have a payload of up to 1, 3 (types 10–13) or 5 slots.
+fn plausible(kind: u8, dur_us: f32) -> bool {
+    match kind {
+        0 | 1 => dur_us < 148.0,
+        2 => (340.0..400.0).contains(&dur_us),
+        3..=9 => (148.0..420.0).contains(&dur_us),
+        10..=13 => (148.0..1700.0).contains(&dur_us),
+        _ => dur_us >= 148.0,
+    }
+}
+
 /// One possible clock phase of a piconet.
 #[derive(Clone, Copy, Debug)]
 struct Phase {
@@ -379,6 +396,8 @@ struct Phase {
     uap: u8,
     /// packets whose checksum gave the same UAP
     hits: u32,
+    /// of these, packets whose type goes with their length
+    fits: u32,
 }
 
 /// What is known about one piconet, from its packets.
@@ -388,7 +407,9 @@ pub struct Piconet {
     phases: Vec<Phase>,
     /// time of the reference packet, µs; kept near the latest one so clock drift doesn't add up
     ref_us: f64,
-    headers: u32,
+    /// packets in a row that the best phase did not fit
+    misses: u32,
+    found: Option<u8>,
 }
 
 impl Piconet {
@@ -397,7 +418,8 @@ impl Piconet {
             packets: 0,
             phases: Vec::new(),
             ref_us: 0.0,
-            headers: 0,
+            misses: 0,
+            found: None,
         }
     }
 
@@ -405,7 +427,6 @@ impl Piconet {
     pub fn add(&mut self, p: &ClassicPacket) -> Option<u8> {
         self.packets += 1;
         let h = p.header?;
-        self.headers += 1;
         let read = |clk: u8| {
             let h = h ^ header_whitening(clk);
             (h & 0x3FF, (h >> 10) as u8)
@@ -421,39 +442,61 @@ impl Piconet {
                         clk,
                         uap: uap_of(data, check),
                         hits: 1,
+                        fits: 0,
                     }
                 })
                 .collect();
             self.ref_us = p.t_us;
-            self.headers = 1;
+            self.misses = 0;
             return None;
         }
         let step = (slots as i64).rem_euclid(64) as u8;
         for f in &mut self.phases {
             f.clk = (f.clk + step) & 63;
             let (data, check) = read(f.clk);
-            f.hits += (uap_of(data, check) == f.uap) as u32;
+            if uap_of(data, check) == f.uap {
+                f.hits += 1;
+                f.fits += plausible(packet_type(data), p.dur_us) as u32;
+            }
         }
         self.ref_us = p.t_us;
-        self.phases.sort_by_key(|f| std::cmp::Reverse(f.hits));
-        if self.headers >= 12 && self.phases[0].hits * 3 < self.headers {
-            // the first packet's header was damaged: every phase started from a wrong UAP
-            self.phases.clear();
+        self.phases
+            .sort_by_key(|f| std::cmp::Reverse((f.hits, f.fits)));
+        // Several misses in a row: the first header was damaged, so every phase started from a wrong
+        // UAP, or samples were lost and the slots no longer add up. Start again.
+        let (data, check) = read(self.phases[0].clk);
+        if uap_of(data, check) == self.phases[0].uap {
+            self.misses = 0;
+        } else {
+            self.misses += 1;
+            if self.misses >= 6 {
+                self.phases.clear();
+                self.misses = 0;
+            }
             return None;
         }
-        self.uaps()?;
-        let (data, check) = read(self.phases[0].clk);
-        (uap_of(data, check) == self.phases[0].uap).then_some(((data >> 3) & 15) as u8)
+        if !self.locked() {
+            return None;
+        }
+        self.found = Some(self.phases[0].uap);
+        Some(packet_type(data))
     }
 
-    /// Address bits 24–31, once the clock phase stands out: one of these two.
+    /// Address bits 24–31, once known.
+    pub fn uap(&self) -> Option<u8> {
+        self.found
+    }
+
+    /// Does one clock phase stand out?
     ///
-    /// Checksum and whitening are both linear, so the phase 32 slots away from the right one
-    /// passes just as often with another UAP. The two differ in the header's device number, not in
-    /// the packet type.
-    pub fn uaps(&self) -> Option<[u8; 2]> {
-        let [a, b, c] = self.phases.first_chunk::<3>()?;
-        (b.hits >= 6 && b.hits >= c.hits + 4).then_some([a.uap.min(b.uap), a.uap.max(b.uap)])
+    /// Checksum and whitening are both linear, so the phase 32 slots away from the right one always
+    /// passes too, with another UAP and other packet types (POLL and DM1 swap places, for example).
+    /// The packet lengths decide between these two.
+    fn locked(&self) -> bool {
+        let Some([a, b, c]) = self.phases.first_chunk::<3>() else {
+            return false;
+        };
+        a.hits >= 6 && a.hits >= c.hits + 4 && a.fits >= b.fits + 3
     }
 }
 
@@ -554,10 +597,25 @@ pub mod tests {
         assert!(out.iter().all(|p| p.lap == 0x3A5C71));
         let mut net = Piconet::new();
         let heads: Vec<_> = out.iter().filter_map(|p| net.add(p)).collect();
-        let uaps = net.uaps().expect("a clock phase");
-        assert!(uaps.contains(&0x5E), "{uaps:02X?}");
+        assert_eq!(net.uap(), Some(0x5E));
         assert!(heads.len() > 15, "{} headers", heads.len());
         assert!(heads.iter().all(|&kind| kind == 1 || kind == 4));
+    }
+
+    #[test]
+    fn finds_the_clock_again_after_lost_samples() {
+        let mut x = piconet_signal(0x3A5C71, 0x5E, 23, 60, 8.0);
+        x.drain(12_500 * 60..12_500 * 60 + 12_500 * 7);
+        let mut out = Vec::new();
+        ClassicReceiver::new().process(&x, &mut out);
+        let mut net = Piconet::new();
+        let kinds: Vec<_> = out.iter().map(|p| net.add(p)).collect();
+        assert_eq!(net.uap(), Some(0x5E));
+        assert!(
+            kinds.iter().flatten().all(|&k| k == 1 || k == 4),
+            "{kinds:?}"
+        );
+        assert!(kinds[45..].iter().flatten().count() >= 8, "{kinds:?}");
     }
 
     #[test]
@@ -629,7 +687,7 @@ pub mod tests {
                 mean,
                 channels.len(),
                 pk.iter().filter(|p| p.header.is_some()).count(),
-                if net.uaps().is_some() {
+                if net.uap().is_some() {
                     "found"
                 } else {
                     "not found"

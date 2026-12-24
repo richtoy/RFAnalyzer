@@ -285,8 +285,8 @@ pub struct BlePacketRow {
 pub struct ClassicNet {
     /// lower 24 address bits of the master (or, when calling, of the device called)
     pub lap: u32,
-    /// address bits 24–31: one of these two, once known
-    pub uaps: Option<[u8; 2]>,
+    /// address bits 24–31, once known
+    pub uap: Option<u8>,
     pub state: &'static str,
     pub packets: u64,
     pub rssi_db: f32,
@@ -351,7 +351,7 @@ impl ClassicTrack {
         kinds.sort_by_key(|k| std::cmp::Reverse(k.1));
         ClassicNet {
             lap,
-            uaps: self.net.uaps(),
+            uap: self.net.uap(),
             state: match lap {
                 btclassic::LAP_INQUIRY | btclassic::LAP_INQUIRY_LIMITED => "Looking for devices",
                 _ if self.with_header * 5 < self.net.packets => "Calling this device",
@@ -1314,7 +1314,7 @@ mod tests {
         assert_eq!(b.classic.len(), 1);
         let c = &b.classic[0];
         assert_eq!((c.lap, c.state), (0x3A5C71, "Connection"));
-        assert!(c.uaps.unwrap().contains(&0x5E) && c.channels > 5 && c.kinds.len() == 2);
+        assert!(c.uap == Some(0x5E) && c.channels > 5 && c.kinds.len() == 2);
         assert_eq!(b.channel, 102);
     }
 

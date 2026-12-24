@@ -188,7 +188,7 @@ decoded at 6.5 dB signal to noise in 1 MHz; the first version (a frequency discr
 1600 times a second, which a HackRF can't follow. Every packet does start with an access code made
 from the lower 24 address bits of the device in charge. A filter bank watches 19 of the channels at
 once (one of four ranges, or cycling), about a quarter of the packets. The table lists the
-connections with their address part, 8 more address bits (one of two values, from the header
+connections with their address part, 8 more address bits (from the header
 checksum) and the packet types, which hint at music, calls or an idle link. "Calling this device"
 means bare access codes only: some device is trying to reach the one with this address. Names, the
 rest of the address and the contents are not available: they are never sent in the clear.
