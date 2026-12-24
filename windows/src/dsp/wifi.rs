@@ -30,6 +30,10 @@ const MIN_BURST: usize = 200;
 const MAX_BURST: usize = 25 * 20_000;
 /// Lowest noise floor used: 8-bit quantisation noise, 2·(1/128)²/12 ≈ -50 dBFS.
 const NOISE_MIN: f32 = 1.0e-5;
+/// The channel counts as occupied from this level above the noise floor (dB), and until the
+/// power is 3 dB below that. Fixed, whatever the detection threshold: a low threshold (to find
+/// weak networks) would otherwise turn noise peaks into load.
+const BUSY_DB: f32 = 8.0;
 /// 802.11 Barker sequence, first chip first.
 const BARKER: [f32; 11] = [1., -1., 1., 1., -1., 1., 1., 1., -1., -1., -1.];
 
@@ -81,6 +85,74 @@ pub struct DsssFrame {
     pub fcs_ok: bool,
 }
 
+/// Noise floor tracking, one step per group of samples: follows quickly downwards, slowly
+/// upwards and ignores bursts. Never below the quantisation noise of an 8-bit SDR (LSB 1/128:
+/// about -50 dBFS): with low gain the true noise is smaller than one step, and quantisation
+/// flicker would otherwise count as packets.
+fn track_noise(noise: f32, pavg: f32) -> f32 {
+    let n = if pavg < noise {
+        noise + (pavg - noise) * (1e-3 * G as f32)
+    } else if pavg < noise * 3.0 {
+        noise + (pavg - noise) * (2e-5 * G as f32)
+    } else {
+        noise
+    };
+    n.max(NOISE_MIN)
+}
+
+/// Measures how long the channel carries energy, of any kind, with a detector of its own that
+/// works like the packet detector but always at [`BUSY_DB`].
+#[derive(Default)]
+struct Occupancy {
+    noise: f32,
+    above: usize,
+    below: usize,
+    /// groups since the burst began (0 = quiet) and the sum of their powers
+    groups: usize,
+    sum: f64,
+}
+impl Occupancy {
+    /// Takes the 1 µs mean power of the next group; returns the samples to count as busy, when a
+    /// burst has just ended.
+    fn step(&mut self, pavg: f32) -> u64 {
+        const ON: f32 = 6.309_573; // BUSY_DB as a ratio
+        const OFF: f32 = 3.162_278; // 3 dB less
+        debug_assert!((10.0 * ON.log10() - BUSY_DB).abs() < 0.01);
+        if self.groups == 0 {
+            self.noise = track_noise(self.noise, pavg);
+            self.above = if pavg > self.noise * ON {
+                self.above + 1
+            } else {
+                0
+            };
+            if self.above >= 3 {
+                (self.above, self.below) = (0, 0);
+                (self.groups, self.sum) = (1, pavg as f64);
+            }
+            return 0;
+        }
+        self.groups += 1;
+        self.sum += pavg as f64;
+        self.below = if pavg < self.noise * OFF {
+            self.below + 1
+        } else {
+            0
+        };
+        let full = self.groups * G >= MAX_BURST;
+        if self.below < 15 && !full {
+            return 0;
+        }
+        if full {
+            // continuous for 25 ms: a new noise level (gain change) or steady interference;
+            // from now on only what rises above it counts
+            self.noise = self.noise.max((self.sum / self.groups as f64) as f32);
+        }
+        let len = ((self.groups - self.below) * G).saturating_sub(AVG / 2);
+        self.groups = 0;
+        if len >= MIN_BURST { len as u64 } else { 0 }
+    }
+}
+
 /// Streaming receiver: feed it consecutive blocks with [`WifiReceiver::process`].
 pub struct WifiReceiver {
     /// a burst starts when the 1 µs power rises this far above the noise floor
@@ -110,8 +182,9 @@ pub struct WifiReceiver {
     pub capture: bool,
     #[cfg(test)]
     pub captured: Vec<Vec<C32>>,
-    /// samples spent inside bursts (for channel occupancy)
+    /// samples with energy on the channel (for channel occupancy), see [`Occupancy`]
     pub busy: u64,
+    occupancy: Occupancy,
     since_resum: usize,
 }
 
@@ -141,6 +214,7 @@ impl WifiReceiver {
             #[cfg(test)]
             captured: Vec::new(),
             busy: 0,
+            occupancy: Occupancy::default(),
             since_resum: 0,
         }
     }
@@ -205,21 +279,12 @@ impl WifiReceiver {
             if self.filled < NG {
                 self.filled += 1;
                 noise = pavg.max(1e-12);
+                self.occupancy.noise = noise;
                 continue;
             }
+            self.busy += self.occupancy.step(pavg);
             if !active {
-                // noise floor: follows quickly downwards, slowly upwards, ignores bursts;
-                // never below the quantisation noise of an 8-bit SDR (LSB 1/128: about
-                // -50 dBFS): with low gain the true noise is smaller than one step, and
-                // quantisation flicker would otherwise count as packets
-                if pavg < noise {
-                    noise += (pavg - noise) * (1e-3 * G as f32);
-                } else if pavg < noise * 3.0 {
-                    noise += (pavg - noise) * (2e-5 * G as f32);
-                }
-                if noise < NOISE_MIN {
-                    noise = NOISE_MIN;
-                }
+                noise = track_noise(noise, pavg);
                 if pavg > noise * on {
                     above += 1;
                     if above >= 3 {
@@ -311,7 +376,6 @@ impl WifiReceiver {
         if core_len < MIN_BURST {
             return;
         }
-        self.busy += core_len as u64;
         let p: f32 = self.burst[lead..core_end]
             .iter()
             .map(|c| c.norm_sqr())
@@ -322,9 +386,15 @@ impl WifiReceiver {
         if self.capture {
             self.captured.push(x.to_vec());
         }
-        let (kind, dsss) = classify(x);
+        let (mut kind, dsss) = classify(x);
         let payload = self.ofdm_payload;
-        let ofdm = (kind == BurstKind::Ofdm).then(|| super::ofdm::ofdm_demod_opts(x, payload));
+        let mut ofdm = (kind == BurstKind::Ofdm).then(|| super::ofdm::ofdm_demod_opts(x, payload));
+        if ofdm == Some(super::ofdm::OfdmResult::NoSync) {
+            // the 0.8 µs periodicity alone proves little: narrow-band signals have it too.
+            // Without the long training field it is not (readably) an OFDM packet.
+            kind = BurstKind::Other;
+            ofdm = None;
+        }
         out.push(Burst {
             start,
             len: core_len,
@@ -1117,33 +1187,56 @@ pub mod tests {
         assert_eq!(ok, 5, "{:?}", b.iter().map(|b| &b.dsss).collect::<Vec<_>>());
     }
 
-    #[test]
-    fn ofdm_preamble_is_recognised() {
-        // a 0.8 µs periodic preamble (as the short training field) followed by noise-like data
-        let mut x = vec![C32::new(0.0, 0.0); 2000];
-        let stf: Vec<C32> = (0..16)
-            .map(|k| C32::from_polar(0.3, k as f32 * 1.3 + (k * k) as f32 * 0.7))
-            .collect();
-        for n in 0..160 {
-            x.push(stf[n % 16]);
-        }
-        let mut s = 12345u32;
-        for _ in 0..4000 {
-            s = s.wrapping_mul(1103515245).wrapping_add(12345);
-            let a = (s >> 8) as f32 / (1 << 24) as f32 * 6.283;
-            x.push(C32::from_polar(0.3, a));
-        }
-        x.extend(vec![C32::new(0.0, 0.0); 2000]);
-        // a little noise everywhere so the floor is defined
+    /// Adds faint noise so that the receiver has a floor to measure from.
+    fn with_noise(mut x: Vec<C32>, level: f32) -> Vec<C32> {
         let mut t = 99u32;
         for v in x.iter_mut() {
             t = t.wrapping_mul(1103515245).wrapping_add(12345);
             let a = (t >> 8) as f32 / (1 << 24) as f32 * 6.283;
-            *v += C32::from_polar(0.003, a);
+            *v += C32::from_polar(level, a);
         }
-        let b = run(&x);
+        x
+    }
+
+    #[test]
+    fn ofdm_packet_is_recognised() {
+        use crate::dsp::ofdm::tests::{channel, ofdm_packet};
+        let psdu = beacon_psdu("ofdm", [2, 0, 0, 0, 0, 9], 36);
+        let b = run(&channel(&ofdm_packet(&psdu, 6), 30_000.0, 20.0, 4));
         assert_eq!(b.len(), 1);
         assert_eq!(b[0].kind, BurstKind::Ofdm);
+    }
+
+    #[test]
+    fn narrow_band_signal_is_not_ofdm() {
+        // 400 µs of an almost pure carrier: it repeats every 0.8 µs like the short training
+        // field, but no long training field follows
+        let mut x = vec![C32::new(0.0, 0.0); 2000];
+        x.extend((0..8000).map(|n| C32::from_polar(0.3, 0.3 * n as f32)));
+        x.extend(vec![C32::new(0.0, 0.0); 2000]);
+        let b = run(&with_noise(x, 0.01));
+        assert_eq!(b.len(), 1);
+        assert_eq!(b[0].kind, BurstKind::Other);
+        assert!(b[0].ofdm.is_none());
+    }
+
+    #[test]
+    fn occupancy_does_not_depend_on_the_threshold() {
+        // two bursts of a carrier, 6 and 20 dB above the noise: at a 5 dB threshold both are
+        // detected, at 8 dB one; the strong one alone occupies the channel in both cases
+        let mut x = vec![C32::new(0.0, 0.0); 20_000];
+        for level in [0.017f32, 0.1] {
+            x.extend((0..8000).map(|n| C32::from_polar(level, 0.3 * n as f32)));
+            x.extend(vec![C32::new(0.0, 0.0); 20_000]);
+        }
+        let x = with_noise(x, 0.01);
+        for (threshold, bursts) in [(5.0, 2), (8.0, 1)] {
+            let mut rx = WifiReceiver::new(threshold);
+            let mut out = Vec::new();
+            rx.process(&x, &mut out);
+            assert_eq!(out.len(), bursts);
+            assert!((rx.busy as i64 - 8000).abs() < 200, "busy {}", rx.busy);
+        }
     }
 
     #[test]
@@ -1200,5 +1293,94 @@ mod micro {
         let t = std::time::Instant::now();
         let v: Vec<C32> = x.iter().map(|c| *c).collect();
         eprintln!("copy: {:?} {}", t.elapsed(), v.len());
+    }
+
+    /// What the receiver makes of a recording at three thresholds, and what the bursts are that
+    /// have the short training field's periodicity but no readable header.
+    ///
+    /// RFA_WIFI=file.cs8 cargo test --release burst_anatomy -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn burst_anatomy() {
+        use crate::dsp::ofdm::OfdmResult;
+        let Ok(p) = std::env::var("RFA_WIFI") else {
+            return;
+        };
+        let x: Vec<C32> = std::fs::read(p)
+            .unwrap()
+            .chunks_exact(2)
+            .map(|c| C32::new(c[0] as i8 as f32 / 128.0, c[1] as i8 as f32 / 128.0))
+            .collect();
+        for thr in [4.0, 5.0, 8.0] {
+            let mut rx = WifiReceiver::new(thr);
+            rx.capture = true;
+            let mut out = Vec::new();
+            let t = std::time::Instant::now();
+            for b in x.chunks(131_072) {
+                rx.process(b, &mut out);
+            }
+            let load = t.elapsed().as_secs_f64() / (x.len() as f64 / FS);
+            let pct = |n: f64| 100.0 * n / x.len() as f64;
+            let count = |k: BurstKind| out.iter().filter(|b| b.kind == k).count();
+            let ok = out
+                .iter()
+                .filter(|b| {
+                    matches!(&b.dsss, DsssResult::Frame(f) if f.fcs_ok)
+                        || matches!(&b.ofdm, Some(OfdmResult::Frame(f)) if f.fcs_ok)
+                })
+                .count();
+            let headers = out
+                .iter()
+                .filter(|b| matches!(&b.ofdm, Some(OfdmResult::Frame(_))))
+                .count();
+            eprintln!(
+                "threshold {thr}: occupancy {:.1} % (all bursts: {:.1} %), DSSS {} OFDM {} ({headers} headers) other {}, FCS ok {ok}, CPU {:.0} % of real time",
+                pct(rx.busy as f64),
+                pct(out.iter().map(|b| b.len as f64).sum()),
+                count(BurstKind::Dsss),
+                count(BurstKind::Ofdm),
+                count(BurstKind::Other),
+                100.0 * load
+            );
+            if thr != 8.0 {
+                continue;
+            }
+            // periodic like an STF, but not confirmed: duration, centre and width
+            let mut v: Vec<(f32, f32, f32, f32)> = out
+                .iter()
+                .zip(&rx.captured)
+                .filter(|(b, c)| b.kind == BurstKind::Other && ofdm_stf_score(c) > 0.7)
+                .map(|(b, c)| {
+                    let c = &c[PRE..];
+                    let r: C32 = c.windows(2).map(|w| w[1] * w[0].conj()).sum();
+                    let e: f32 = c.iter().map(|v| v.norm_sqr()).sum();
+                    let centre = r.arg() / std::f32::consts::TAU * 20.0;
+                    // rms width from the lag-1 correlation (Gaussian spectrum assumed)
+                    let rho = (r.norm() / e).clamp(1e-3, 0.99999);
+                    let width = (-2.0 * rho.ln()).sqrt() / std::f32::consts::TAU * 20.0;
+                    (b.len as f32 / 20.0, centre, width, b.power_db)
+                })
+                .collect();
+            eprintln!("{} periodic bursts without a long training field", v.len());
+            if v.is_empty() {
+                continue;
+            }
+            let mut q = |name: &str, f: fn(&(f32, f32, f32, f32)) -> f32| {
+                v.sort_by(|a, b| f(a).total_cmp(&f(b)));
+                let at = |p: usize| f(&v[(v.len() - 1) * p / 100]);
+                eprintln!(
+                    "  {name}: 5 % {:.2}, 25 % {:.2}, median {:.2}, 75 % {:.2}, 95 % {:.2}",
+                    at(5),
+                    at(25),
+                    at(50),
+                    at(75),
+                    at(95)
+                );
+            };
+            q("duration µs", |v| v.0);
+            q("centre MHz", |v| v.1);
+            q("rms width MHz", |v| v.2);
+            q("level dBFS", |v| v.3);
+        }
     }
 }

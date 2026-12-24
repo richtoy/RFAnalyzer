@@ -339,6 +339,10 @@ fn ltf_time() -> [C32; 64] {
 /// FFT windows start this many samples early, inside the cyclic prefix (safety margin for
 /// timing error; the channel estimate absorbs the resulting phase slope).
 const EARLY: usize = 3;
+/// Least share of the energy at the training symbol's place that must correlate with the known
+/// symbol. Real packets give 0.3–0.8 (echoes cost the most), noise at most about 0.2 and
+/// narrow-band signals (Bluetooth, carriers) a few hundredths.
+const LTF_MIN: f32 = 0.2;
 
 struct Sync {
     /// start of the first LTF symbol
@@ -379,7 +383,8 @@ pub fn ofdm_demod_opts(x: &[C32], payload: bool) -> OfdmResult {
         MIRROR.with(|m| m.set((mirror, 0)));
         return r;
     }
-    if matches!(r, OfdmResult::BadSignal) && (fails % 16 == 0) {
+    // (a mirrored training symbol does not match the known one, so NoSync counts too)
+    if fails % 16 == 0 {
         let r2 = run(!mirror);
         if matches!(r2, OfdmResult::Frame(_)) {
             MIRROR.with(|m| m.set((!mirror, 0)));
@@ -588,7 +593,14 @@ fn synchronise(x: &[C32]) -> Option<(Vec<C32>, Sync)> {
     if t1 + 128 + 80 > x.len() || t1 + 128 > y.len() {
         return None;
     }
-    // check it is a real LTF: the two symbols must match
+    // check it is a real LTF: it must look like the known symbol, not just repeat itself (as
+    // any narrow-band signal does)...
+    let e: f32 = y[t1..t1 + 64].iter().map(|v| v.norm_sqr()).sum();
+    let e_lt: f32 = lt.iter().map(|v| v.norm_sqr()).sum();
+    if corr(t1, &y).powi(2) < LTF_MIN * e * e_lt {
+        return None;
+    }
+    // ...and the two symbols must match
     let (mut c2, mut e1, mut e2) = (C32::new(0.0, 0.0), 0f32, 0f32);
     for m in 0..64 {
         c2 += y[t1 + 64 + m] * y[t1 + m].conj();

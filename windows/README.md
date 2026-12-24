@@ -119,7 +119,8 @@ or the **5 GHz** band (36–64, 100–140, 149–165), or scans the whole band.
 - **Devices sending data** (addresses from data frames to an access point, their network and
   highest rate) and **devices looking for networks** (probe requests, with the names they ask for).
 - **OFDM packets by generation**: 802.11a/g, 802.11n, 802.11ac, 802.11ax.
-- **Channel occupancy**: share of time each channel carries packets.
+- **Channel occupancy**: share of time each channel carries energy, Wi-Fi or not, of at least 8 dB
+  above the noise (whatever the detection threshold).
 - **Packet timing**: every burst over the last 20 ms, 100 ms or 1 s, and the latest packets with
   type, rate, addresses, length, duration and the gap before each one.
 
