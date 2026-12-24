@@ -231,11 +231,13 @@ private fun WifiChannelPicker(set: WirelessSettings) {
     }
 }
 
+/** Whether the channels are really changing: a file stays on its own. */
+private fun scanning(set: WirelessSettings) = set.wifiScan && LocalWireless.radio?.isFile() != true
+
 @Composable
 private fun WifiStatus(s: WifiTables, set: WirelessSettings) {
     val channel = if (s.channel > 0) s.channel else set.wifiChannel
-    val scanning = set.wifiScan && LocalWireless.radio?.isFile() != true // a file stays on its channel
-    Text("${if (scanning) "Scanning · channel" else "Channel"} $channel · ${WirelessChannels.wifiFrequency(channel) / 1_000_000} MHz",
+    Text("${if (scanning(set)) "Scanning · channel" else "Channel"} $channel · ${WirelessChannels.wifiFrequency(channel) / 1_000_000} MHz",
         style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(top = 6.dp))
     Hint("${s.ok} packets read, ${s.bad} failed · ${s.burstsPerS.toInt()} bursts/s")
     Warnings(s.rateOk, s.dropped, s.load)
@@ -261,7 +263,7 @@ private fun NetworkEntry(n: WifiNetwork) = Entry(
 private fun WifiDetails(onDismiss: () -> Unit) {
     val s by LocalWireless.wifi.collectAsState()
     val set by LocalWireless.settings.collectAsState()
-    FullScreen("WiFi", "${if (set.band5) "5" else "2.4"} GHz, ${if (set.wifiScan) "scanning, " else ""}channel ${s.channel}",
+    FullScreen("WiFi", "${if (set.band5) "5" else "2.4"} GHz, ${if (scanning(set)) "scanning, " else ""}channel ${s.channel}",
         listOf("Networks", "Devices", "Channels", "Packets"), onDismiss) { page ->
         when (page) {
             0 -> if (s.networks.isEmpty()) Hint("None yet.") else {
