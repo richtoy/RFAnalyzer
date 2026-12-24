@@ -339,6 +339,10 @@ fn ltf_time() -> [C32; 64] {
 /// FFT windows start this many samples early, inside the cyclic prefix (safety margin for
 /// timing error; the channel estimate absorbs the resulting phase slope).
 const EARLY: usize = 3;
+/// Least share of the energy at the training symbol's place that must correlate with the known
+/// symbol. Real packets give 0.3–0.8 (echoes cost the most), noise at most about 0.2 and
+/// narrow-band signals (Bluetooth, carriers) a few hundredths.
+const LTF_MIN: f32 = 0.2;
 
 struct Sync {
     /// start of the first LTF symbol
@@ -379,7 +383,8 @@ pub fn ofdm_demod_opts(x: &[C32], payload: bool) -> OfdmResult {
         MIRROR.with(|m| m.set((mirror, 0)));
         return r;
     }
-    if matches!(r, OfdmResult::BadSignal) && (fails % 16 == 0) {
+    // (a mirrored training symbol does not match the known one, so NoSync counts too)
+    if fails % 16 == 0 {
         let r2 = run(!mirror);
         if matches!(r2, OfdmResult::Frame(_)) {
             MIRROR.with(|m| m.set((!mirror, 0)));
@@ -588,7 +593,14 @@ fn synchronise(x: &[C32]) -> Option<(Vec<C32>, Sync)> {
     if t1 + 128 + 80 > x.len() || t1 + 128 > y.len() {
         return None;
     }
-    // check it is a real LTF: the two symbols must match
+    // check it is a real LTF: it must look like the known symbol, not just repeat itself (as
+    // any narrow-band signal does)...
+    let e: f32 = y[t1..t1 + 64].iter().map(|v| v.norm_sqr()).sum();
+    let e_lt: f32 = lt.iter().map(|v| v.norm_sqr()).sum();
+    if corr(t1, &y).powi(2) < LTF_MIN * e * e_lt {
+        return None;
+    }
+    // ...and the two symbols must match
     let (mut c2, mut e1, mut e2) = (C32::new(0.0, 0.0), 0f32, 0f32);
     for m in 0..64 {
         c2 += y[t1 + 64 + m] * y[t1 + m].conj();
@@ -934,5 +946,271 @@ mod bench {
             std::hint::black_box(super::viterbi(&llr, n));
         }
         eprintln!("viterbi: {:?} per 12000 bits", t.elapsed() / 20);
+    }
+}
+
+#[cfg(test)]
+mod weak {
+    use super::*;
+    use crate::dsp::wifi;
+
+    /// Looks for every OFDM preamble in a recording, whatever its level: correlates all samples
+    /// with the known long training symbol (at three frequency offsets), then hands each hit to
+    /// the decoder. Shows what is there to be found, independent of the burst detector.
+    ///
+    /// RFA_WIFI=file.cs8 cargo test --release preamble_search -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn preamble_search() {
+        let Ok(p) = std::env::var("RFA_WIFI") else {
+            return;
+        };
+        let min: f32 = std::env::var("RFA_MIN").map_or(0.2, |v| v.parse().unwrap());
+        let raw = std::fs::read(p).unwrap();
+        let mut x: Vec<C32> = raw
+            .chunks_exact(2)
+            .map(|c| C32::new(c[0] as i8 as f32 / 128.0, c[1] as i8 as f32 / 128.0))
+            .collect();
+        drop(raw);
+        for b in x.chunks_mut(131_072) {
+            let m = b.iter().fold(C32::new(0.0, 0.0), |a, v| a + v) / b.len() as f32;
+            b.iter_mut().for_each(|v| *v -= m);
+        }
+        let lt = ltf_time();
+        let e_lt: f32 = lt.iter().map(|v| v.norm_sqr()).sum();
+        // conjugated templates, shifted by -100, 0, +100 kHz
+        let tpl: Vec<Vec<C32>> = [-100e3f32, 0.0, 100e3]
+            .iter()
+            .map(|f| {
+                (0..64)
+                    .map(|m| {
+                        (lt[m] * C32::from_polar(1.0, std::f32::consts::TAU * f / 20e6 * m as f32))
+                            .conj()
+                    })
+                    .collect()
+            })
+            .collect();
+        let n = x.len() - 30_000;
+        let nt = 12;
+        let step = n.div_ceil(nt);
+        let x = &x;
+        let tpl = &tpl;
+        let mut hits: Vec<(usize, f32, f32)> = std::thread::scope(|s| {
+            let hs: Vec<_> = (0..nt)
+                .map(|k| {
+                    s.spawn(move || {
+                        let (a, b) = ((k * step).max(400), ((k + 1) * step).min(n));
+                        let mut out: Vec<(usize, f32, f32)> = Vec::new();
+                        let mut e: f64 = x[a..a + 128].iter().map(|v| v.norm_sqr() as f64).sum();
+                        for i in a..b {
+                            for t in tpl {
+                                let c = |o: usize| {
+                                    let (mut re, mut im) = ([0f32; 8], [0f32; 8]);
+                                    for (v, w) in
+                                        x[o..o + 64].chunks_exact(8).zip(t.chunks_exact(8))
+                                    {
+                                        for q in 0..8 {
+                                            re[q] += v[q].re * w[q].re - v[q].im * w[q].im;
+                                            im[q] += v[q].re * w[q].im + v[q].im * w[q].re;
+                                        }
+                                    }
+                                    C32::new(re.iter().sum(), im.iter().sum())
+                                };
+                                let c1 = c(i);
+                                if c1.norm_sqr() < 0.3 * min * e as f32 * e_lt {
+                                    continue;
+                                }
+                                let c2 = c(i + 64);
+                                // share of the 6.4 µs' energy that is the training field
+                                let q = (c1.norm_sqr() + c2.norm_sqr()) / (e as f32 * e_lt);
+                                if q > min {
+                                    let f = (c2 * c1.conj()).arg() / (std::f32::consts::TAU * 64.0)
+                                        * 20e6;
+                                    match out.last_mut() {
+                                        Some(l) if i - l.0 < 200 => {
+                                            if q > l.1 {
+                                                *l = (i, q, f);
+                                            }
+                                        }
+                                        _ => out.push((i, q, f)),
+                                    }
+                                }
+                            }
+                            e += (x[i + 128].norm_sqr() - x[i].norm_sqr()) as f64;
+                        }
+                        out
+                    })
+                })
+                .collect();
+            hs.into_iter().flat_map(|h| h.join().unwrap()).collect()
+        });
+        hits.sort_by_key(|h| h.0);
+        eprintln!("{} preambles with quality > {min}", hits.len());
+        let (mut beacons, mut frames) = (0, 0);
+        for &(t1, q, f) in &hits {
+            let r = demod_inner(&x[t1 - 232..(t1 + 24_000).min(x.len())], true);
+            let what = match &r {
+                OfdmResult::Frame(fr) => {
+                    frames += 1;
+                    let m = (fr.fcs_ok || fr.partial)
+                        .then(|| wifi::parse_mac_header(&fr.psdu))
+                        .flatten();
+                    beacons += (fr.fcs_ok && m.as_ref().is_some_and(|m| m.name == "Beacon")) as i32;
+                    format!(
+                        "{:?} {} Mb/s len {} fcs {} snr {:.1} {}",
+                        fr.kind,
+                        fr.rate_mbps,
+                        fr.length,
+                        fr.fcs_ok,
+                        fr.snr_db,
+                        m.map(|m| format!("{} {:?}", m.name, m.addr2.map(|a| a[5])))
+                            .unwrap_or_default()
+                    )
+                }
+                r => format!("{r:?}"),
+            };
+            if hits.len() < 400 {
+                eprintln!(
+                    "{:9.3} ms  phase {:7.3} ms  quality {q:.2} (SNR about {:5.1} dB)  {:+6.1} kHz  {what}",
+                    t1 as f64 / 20e3,
+                    (t1 as f64 / 20e3) % 102.4,
+                    10.0 * (q / (1.0 - q).max(1e-3)).log10(),
+                    f / 1e3
+                );
+            }
+        }
+        eprintln!("{frames} readable headers, {beacons} beacons with a good FCS");
+    }
+
+    /// Finds a periodic beacon far below single-packet level: the best correlation in every
+    /// 20 µs slot is folded at the beacon period (102.4 ms, clock errors up to ±60 ppm).
+    ///
+    /// RFA_WIFI=file.cs8 cargo test --release beacon_fold -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn beacon_fold() {
+        const SLOT: usize = 400;
+        let Ok(p) = std::env::var("RFA_WIFI") else {
+            return;
+        };
+        let raw = std::fs::read(p).unwrap();
+        let mut x: Vec<C32> = raw
+            .chunks_exact(2)
+            .map(|c| C32::new(c[0] as i8 as f32 / 128.0, c[1] as i8 as f32 / 128.0))
+            .collect();
+        for b in x.chunks_mut(131_072) {
+            let m = b.iter().fold(C32::new(0.0, 0.0), |a, v| a + v) / b.len() as f32;
+            b.iter_mut().for_each(|v| *v -= m);
+        }
+        let lt = ltf_time();
+        let e_lt: f32 = lt.iter().map(|v| v.norm_sqr()).sum();
+        let tpl: Vec<Vec<C32>> = [-80e3f32, 0.0, 80e3]
+            .iter()
+            .map(|f| {
+                (0..64)
+                    .map(|m| {
+                        (lt[m] * C32::from_polar(1.0, std::f32::consts::TAU * f / 20e6 * m as f32))
+                            .conj()
+                    })
+                    .collect()
+            })
+            .collect();
+        // optional synthetic beacons added at a known SNR, to calibrate the method itself
+        if let Ok(v) = std::env::var("RFA_INJECT") {
+            let snr: f32 = v.parse().unwrap();
+            let noise = x.iter().map(|v| v.norm_sqr()).sum::<f32>() / x.len() as f32;
+            let psdu = wifi::tests::beacon_psdu("inject", [2, 7, 7, 7, 7, 7], 120);
+            let pk = tests::ofdm_packet(&psdu, 6);
+            let on: Vec<C32> = pk.iter().copied().filter(|v| v.norm_sqr() > 0.0).collect();
+            let pw = on.iter().map(|v| v.norm_sqr()).sum::<f32>() / on.len() as f32;
+            let g = (noise * 10f32.powf(snr / 10.0) / pw).sqrt();
+            let mut at = 700_000;
+            while at + pk.len() < x.len() {
+                for (k, v) in pk.iter().enumerate() {
+                    x[at + k] += v * g * C32::from_polar(1.0, 0.012 * k as f32);
+                }
+                at += 2_048_000;
+            }
+        }
+        let slots = (x.len() - 1000) / SLOT;
+        let (nt, x, tpl) = (12, &x, &tpl);
+        let step = slots.div_ceil(nt);
+        let best: Vec<f32> = std::thread::scope(|s| {
+            let hs: Vec<_> = (0..nt)
+                .map(|k| {
+                    s.spawn(move || {
+                        let mut out = Vec::new();
+                        for sl in k * step..((k + 1) * step).min(slots) {
+                            let mut top = 0f32;
+                            let a = sl * SLOT;
+                            let mut e: f32 = x[a..a + 128].iter().map(|v| v.norm_sqr()).sum();
+                            for i in a..a + SLOT {
+                                for t in tpl {
+                                    let c = |o: usize| {
+                                        let (mut re, mut im) = ([0f32; 8], [0f32; 8]);
+                                        for (v, w) in
+                                            x[o..o + 64].chunks_exact(8).zip(t.chunks_exact(8))
+                                        {
+                                            for q in 0..8 {
+                                                re[q] += v[q].re * w[q].re - v[q].im * w[q].im;
+                                                im[q] += v[q].re * w[q].im + v[q].im * w[q].re;
+                                            }
+                                        }
+                                        re.iter().sum::<f32>().powi(2)
+                                            + im.iter().sum::<f32>().powi(2)
+                                    };
+                                    top = top.max((c(i) + c(i + 64)) / (e * e_lt));
+                                }
+                                e += x[i + 128].norm_sqr() - x[i].norm_sqr();
+                            }
+                            out.push(top);
+                        }
+                        out
+                    })
+                })
+                .collect();
+            hs.into_iter().flat_map(|h| h.join().unwrap()).collect()
+        });
+        let mean = best.iter().sum::<f32>() / best.len() as f32;
+        let sd = (best.iter().map(|v| (v - mean).powi(2)).sum::<f32>() / best.len() as f32).sqrt();
+        let period = 2_048_000 / SLOT;
+        let mut res: Vec<(f32, usize, i32, f32)> = Vec::new();
+        for ppm in (-60..=60).step_by(10) {
+            let p = period as f64 * (1.0 + ppm as f64 * 1e-6);
+            for ph in 0..period {
+                let (mut sum, mut n) = (0f32, 0);
+                let mut k = 0;
+                loop {
+                    let i = (ph as f64 + k as f64 * p) as usize;
+                    if i + 1 >= best.len() {
+                        break;
+                    }
+                    sum += best[i];
+                    n += 1;
+                    k += 1;
+                }
+                let m = sum / n as f32;
+                res.push(((m - mean) / (sd / (n as f32).sqrt()), ph, ppm, m));
+            }
+        }
+        res.sort_by(|a, b| b.0.total_cmp(&a.0));
+        eprintln!(
+            "slot best: mean {mean:.4} sd {sd:.4}; highest {:.3}",
+            best.iter().cloned().fold(0.0, f32::max)
+        );
+        let mut shown: Vec<usize> = Vec::new();
+        for (z, ph, ppm, m) in res {
+            if shown.iter().any(|&s| s.abs_diff(ph) < 6) {
+                continue;
+            }
+            eprintln!(
+                "phase {:7.2} ms  {ppm:+3} ppm  mean quality {m:.4}  {z:.1} sigma",
+                ph as f32 * 0.02
+            );
+            shown.push(ph);
+            if shown.len() == 6 {
+                break;
+            }
+        }
     }
 }

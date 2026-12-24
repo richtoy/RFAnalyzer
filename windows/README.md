@@ -119,7 +119,8 @@ or the **5 GHz** band (36–64, 100–140, 149–165), or scans the whole band.
 - **Devices sending data** (addresses from data frames to an access point, their network and
   highest rate) and **devices looking for networks** (probe requests, with the names they ask for).
 - **OFDM packets by generation**: 802.11a/g, 802.11n, 802.11ac, 802.11ax.
-- **Channel occupancy**: share of time each channel carries packets.
+- **Channel occupancy**: share of time each channel carries energy, Wi-Fi or not, of at least 8 dB
+  above the noise (whatever the detection threshold).
 - **Packet timing**: every burst over the last 20 ms, 100 ms or 1 s, and the latest packets with
   type, rate, addresses, length, duration and the gap before each one.
 
@@ -146,8 +147,18 @@ Tested live (network names and addresses blurred above):
 
 Tips: keep the VGA gain around 30 dB (at very low gain the signal sinks into the HackRF's 8-bit
 quantisation); on 5 GHz switch the RF amplifier on and use an antenna made for 5 GHz. A 2.4 GHz
-antenna was about 13 dB weaker there, and the 5 GHz antenna about 14 dB weaker at 2.4 GHz. Lower the
-threshold to 5 dB for weak networks.
+antenna was about 13 dB weaker there, and the 5 GHz antenna about 14 dB weaker at 2.4 GHz. On 5 GHz
+lower the threshold to 5 dB for weak networks; on a busy 2.4 GHz channel keep it at 8 dB, because
+lower settings run packets together and fewer decode.
+
+**Survey from the command line.** `rfanalyzer.exe --wifi-survey --band 5 --amp --lna 32 --vga 20
+--threshold 5 > survey.txt` visits every channel of a band (or `--channels 1,6,11`) for
+`--dwell-ms` (default 2000) with the same decoder and prints, per channel, the noise floor, clipping,
+occupancy, packets by generation and FCS results, then a table of the access points with the share of
+their beacons that was decoded. `--amp-compare` listens with the RF amplifier off and on in turn and
+gives its gain from the beacons of the same access points. Receive only. The output holds other
+people's network names: keep it private. `--record file.cs8 --channels 11` saves one channel's IQ
+instead, to test the decoder with.
 
 ### BT mode (HackRF)
 ![BT mode on advertising channel 37](docs/rfa-ble.jpg)
