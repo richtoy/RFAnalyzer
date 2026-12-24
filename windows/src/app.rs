@@ -143,6 +143,8 @@ pub struct RfaApp {
     pub pty_rbds: bool,
     applied_scale: f32,
     applied_dark: Option<bool>,
+    /// when the title bar colours were last set (see `window::color_title_bar`)
+    title_bar_set: Option<std::time::Instant>,
     /// --scan N: scans still to run automatically, LNA step between them, quit when done
     pub auto_scans: u32,
     auto_lna_step: i32,
@@ -291,6 +293,7 @@ impl RfaApp {
             pty_rbds: false,
             applied_scale: 0.0,
             applied_dark: None,
+            title_bar_set: None,
             auto_scans: 0,
             auto_lna_step: 0,
             auto_quit: false,
@@ -1424,7 +1427,7 @@ impl RfaApp {
 
     // ------------------------------------------------------------------ UI
 
-    fn apply_look(&mut self, ctx: &egui::Context) {
+    fn apply_look(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
         if (self.s.display.ui_scale - self.applied_scale).abs() > 0.001 {
             ctx.set_zoom_factor(self.s.display.ui_scale);
             self.applied_scale = self.s.display.ui_scale;
@@ -1436,6 +1439,14 @@ impl RfaApp {
                 egui::Theme::Light
             });
             self.applied_dark = Some(self.s.display.dark);
+            self.title_bar_set = None;
+        }
+        // Repeated every second: winit goes back to the Windows theme on any system settings change
+        if self.title_bar_set.is_none_or(|t| t.elapsed().as_secs() >= 1) {
+            if let Some(w) = frame.winit_window() {
+                crate::window::color_title_bar(w, self.s.display.dark);
+            }
+            self.title_bar_set = Some(std::time::Instant::now());
         }
     }
 
@@ -1809,9 +1820,9 @@ pub fn fmt_hz(f: f64) -> String {
 }
 
 impl eframe::App for RfaApp {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
-        self.apply_look(&ctx);
+        self.apply_look(&ctx, frame);
         self.poll_status(&ctx);
         self.shortcuts(&ctx);
         self.check_audio();
