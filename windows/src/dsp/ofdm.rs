@@ -62,6 +62,16 @@ pub struct OfdmFrame {
     pub snr_db: f32,
 }
 
+impl OfdmFrame {
+    /// Duration on the air, in samples: 20 µs of preamble and L-SIG, then 4 µs per symbol. (For
+    /// 802.11n/ac/ax the L-SIG's length is chosen to give the right duration as well.)
+    pub fn samples(&self) -> u64 {
+        // data bits per 4 µs symbol = 4 × the rate in Mbit/s
+        let symbols = (16 + 8 * self.length as u64 + 6).div_ceil(4 * self.rate_mbps.max(1) as u64);
+        400 + 80 * symbols
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum OfdmResult {
     /// no LTF found

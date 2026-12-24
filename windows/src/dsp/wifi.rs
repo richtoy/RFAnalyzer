@@ -8,6 +8,9 @@
 //! 4. DSSS bursts are demodulated at 1 and 2 Mbit/s: Barker despreading, DBPSK/DQPSK,
 //!    descrambling, PLCP header (CRC-16 checked), PSDU and frame check sequence (CRC-32).
 //!    5.5 and 11 Mbit/s (CCK) frames are recognised from their header but not decoded.
+//! 5. the [`Scanner`] goes over the air time in which step 2-4 read nothing and looks for the
+//!    packets' preambles themselves: 802.11b can be read at about the noise level, where no
+//!    power detector sees it, and packets that run together form one burst.
 //!
 //! [`parse_mac`] reads the MAC header and, for beacons and probes, the network name, channel
 //! and security. Beacons and probe requests are normally sent at 1 Mbit/s, which is what
@@ -83,6 +86,12 @@ pub struct DsssFrame {
     /// PSDU bytes including the 4-byte FCS (empty for CCK rates, which are not decoded)
     pub psdu: Vec<u8>,
     pub fcs_ok: bool,
+}
+impl DsssFrame {
+    /// Duration on the air, in samples: preamble, header and PSDU.
+    fn samples(&self) -> u64 {
+        20 * (self.length_us as u64 + if self.short_preamble { 96 } else { 192 })
+    }
 }
 
 /// Noise floor tracking, one step per group of samples: follows quickly downwards, slowly
@@ -185,6 +194,7 @@ pub struct WifiReceiver {
     /// samples with energy on the channel (for channel occupancy), see [`Occupancy`]
     pub busy: u64,
     occupancy: Occupancy,
+    scanner: Scanner,
     since_resum: usize,
 }
 
@@ -215,6 +225,7 @@ impl WifiReceiver {
             captured: Vec::new(),
             busy: 0,
             occupancy: Occupancy::default(),
+            scanner: Scanner::default(),
             since_resum: 0,
         }
     }
@@ -348,6 +359,16 @@ impl WifiReceiver {
         self.below = below;
         self.active = active;
         self.since_resum = since;
+        // look for missed packets up to the burst in progress, which is judged when it ends
+        self.scanner.buf.extend(x.iter().map(|&v| v - dc));
+        let until = if active {
+            // (a step looks at the samples of the next one, too)
+            self.t
+                .saturating_sub((self.burst.len() + SCAN_STEP + STF_WIN) as u64)
+        } else {
+            self.t
+        };
+        self.scanner.run(until, self.ofdm_payload, out);
     }
 
     fn finish(&mut self, out: &mut Vec<Burst>) {
@@ -395,6 +416,26 @@ impl WifiReceiver {
             kind = BurstKind::Other;
             ofdm = None;
         }
+        // what was read here need not be looked for again
+        let read = match (&dsss, &ofdm) {
+            (DsssResult::Frame(f), _) if f.fcs_ok => f.samples(),
+            (_, Some(super::ofdm::OfdmResult::Frame(f))) if f.fcs_ok || !f.payload_read => {
+                f.samples()
+            }
+            (_, Some(super::ofdm::OfdmResult::Frame(f))) if f.partial => f.samples(),
+            _ => 0,
+        };
+        if read > 0 {
+            self.scanner.done.push_back((start, start + read));
+        }
+        let frame = match (&dsss, &ofdm) {
+            (DsssResult::Frame(f), _) if f.fcs_ok => Some(&f.psdu),
+            (_, Some(super::ofdm::OfdmResult::Frame(f))) if f.fcs_ok => Some(&f.psdu),
+            _ => None,
+        };
+        if frame.is_some_and(|f| !self.scanner.first_time(start, read, f)) {
+            return;
+        }
         out.push(Burst {
             start,
             len: core_len,
@@ -404,6 +445,271 @@ impl WifiReceiver {
             ofdm,
         });
     }
+}
+
+// ------------------------------------------------------------------ packets without a burst
+
+/// Samples per step of the scan (60 µs: less than half of a long 802.11b preamble).
+const SCAN_STEP: usize = 1200;
+/// Samples that must be there to read an 802.11b header from anywhere in its preamble (400 µs).
+const SCAN_HEAD: usize = 8000;
+/// Window of the short training field search.
+const STF_WIN: usize = 96;
+
+/// Finds packets by their preambles in the air time where the burst detector led to nothing.
+/// Only frames with a good FCS are reported, so noise cannot add anything to the tables.
+#[derive(Default)]
+struct Scanner {
+    /// samples from index `base` on (DC removed)
+    buf: Vec<C32>,
+    base: u64,
+    /// next sample to look at
+    pos: u64,
+    /// stretches already read by the burst detector, in order
+    done: std::collections::VecDeque<(u64, u64)>,
+    /// an 802.11b header was read at `pos`: wait for this sample, the end of its frame
+    wait: u64,
+    /// start and FCS of the latest frames reported, by the burst detector or from here
+    reported: std::collections::VecDeque<(u64, [u8; 4])>,
+}
+
+impl Scanner {
+    /// Is this frame new? A weak packet can cross the burst detector's threshold only halfway its
+    /// preamble, after it was found here; both then read it. Repeated frames (acknowledgements
+    /// are all alike) cannot overlap, the same one read twice does.
+    fn first_time(&mut self, start: u64, samples: u64, psdu: &[u8]) -> bool {
+        let Some(&fcs) = psdu.last_chunk::<4>() else {
+            return true;
+        };
+        if (self.reported.iter()).any(|r| r.1 == fcs && r.0.abs_diff(start) < samples) {
+            return false;
+        }
+        self.reported.push_back((start, fcs));
+        if self.reported.len() > 32 {
+            self.reported.pop_front();
+        }
+        true
+    }
+
+    /// Scans up to sample `until`; with `on` false only skips ahead (decoder behind).
+    fn run(&mut self, until: u64, on: bool, out: &mut Vec<Burst>) {
+        let have = self.base + self.buf.len() as u64;
+        if !on {
+            self.pos = self.pos.max(until);
+            self.wait = 0;
+        }
+        while self.pos < until && self.pos + (SCAN_STEP + SCAN_HEAD) as u64 <= have {
+            while self.done.front().is_some_and(|d| d.1 <= self.pos) {
+                self.done.pop_front();
+            }
+            // inside a stretch that was read, or so close to it that the 802.11b test, which
+            // looks at half a step, would see the same packet again
+            if let Some(d) =
+                (self.done.front()).filter(|d| d.0 <= self.pos + SCAN_STEP as u64 / 2 + 100)
+            {
+                self.pos = d.1;
+                self.wait = 0;
+                continue;
+            }
+            if self.wait > have {
+                break;
+            }
+            match self.step() {
+                Step::Frame(b, next) => {
+                    let psdu = match (&b.dsss, &b.ofdm) {
+                        (DsssResult::Frame(f), _) => &f.psdu[..],
+                        (_, Some(super::ofdm::OfdmResult::Frame(f))) => &f.psdu[..],
+                        _ => &[],
+                    };
+                    if self.first_time(b.start, b.len as u64, psdu) {
+                        out.push(*b);
+                    }
+                    self.pos = next;
+                }
+                Step::Nothing => self.pos += SCAN_STEP as u64,
+                Step::Wait(end) if end > have => {
+                    self.wait = end;
+                    break;
+                }
+                Step::Wait(_) => self.pos += SCAN_STEP as u64,
+            }
+            self.wait = 0;
+        }
+        let drop = (self.pos.saturating_sub(self.base + 400) as usize).min(self.buf.len());
+        self.buf.drain(..drop);
+        self.base += drop as u64;
+    }
+
+    fn step(&self) -> Step {
+        use super::ofdm::{OfdmKind, OfdmResult, ofdm_demod_opts};
+        let at = (self.pos - self.base) as usize;
+        let x = &self.buf[at..];
+        // ---- OFDM
+        let mut from = 0;
+        while let Some(s) = find_stf(x, from) {
+            // the short training field begins some way into the first window that fits: 80 samples
+            // for a strong packet, 0 for one at the limit (the decoder allows for ±60)
+            let stf = at + s + 50;
+            from = s + STF_WIN;
+            if stf < PRE {
+                continue;
+            }
+            if (self.done.front()).is_some_and(|d| d.0 < self.base + stf as u64 + 200) {
+                break; // already read
+            }
+            let y = &self.buf[stf - PRE..];
+            let y = &y[..y.len().min(60_000)];
+            if let OfdmResult::Frame(f) = ofdm_demod_opts(y, true) {
+                if f.fcs_ok && f.kind == OfdmKind::Legacy {
+                    let len = f.samples() as usize;
+                    let start = self.base + stf as u64;
+                    let b = burst(start, &y[PRE..], len, DsssResult::None, Some(f));
+                    return Step::Frame(Box::new(b), start + len as u64);
+                }
+            }
+        }
+        // ---- 802.11b: the header first, then the whole frame once it is there
+        if !barker_comb(&x[..SCAN_STEP / 2]) {
+            return Step::Nothing;
+        }
+        let DsssResult::Frame(h) = dsss_demod(&x[..SCAN_HEAD]) else {
+            return Step::Nothing;
+        };
+        if h.rate_kbps > 2000 {
+            return Step::Nothing; // CCK: not decoded
+        }
+        let need = SCAN_HEAD + h.length_us as usize * 20;
+        if need > x.len() {
+            return Step::Wait(self.pos + need as u64);
+        }
+        match dsss_demod(&x[..need]) {
+            DsssResult::Frame(f) if f.fcs_ok => {
+                // how much of the preamble was still to come is not known: at least the header
+                let len = (f.length_us as usize + 100) * 20;
+                let b = burst(self.pos, x, len, DsssResult::Frame(f), None);
+                Step::Frame(Box::new(b), self.pos + len as u64)
+            }
+            _ => Step::Nothing,
+        }
+    }
+}
+
+enum Step {
+    Nothing,
+    /// a frame, and where to go on
+    Frame(Box<Burst>, u64),
+    /// nothing can be said before this sample has arrived
+    Wait(u64),
+}
+
+/// A burst for a packet found by its preamble; `x` starts with the packet.
+fn burst(
+    start: u64,
+    x: &[C32],
+    len: usize,
+    dsss: DsssResult,
+    ofdm: Option<super::ofdm::OfdmFrame>,
+) -> Burst {
+    let len = len.min(x.len());
+    let p = x[..len].iter().map(|v| v.norm_sqr()).sum::<f32>() / len.max(1) as f32;
+    Burst {
+        start,
+        len,
+        power_db: 10.0 * p.max(1e-20).log10(),
+        kind: if ofdm.is_some() {
+            BurstKind::Ofdm
+        } else {
+            BurstKind::Dsss
+        },
+        dsss,
+        ofdm: ofdm.map(super::ofdm::OfdmResult::Frame),
+    }
+}
+
+/// Where, from `from` on and within the scan step, a signal that repeats every 0.8 µs (the
+/// short training field) begins.
+fn find_stf(x: &[C32], from: usize) -> Option<usize> {
+    const N: usize = STF_WIN / G;
+    let end = SCAN_STEP + STF_WIN;
+    if from + STF_WIN >= end {
+        return None;
+    }
+    // correlation with the signal 16 samples later, and energy, per group of G samples; every
+    // other sample is enough
+    let x = &x[from..end + 16];
+    let g: Vec<(C32, f32)> = (x[..end - from].chunks_exact(G))
+        .zip(x[16..].chunks_exact(G))
+        .map(|(a, b)| {
+            let (a0, a1, b0, b1) = (a[0], a[2], b[0], b[2]);
+            (
+                a0 * b0.conj() + a1 * b1.conj(),
+                0.5 * (a0.norm_sqr() + a1.norm_sqr() + b0.norm_sqr() + b1.norm_sqr()),
+            )
+        })
+        .collect();
+    if g.len() <= N {
+        return None;
+    }
+    let (mut c, mut e) = (C32::new(0.0, 0.0), 0f32);
+    let mut before = true; // the signal must begin here, not be there from the start
+    for j in 0..g.len() {
+        c += g[j].0;
+        e += g[j].1;
+        if j >= N {
+            c -= g[j - N].0;
+            e -= g[j - N].1;
+        }
+        if j + 1 >= N {
+            let hit = c.norm_sqr() > 0.36 * e * e;
+            if hit && !before {
+                return Some(from + (j + 1 - N) * G);
+            }
+            before = hit;
+        }
+    }
+    None
+}
+
+/// Does the Barker correlation repeat every 1 µs over the first 24 symbols (an 802.11b
+/// preamble)? A cheap version of [`acquire`].
+fn barker_comb(x: &[C32]) -> bool {
+    const SYMS: usize = 24;
+    const N: usize = 22 * SYMS;
+    // chip sums at 22 MS/s, real and imaginary parts apart so that the loops below vectorise;
+    // the 20 → 22 MS/s interpolation repeats every 10 samples in, 11 out
+    let (mut re, mut im) = ([0f32; N + 33], [0f32; N + 33]);
+    for (j, w) in x.windows(11).step_by(10).take((N + 33) / 11).enumerate() {
+        for m in 0..11 {
+            let i = (m * 10) / 11;
+            let f = (m * 10 % 11) as f32 / 11.0;
+            let v = w[i] * (1.0 - f) + w[(i + 1).min(10)] * f;
+            re[11 * j + m] = v.re;
+            im[11 * j + m] = v.im;
+        }
+    }
+    for v in [&mut re, &mut im] {
+        for i in 0..N + 32 {
+            v[i] += v[i + 1];
+        }
+    }
+    // Barker correlation at every sample
+    let (mut cr, mut ci) = ([0f32; N], [0f32; N]);
+    for (k, &b) in BARKER.iter().enumerate() {
+        for ((o, v), (p, w)) in
+            (cr.iter_mut().zip(&re[2 * k..])).zip(ci.iter_mut().zip(&im[2 * k..]))
+        {
+            *o += b * v;
+            *p += b * w;
+        }
+    }
+    let mut acc = [0f32; 22];
+    for (r, i) in cr.chunks_exact(22).zip(ci.chunks_exact(22)) {
+        for ph in 0..22 {
+            acc[ph] += (r[ph] * r[ph] + i[ph] * i[ph]).sqrt();
+        }
+    }
+    let peak = acc.iter().fold(0f32, |a, &b| a.max(b));
+    peak >= 1.8 * acc.iter().sum::<f32>() / 22.0
 }
 
 /// OFDM or DSSS? `x` starts PRE samples before the detected start.
@@ -1198,6 +1504,59 @@ pub mod tests {
         x
     }
 
+    fn frames(b: &[Burst]) -> Vec<String> {
+        let mut v: Vec<_> = b
+            .iter()
+            .filter_map(|b| match (&b.dsss, &b.ofdm) {
+                (DsssResult::Frame(f), _) if f.fcs_ok => parse_mac(&f.psdu)?.ssid,
+                (_, Some(crate::dsp::ofdm::OfdmResult::Frame(f))) if f.fcs_ok => {
+                    parse_mac(&f.psdu)?.ssid
+                }
+                _ => None,
+            })
+            .collect();
+        v.sort();
+        v
+    }
+
+    #[test]
+    fn beacon_below_the_threshold_is_read_once() {
+        // 4 dB above the noise, detector at 8 dB: found by its preamble; at 5 dB maybe by both
+        let psdu = beacon_psdu("weak", [2, 0, 0, 0, 0, 7], 6);
+        let mut x = dsss_packet(&psdu, false, 20_000.0, 4.0, 0.3, 11);
+        // the scanner needs some samples after the packet
+        let tail: Vec<C32> = x[..1500].iter().cycle().take(20_000).copied().collect();
+        x.extend(tail);
+        for threshold in [8.0, 5.0] {
+            let mut rx = WifiReceiver::new(threshold);
+            let mut out = Vec::new();
+            for b in x.chunks(4096) {
+                rx.process(b, &mut out);
+            }
+            assert_eq!(frames(&out), ["weak"], "threshold {threshold}");
+        }
+    }
+
+    #[test]
+    fn packets_that_run_together_are_both_read() {
+        use crate::dsp::ofdm::tests::{channel, ofdm_packet};
+        // a weak OFDM packet with a stronger one starting before it ends: one burst
+        let a = ofdm_packet(&beacon_psdu("first", [2, 0, 0, 0, 0, 1], 6), 6);
+        let b = ofdm_packet(&beacon_psdu("second", [2, 0, 0, 0, 0, 2], 6), 6);
+        let at = a.len() - 400;
+        let mut s: Vec<C32> = a.iter().map(|v| v * 0.1).collect();
+        s.resize(at + b.len() + 12_000, C32::new(0.0, 0.0));
+        for (k, v) in b.iter().enumerate() {
+            s[at + k] += v;
+        }
+        let out = run(&channel(&s, 20_000.0, 30.0, 8));
+        assert!(
+            frames(&out).contains(&"second".to_string()),
+            "{:?}",
+            frames(&out)
+        );
+    }
+
     #[test]
     fn ofdm_packet_is_recognised() {
         use crate::dsp::ofdm::tests::{channel, ofdm_packet};
@@ -1381,6 +1740,120 @@ mod micro {
             q("centre MHz", |v| v.1);
             q("rms width MHz", |v| v.2);
             q("level dBFS", |v| v.3);
+        }
+    }
+
+    /// Every 802.11b packet with a readable header in a recording, whatever its level: tries to
+    /// decode from each 40 µs step where the Barker correlation shows a symbol comb. Lists the
+    /// beacons per access point, next to what the receiver finds.
+    ///
+    /// RFA_WIFI=file.cs8 cargo test --release dsss_search -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn dsss_search() {
+        use crate::dsp::ofdm::OfdmResult;
+        use std::collections::BTreeMap;
+        let Ok(p) = std::env::var("RFA_WIFI") else {
+            return;
+        };
+        let mut x: Vec<C32> = std::fs::read(p)
+            .unwrap()
+            .chunks_exact(2)
+            .map(|c| C32::new(c[0] as i8 as f32 / 128.0, c[1] as i8 as f32 / 128.0))
+            .collect();
+        let seconds = x.len() as f64 / FS;
+        // access point → beacons found by: receiver at 8 dB, at 5 dB, search
+        let mut table: BTreeMap<[u8; 6], (String, [u32; 3])> = BTreeMap::new();
+        let mut note = |psdu: &[u8], who: usize| {
+            if let Some(m) = parse_mac(psdu).filter(|m| m.name == "Beacon") {
+                let e = table.entry(m.addr2.unwrap()).or_default();
+                e.0 = m.ssid.unwrap_or_default();
+                e.1[who] += 1;
+            }
+        };
+        let mut good = [0; 3];
+        for (who, thr) in [8.0, 5.0].into_iter().enumerate() {
+            let mut rx = WifiReceiver::new(thr);
+            let mut out = Vec::new();
+            for b in x.chunks(131_072) {
+                rx.process(b, &mut out);
+            }
+            let mut seen = std::collections::HashSet::new();
+            for b in &out {
+                let psdu = match (&b.dsss, &b.ofdm) {
+                    (DsssResult::Frame(f), _) if f.fcs_ok => {
+                        good[who] += 1;
+                        &f.psdu
+                    }
+                    (_, Some(OfdmResult::Frame(f))) if f.fcs_ok => &f.psdu,
+                    _ => continue,
+                };
+                // beacons carry a timestamp, so no two are alike
+                let beacon = parse_mac(psdu).is_some_and(|m| m.name == "Beacon");
+                assert!(
+                    !beacon || seen.insert(psdu.clone()),
+                    "beacon reported twice"
+                );
+                note(psdu, who);
+            }
+        }
+        for b in x.chunks_mut(131_072) {
+            let m = b.iter().fold(C32::new(0.0, 0.0), |a, v| a + v) / b.len() as f32;
+            b.iter_mut().for_each(|v| *v -= m);
+        }
+        let (x, nt) = (&x, 12);
+        let part = x.len().div_ceil(nt);
+        let found: Vec<(usize, DsssFrame)> = std::thread::scope(|s| {
+            let hs: Vec<_> = (0..nt)
+                .map(|k| {
+                    s.spawn(move || {
+                        let (mut at, end) = (k * part, ((k + 1) * part).min(x.len()));
+                        let mut out = Vec::new();
+                        while at < end {
+                            let w = &x[at..(at + 400_000).min(x.len())];
+                            match dsss_demod(&w[..w.len().min(8_000)]) {
+                                DsssResult::Frame(_) => match dsss_demod(w) {
+                                    DsssResult::Frame(f) => {
+                                        let step = if f.fcs_ok {
+                                            f.length_us as usize * 20
+                                        } else {
+                                            1_000
+                                        };
+                                        out.push((at, f));
+                                        at += step.max(1_000);
+                                    }
+                                    _ => at += 800,
+                                },
+                                _ => at += 800,
+                            }
+                        }
+                        out
+                    })
+                })
+                .collect();
+            hs.into_iter().flat_map(|h| h.join().unwrap()).collect()
+        });
+        let mut seen: Vec<Vec<u8>> = Vec::new();
+        for (_, f) in found.iter().filter(|f| f.1.fcs_ok) {
+            if !seen.contains(&f.psdu) || f.psdu.len() < 20 {
+                good[2] += 1;
+                note(&f.psdu, 2);
+                seen.push(f.psdu.clone());
+            }
+        }
+        eprintln!(
+            "good 802.11b frames: receiver 8 dB {}, 5 dB {}, search {}",
+            good[0], good[1], good[2]
+        );
+        for (mac, (name, n)) in &table {
+            eprintln!(
+                "  {} {name:32} beacons {:3} {:3} {:3} of about {:.0}",
+                fmt_mac(mac),
+                n[0],
+                n[1],
+                n[2],
+                seconds / 0.1024
+            );
         }
     }
 }

@@ -534,7 +534,8 @@ impl Decoder {
     fn wifi_burst(&mut self, b: &Burst, t: f64, dur: f64, ch: u8) {
         use crate::dsp::ofdm::{OfdmKind, OfdmResult};
         let gap_us = ((t - self.last_burst_end) * 1e6).max(0.0) as f32;
-        self.last_burst_end = t + dur;
+        // (packets found by their preamble arrive a little late, so not always in order)
+        self.last_burst_end = self.last_burst_end.max(t + dur);
         self.burst_count_window.push_back(t);
         while self
             .burst_count_window
