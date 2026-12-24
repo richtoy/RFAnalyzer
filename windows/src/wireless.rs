@@ -303,6 +303,7 @@ pub struct ClassicNet {
 struct ClassicTrack {
     net: Piconet,
     with_header: u64,
+    with_payload: u64,
     rssi_db: f32,
     last_s: f64,
     kinds: [u64; 16],
@@ -316,6 +317,7 @@ impl ClassicTrack {
         Self {
             net: Piconet::new(),
             with_header: 0,
+            with_payload: 0,
             rssi_db: 0.0,
             last_s: 0.0,
             kinds: [0; 16],
@@ -335,6 +337,7 @@ impl ClassicTrack {
         };
         self.last_s = t;
         self.with_header += p.header.is_some() as u64;
+        self.with_payload += (p.dur_us > btclassic::BARE_US) as u64;
         if let Some(k) = self.net.add(p) {
             self.kinds[k as usize & 15] += 1;
         }
@@ -355,6 +358,7 @@ impl ClassicTrack {
             state: match lap {
                 btclassic::LAP_INQUIRY | btclassic::LAP_INQUIRY_LIMITED => "Looking for devices",
                 _ if self.with_header * 5 < self.net.packets => "Calling this device",
+                _ if self.with_payload * 10 < self.with_header => "Idle connection",
                 _ => "Connection",
             },
             packets: self.net.packets,

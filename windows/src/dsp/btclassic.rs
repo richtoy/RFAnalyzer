@@ -23,6 +23,8 @@ pub const CHANNELS: usize = 20;
 /// 20 MS/s in, one output sample per channel for every 10 in.
 const HOP: usize = 10;
 const TAPS: usize = 5 * CHANNELS;
+/// Hops the filter bank handles together.
+const BATCH: usize = 32;
 /// Channel sample rate, per microsecond (and per bit).
 const SPS: usize = 2;
 /// Bits needed from a burst's start: preamble 4, sync word 64, trailer 4, header 54.
@@ -144,30 +146,42 @@ impl ClassicReceiver {
     /// Processes 20 MS/s samples and appends the packets found.
     pub fn process(&mut self, x: &[C32], out: &mut Vec<ClassicPacket>) {
         self.x.extend_from_slice(x);
-        let mut at = 0;
-        let mut f = [C32::new(0.0, 0.0); CHANNELS];
-        while at + TAPS <= self.x.len() {
-            // fold the windowed samples onto 20 points: the FFT of that is one sample per channel
-            f.fill(C32::new(0.0, 0.0));
-            let w = &self.x[at..at + TAPS];
-            for (x, h) in w
-                .chunks_exact(CHANNELS)
-                .zip(self.taps.chunks_exact(CHANNELS))
-            {
-                for i in 0..CHANNELS {
-                    f[i] += x[i] * h[i];
+        let hops = (self.x.len() + HOP).saturating_sub(TAPS) / HOP;
+        let at = hops * HOP;
+        for y in &mut self.y {
+            y.reserve(hops);
+        }
+        // Fold the windowed samples of each hop onto 20 points: the FFT of that is one sample per
+        // channel. Some hops go through each step together: faster, and still inside the cache.
+        let mut f = [C32::new(0.0, 0.0); BATCH * CHANNELS];
+        for first in (0..hops).step_by(BATCH) {
+            let n = BATCH.min(hops - first);
+            for (hop, f) in f.chunks_exact_mut(CHANNELS).take(n).enumerate() {
+                let w: &[C32; TAPS] = self.x[(first + hop) * HOP..][..TAPS].try_into().unwrap();
+                for (i, f) in f.iter_mut().enumerate() {
+                    let (mut re, mut im) = (0.0, 0.0);
+                    for k in 0..TAPS / CHANNELS {
+                        let h = self.taps[i + k * CHANNELS];
+                        re += w[i + k * CHANNELS].re * h;
+                        im += w[i + k * CHANNELS].im * h;
+                    }
+                    *f = C32::new(re, im);
                 }
             }
-            self.fft.process_with_scratch(&mut f, &mut self.scratch);
+            let f = &mut f[..n * CHANNELS];
+            self.fft.process_with_scratch(f, &mut self.scratch);
             // each hop is half an FFT length: odd bins turn by 180° per hop
-            let odd = self.hops & 1 == 1;
-            for (k, v) in f.iter().enumerate() {
-                let v = if odd && k & 1 == 1 { -v } else { *v };
-                self.y[(k + CHANNELS / 2) % CHANNELS].push(v);
+            for (hop, f) in f.chunks_exact_mut(CHANNELS).enumerate() {
+                if (self.hops + (first + hop) as u64) & 1 == 1 {
+                    f.iter_mut().skip(1).step_by(2).for_each(|v| *v = -*v);
+                }
             }
-            self.hops += 1;
-            at += HOP;
+            for k in 0..CHANNELS {
+                self.y[(k + CHANNELS / 2) % CHANNELS]
+                    .extend((0..n).map(|hop| f[hop * CHANNELS + k]));
+            }
         }
+        self.hops += hops as u64;
         self.x.drain(..at);
 
         let from = out.len();
@@ -376,15 +390,19 @@ fn packet_type(data: u32) -> u8 {
     ((data >> 3) & 15) as u8
 }
 
+/// Bursts shorter than this, as measured, are access code and header without payload (126 µs); the
+/// shortest packet with a payload is 171 µs.
+pub const BARE_US: f32 = 158.0;
+
 /// Can a packet of this type last this long? NULL and POLL are access code and header alone,
 /// 126 µs; the others have a payload of up to 1, 3 (types 10–13) or 5 slots.
 fn plausible(kind: u8, dur_us: f32) -> bool {
     match kind {
-        0 | 1 => dur_us < 148.0,
+        0 | 1 => dur_us < BARE_US,
         2 => (340.0..400.0).contains(&dur_us),
-        3..=9 => (148.0..420.0).contains(&dur_us),
-        10..=13 => (148.0..1700.0).contains(&dur_us),
-        _ => dur_us >= 148.0,
+        3..=9 => (BARE_US..420.0).contains(&dur_us),
+        10..=13 => (BARE_US..1700.0).contains(&dur_us),
+        _ => dur_us >= BARE_US,
     }
 }
 
@@ -461,7 +479,7 @@ impl Piconet {
         }
         self.ref_us = p.t_us;
         self.phases
-            .sort_by_key(|f| std::cmp::Reverse((f.hits, f.fits)));
+            .sort_by_key(|f| std::cmp::Reverse((f.fits, f.hits)));
         // Several misses in a row: the first header was damaged, so every phase started from a wrong
         // UAP, or samples were lost and the slots no longer add up. Start again.
         let (data, check) = read(self.phases[0].clk);
@@ -489,14 +507,16 @@ impl Piconet {
 
     /// Does one clock phase stand out?
     ///
-    /// Checksum and whitening are both linear, so the phase 32 slots away from the right one always
-    /// passes too, with another UAP and other packet types (POLL and DM1 swap places, for example).
-    /// The packet lengths decide between these two.
+    /// The checksum alone can't tell: checksum and whitening are both linear, so the phase 32 slots
+    /// away from the right one always passes too, and on an idle link, polled in the same slot of
+    /// the cycle every time, all phases do. Each gives other packet types, though (POLL and DM1 swap
+    /// places, for example), and those have to go with the packets' lengths.
+    /// A link that never leaves its slot can stay undecided even so.
     fn locked(&self) -> bool {
-        let Some([a, b, c]) = self.phases.first_chunk::<3>() else {
+        let Some([a, b]) = self.phases.first_chunk::<2>() else {
             return false;
         };
-        a.hits >= 6 && a.hits >= c.hits + 4 && a.fits >= b.fits + 3
+        a.fits >= 6 && a.fits >= b.fits + 4
     }
 }
 
@@ -628,6 +648,62 @@ pub mod tests {
             rx.process(&x, &mut out);
         }
         assert!(out.is_empty(), "{out:?}");
+    }
+
+    /// cargo test --release classic_speed -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn classic_speed() {
+        let x = piconet_signal(0x3A5C71, 0x5E, 23, 530, 8.0);
+        let secs = x.len() as f64 / 20e6;
+        let mut rx = ClassicReceiver::new();
+        let mut out = Vec::new();
+        let t0 = std::time::Instant::now();
+        for b in x.chunks(131_072) {
+            rx.process(b, &mut out);
+        }
+        let took = t0.elapsed().as_secs_f64();
+        eprintln!("load {:.0} %, {} packets", 100.0 * took / secs, out.len());
+    }
+
+    /// An idle link: the master polls in the same slot of the 64-slot cycle every time, the slave
+    /// answers in the next one. The checksum fits every clock phase then; the types don't.
+    #[test]
+    fn idle_connection() {
+        let (lap, uap) = (0x3A5C71, 0x5E);
+        let mut net = Piconet::new();
+        let mut kinds = Vec::new();
+        for i in 0..40 {
+            for (clk, kind) in [(20u8, 1u32), (21, 0)] {
+                let data = 1 | kind << 3;
+                let slot = i * 64 + clk as i64;
+                kinds.extend(net.add(&ClassicPacket {
+                    t_us: slot as f64 * 625.0,
+                    channel: 3,
+                    lap,
+                    header: Some((data | (hec(data, uap) as u32) << 10) ^ header_whitening(clk)),
+                    rssi_db: -40.0,
+                    dur_us: 128.0,
+                }));
+            }
+        }
+        // four clock phases fit such a link perfectly, so nothing may be claimed
+        assert_eq!(net.uap(), None);
+        assert!(kinds.is_empty());
+        // polls in other slots settle it
+        for i in 0..12 {
+            let clk = (20 + 5 * i) as u8 & 63;
+            let data = 1 | 1 << 3;
+            net.add(&ClassicPacket {
+                t_us: (40 * 64 + 20 + 5 * i) as f64 * 625.0,
+                channel: 3,
+                lap,
+                header: Some((data | (hec(data, uap) as u32) << 10) ^ header_whitening(clk)),
+                rssi_db: -40.0,
+                dur_us: 128.0,
+            });
+        }
+        assert_eq!(net.uap(), Some(uap));
     }
 
     /// RFA_BLE=recording.cs8 cargo test --release classic_recording -- --ignored --nocapture
