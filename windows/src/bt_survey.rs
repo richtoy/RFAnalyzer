@@ -133,7 +133,7 @@ fn survey(o: &Opts) -> Result<(), String> {
             ble_dwell_ms: 0,
         },
     );
-    println!("  ch    MHz  clip%  packets  /s      bad CRC");
+    println!("  ch    MHz  noise  clip%  packets  /s      bad CRC");
     let mut status = BleStatus::default();
     for &ch in &o.channels {
         radio.tune(tune_freq(ch), o.amp)?;
@@ -150,8 +150,9 @@ fn survey(o: &Opts) -> Result<(), String> {
         status = drain(&radio, &shared)?;
         let (ok, bad, secs) = status.per_channel[(ch - 37) as usize];
         println!(
-            "  {ch}   {}  {:>5.2}  {ok:>7}  {:>6.1}  {bad:>7}",
+            "  {ch}   {}  {:>5.1}  {:>5.2}  {ok:>7}  {:>6.1}  {bad:>7}",
             ble::adv_freq(ch) / 1_000_000,
+            status.noise_db,
             100.0 * clipped as f32 / looked.max(1) as f32,
             ok as f64 / secs.max(1e-9),
         );
@@ -164,18 +165,19 @@ fn survey(o: &Opts) -> Result<(), String> {
         status.devices.len()
     );
     println!(
-        "address              type  dBFS  packets  37/38/39        interval  kinds / maker / services / name"
+        "address              k    dBFS  packets  37/38/39        interval  kinds / what / maker / services / name"
     );
     for d in &status.devices {
         println!(
-            "{}  {}  {:>6.1}  {:>7}  {:<14}  {:>5.0} ms  {} / {} / {} / {}",
+            "{}  {}  {:>6.1}  {:>7}  {:<14}  {:>5.0} ms  {} / {} / {} / {} / {}",
             ble::fmt_addr(&d.addr),
-            if d.random { "rand" } else { "publ" },
+            ble::addr_kind(&d.addr, d.random).0,
             d.rssi_db,
             d.count,
             format!("{}/{}/{}", d.per_ch[0], d.per_ch[1], d.per_ch[2]),
             d.interval_ms,
             d.kinds.join(" "),
+            d.what.unwrap_or("-"),
             d.company.as_deref().unwrap_or("-"),
             if d.services.is_empty() {
                 "-".into()

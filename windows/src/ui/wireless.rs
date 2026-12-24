@@ -9,7 +9,7 @@
 //! `self.ble`); only the controls write to the settings.
 
 use crate::app::RfaApp;
-use crate::dsp::ble::fmt_addr;
+use crate::dsp::ble::{addr_kind, fmt_addr};
 use crate::dsp::wifi::{band_channels, channel_freq, fmt_mac};
 use crate::settings::SourceKind;
 use crate::wireless::{BleStatus, WifiStatus};
@@ -486,31 +486,31 @@ impl RfaApp {
         ble_timeline(ui, &s);
         ui.separator();
 
-        ui.label(RichText::new(format!("Devices ({})", s.devices.len())).strong()).on_hover_text("From ADV_IND, ADV_NONCONN_IND, ADV_SCAN_IND and SCAN_RSP packets. Phones change their random address every 15 minutes or so, so one phone can appear more than once.");
+        ui.label(RichText::new(format!("Devices ({})", s.devices.len())).strong()).on_hover_text("From ADV_IND, ADV_NONCONN_IND, ADV_SCAN_IND and SCAN_RSP packets. The letter after the address: P = public, S = static random, R and N = private, changing every 15 minutes or so, so one phone can appear more than once. SNR: signal over the noise in the packet's bandwidth.");
         if s.devices.is_empty() {
             ui.label(RichText::new("None yet.").weak());
         } else {
             egui::Grid::new("bledev")
                 .striped(true)
-                .num_columns(8)
+                .num_columns(9)
                 .spacing([10.0, 2.0])
                 .show(ui, |ui| {
                     hdr(
                         ui,
                         &[
-                            "Address", "Name", "Maker", "Signal", "Packets", "Interval", "Seen",
-                            "Kind",
+                            "Address", "Name", "Maker", "What", "SNR", "Packets", "Interval",
+                            "Seen", "Kind",
                         ],
                     );
                     for d in s.devices.iter().take(80) {
                         let r = ui.label(mono(format!(
                             "{} {}",
                             fmt_addr(&d.addr),
-                            if d.random { "R" } else { "P" }
+                            addr_kind(&d.addr, d.random).0
                         )));
                         r.on_hover_text(format!(
-                            "{} address\nfrequency error {:+.1} kHz{}{}",
-                            if d.random { "Random" } else { "Public" },
+                            "{}\nfrequency error {:+.1} kHz{}{}",
+                            addr_kind(&d.addr, d.random).1,
                             d.cfo_khz,
                             d.tx_power
                                 .map(|p| format!("\nTX power {p} dBm"))
@@ -528,7 +528,9 @@ impl RfaApp {
                                 .unwrap_or(RichText::new("—").weak()),
                         );
                         ui.label(d.company.clone().unwrap_or_default());
-                        ui.label(format!("{:.0} dB", d.rssi_db));
+                        ui.label(d.what.unwrap_or_default());
+                        ui.label(format!("{:.0} dB", d.rssi_db - s.noise_db))
+                            .on_hover_text(format!("{:.0} dBFS", d.rssi_db));
                         ui.label(d.count.to_string()).on_hover_text(format!(
                             "37: {}  38: {}  39: {}",
                             d.per_ch[0], d.per_ch[1], d.per_ch[2]
@@ -553,13 +555,16 @@ impl RfaApp {
             .show(ui, |ui| {
                 hdr(
                     ui,
-                    &["Time", "Ch", "Type", "Address", "Name", "Length", "Signal"],
+                    &["Time", "Ch", "Type", "Address", "Name", "Length", "SNR"],
                 );
                 for p in s.packets.iter().take(60) {
                     ui.label(mono(format!("{:9.3}", p.t)));
                     ui.label(p.channel.to_string());
                     ui.label(if p.crc_ok {
-                        RichText::new(p.pdu)
+                        RichText::new(match p.aux {
+                            Some(a) => format!("{} → ch {} ({})", p.pdu, a.channel, a.phy),
+                            None => p.pdu.to_string(),
+                        })
                     } else {
                         RichText::new(p.pdu).color(BAD)
                     });
@@ -569,8 +574,11 @@ impl RfaApp {
                         r.on_hover_text(format!("from/to {}", fmt_addr(&peer)));
                     }
                     ui.label(p.name.clone().unwrap_or_default());
-                    ui.label(format!("{} B", p.bytes));
-                    ui.label(format!("{:.0} dB", p.rssi_db));
+                    let len = ui.label(format!("{} B", p.bytes));
+                    if p.fixed > 0 {
+                        len.on_hover_text(format!("{} uncertain bit(s) corrected", p.fixed));
+                    }
+                    ui.label(format!("{:.0} dB", p.rssi_db - s.noise_db));
                     ui.end_row();
                 }
             });

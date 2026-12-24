@@ -215,6 +215,8 @@ pub struct BleDevice {
     pub random: bool,
     pub name: Option<String>,
     pub company: Option<String>,
+    /// kind of device, where its data tells
+    pub what: Option<&'static str>,
     pub services: Vec<String>,
     /// PDU types seen
     pub kinds: Vec<&'static str>,
@@ -238,8 +240,12 @@ pub struct BlePacketRow {
     pub addr: Option<[u8; 6]>,
     pub peer: Option<[u8; 6]>,
     pub name: Option<String>,
+    /// extended advertising: where the data is sent
+    pub aux: Option<ble::AuxPtr>,
     pub rssi_db: f32,
     pub crc_ok: bool,
+    /// bits corrected
+    pub fixed: u8,
     pub bytes: usize,
 }
 
@@ -253,6 +259,8 @@ pub struct BleStatus {
     pub devices: Vec<BleDevice>,
     /// newest first
     pub packets: Vec<BlePacketRow>,
+    /// noise floor in a packet's bandwidth on the current channel, dBFS
+    pub noise_db: f32,
     /// per advertising channel 37/38/39: (good packets, CRC errors, seconds listened)
     pub per_channel: [(u64, u64, f64); 3],
     /// (time, channel, rssi) of good packets, last 10 s
@@ -812,8 +820,10 @@ impl Decoder {
                 addr: None,
                 peer: None,
                 name: None,
+                aux: None,
                 rssi_db: p.rssi_db,
                 crc_ok: false,
+                fixed: 0,
                 bytes: p.payload.len(),
             });
             self.ble_rows.truncate(300);
@@ -829,8 +839,10 @@ impl Decoder {
             addr: a.adv_addr,
             peer: a.peer_addr,
             name: a.name.clone(),
+            aux: a.aux,
             rssi_db: p.rssi_db,
             crc_ok: true,
+            fixed: p.fixed,
             bytes: p.payload.len(),
         });
         self.ble_rows.truncate(300);
@@ -866,6 +878,9 @@ impl Decoder {
                     .map(|s| s.to_string())
                     .unwrap_or(format!("0x{c:04X}")),
             );
+        }
+        if a.what.is_some() {
+            d.what = a.what;
         }
         for u in a.uuids16 {
             let s = ble::service_name(u)
@@ -969,6 +984,7 @@ impl Decoder {
                     now: self.clock,
                     devices,
                     packets: self.ble_rows.iter().take(200).cloned().collect(),
+                    noise_db: self.ble_rx.as_ref().map(|r| r.noise_db()).unwrap_or(-100.0),
                     per_channel: self.ble_per_ch,
                     timeline: self.ble_timeline.iter().copied().collect(),
                     dropped_blocks: dropped,
@@ -1124,7 +1140,7 @@ mod tests {
         assert_eq!(b.devices.len(), 1);
         let dev = &b.devices[0];
         assert_eq!(dev.name.as_deref(), Some("ESP32"));
-        assert_eq!(dev.company.as_deref(), Some("Espressif"));
+        assert_eq!(dev.company.as_deref(), Some("Espressif Systems (Shanghai)"));
         assert!(dev.random);
         assert!(dev.count >= 3);
         assert!(

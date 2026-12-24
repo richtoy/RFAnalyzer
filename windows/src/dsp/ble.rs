@@ -545,7 +545,121 @@ pub struct AdvInfo {
     pub company: Option<u16>,
     pub tx_power: Option<i8>,
     pub uuids16: Vec<u16>,
+    /// what kind of device or message this is, where the data tells
+    pub what: Option<&'static str>,
     pub flags: Option<u8>,
+    /// ADV_EXT_IND: where the actual advertisement is sent
+    pub aux: Option<AuxPtr>,
+}
+
+/// Pointer from an ADV_EXT_IND to the packet with the data, on one of the 37 other channels.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AuxPtr {
+    pub channel: u8,
+    /// "1M", "2M" or "coded"
+    pub phy: &'static str,
+}
+
+/// Reads an extended advertising header (ADV_EXT_IND).
+fn parse_extended(b: &[u8], a: &mut AdvInfo) {
+    let Some(&first) = b.first() else { return };
+    let Some(h) = b.get(1..1 + (first & 0x3F) as usize) else {
+        return;
+    };
+    let Some(&flags) = h.first() else { return };
+    let has = |bit: u8| flags & (1 << bit) != 0;
+    let mut at = 1;
+    if has(0) {
+        a.adv_addr = addr_at(h, at);
+        at += 6;
+    }
+    if has(1) {
+        a.peer_addr = addr_at(h, at);
+        at += 6;
+    }
+    // CTE info, advertising data info
+    at += has(2) as usize + 2 * has(3) as usize;
+    if has(4) {
+        if let Some(p) = h.get(at..at + 3) {
+            a.aux = Some(AuxPtr {
+                channel: p[0] & 0x3F,
+                phy: ["1M", "2M", "coded"]
+                    .get((p[2] >> 5) as usize)
+                    .unwrap_or(&"?"),
+            });
+        }
+        at += 3;
+    }
+    at += 18 * has(5) as usize; // SyncInfo
+    if has(6) {
+        a.tx_power = h.get(at).map(|&v| v as i8);
+    }
+}
+
+/// What manufacturer data says about its sender. The formats are the makers' own; the meanings
+/// come from published analyses (Apple) and documentation (Microsoft MS-CDP, Swift Pair).
+fn manufacturer_kind(company: u16, d: &[u8]) -> Option<&'static str> {
+    match (company, *d.first()?) {
+        (0x004C, 0x02) if d.get(1) == Some(&0x15) => Some("iBeacon"),
+        (0x004C, 0x05) => Some("AirDrop"),
+        (0x004C, 0x06) => Some("HomeKit accessory"),
+        (0x004C, 0x07) => Some("AirPods / Beats"),
+        (0x004C, 0x09) => Some("AirPlay receiver"),
+        (0x004C, 0x0C | 0x0F | 0x10) => Some("iPhone / iPad / Mac / Watch"),
+        (0x004C, 0x12) => Some("Find My tag or device"),
+        (0x0006, 0x01) => Some(match d.get(1)? & 0x1F {
+            1 => "Xbox",
+            8 => "Android phone with Microsoft apps",
+            9 => "Windows desktop",
+            14 => "Surface Hub",
+            15 => "Windows laptop",
+            16 => "Windows tablet",
+            _ => "Windows device",
+        }),
+        (0x0006, 0x03) => Some("Swift Pair accessory"),
+        _ => None,
+    }
+}
+
+/// What a service UUID says about its sender.
+fn service_kind(uuid: u16) -> Option<&'static str> {
+    Some(match uuid {
+        0x180D => "Heart rate sensor",
+        0x1812 => "Keyboard / mouse / remote",
+        0x181A => "Environment sensor",
+        0xFCB2 => "Tracker away from its owner",
+        0xFCD2 => "BTHome sensor",
+        0xFD5A => "Samsung SmartTag",
+        0xFD6F => "Exposure notification",
+        0xFE2C => "Fast Pair accessory",
+        0xFEAA => "Eddystone beacon",
+        0xFEED => "Tile tracker",
+        0xFEF3 => "Android phone (Nearby)",
+        0xFFF6 => "Matter device",
+        _ => return None,
+    })
+}
+
+/// What kind of address this is, as a letter for the table and in words.
+pub fn addr_kind(addr: &[u8; 6], random: bool) -> (&'static str, &'static str) {
+    if !random {
+        return ("P", "Public address: fixed, its first half tells the maker");
+    }
+    match addr[0] >> 6 {
+        3 => (
+            "S",
+            "Static random address: the same at least until the device restarts",
+        ),
+        1 => (
+            "R",
+            "Private address: changes every 15 minutes or so; only paired devices recognise it",
+        ),
+        0 => (
+            "N",
+            "Private address that nobody can recognise; changes regularly",
+        ),
+        _ => ("?", "Random address of an undefined kind"),
+    }
 }
 
 fn addr_at(b: &[u8], at: usize) -> Option<[u8; 6]> {
@@ -571,79 +685,64 @@ pub fn parse_adv(p: &BlePacket) -> AdvInfo {
             a.adv_addr = addr_at(b, 6);
             None
         }
+        7 => {
+            parse_extended(b, &mut a);
+            None
+        }
         _ => None,
     };
-    if let Some(mut i) = data_at {
-        while i < b.len() {
-            let len = b[i] as usize;
-            if len == 0 || i + 1 + len > b.len() {
-                break;
-            }
-            let t = b[i + 1];
-            let v = &b[i + 2..i + 1 + len];
-            match t {
-                0x01 if !v.is_empty() => a.flags = Some(v[0]),
-                0x02 | 0x03 => a
-                    .uuids16
-                    .extend(v.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]]))),
-                0x08 | 0x09 => {
-                    let s = String::from_utf8_lossy(v)
-                        .trim_end_matches('\0')
-                        .to_string();
-                    if t == 0x09 || a.name.is_none() {
-                        a.name = Some(s);
-                    }
-                }
-                0x0A if !v.is_empty() => a.tx_power = Some(v[0] as i8),
-                0x16 if v.len() >= 2 => a.uuids16.push(u16::from_le_bytes([v[0], v[1]])),
-                0xFF if v.len() >= 2 => a.company = Some(u16::from_le_bytes([v[0], v[1]])),
-                _ => {}
-            }
-            i += 1 + len;
+    let Some(mut i) = data_at else { return a };
+    while i < b.len() {
+        let len = b[i] as usize;
+        if len == 0 || i + 1 + len > b.len() {
+            break;
         }
+        let t = b[i + 1];
+        let v = &b[i + 2..i + 1 + len];
+        match t {
+            0x01 if !v.is_empty() => a.flags = Some(v[0]),
+            0x02 | 0x03 => a
+                .uuids16
+                .extend(v.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]]))),
+            0x08 | 0x09 => {
+                let s = String::from_utf8_lossy(v)
+                    .trim_end_matches('\0')
+                    .to_string();
+                if t == 0x09 || a.name.is_none() {
+                    a.name = Some(s);
+                }
+            }
+            0x0A if !v.is_empty() => a.tx_power = Some(v[0] as i8),
+            0x16 if v.len() >= 2 => a.uuids16.push(u16::from_le_bytes([v[0], v[1]])),
+            0xFF if v.len() >= 2 => {
+                let c = u16::from_le_bytes([v[0], v[1]]);
+                a.company = Some(c);
+                a.what = manufacturer_kind(c, &v[2..]);
+            }
+            _ => {}
+        }
+        i += 1 + len;
     }
+    a.what = a.what.or(a.uuids16.iter().find_map(|&u| service_kind(u)));
     a
 }
 
-/// A few common Bluetooth SIG company identifiers.
-pub fn company_name(id: u16) -> Option<&'static str> {
-    Some(match id {
-        0x0006 => "Microsoft",
-        0x000F => "Broadcom",
-        0x004C => "Apple",
-        0x0059 => "Nordic",
-        0x0075 => "Samsung",
-        0x0087 => "Garmin",
-        0x00E0 => "Google",
-        0x0131 => "Huawei",
-        0x0157 => "Huami",
-        0x0171 => "Amazon",
-        0x01DA => "Logitech",
-        0x02E5 => "Espressif",
-        0x038F => "Xiaomi",
-        0x0499 => "Ruuvi",
-        0x05A7 => "Sonos",
-        0x0822 => "Shenzhen",
-        _ => return None,
-    })
+/// Finds a number in one of the tables in `data/`.
+fn lookup(table: &'static str, id: u16) -> Option<&'static str> {
+    let key = format!("{id:04X}");
+    table
+        .lines()
+        .find_map(|l| l.strip_prefix(key.as_str())?.strip_prefix('\t'))
 }
 
-/// Names for common 16-bit service UUIDs.
+/// Company behind a Bluetooth SIG company identifier.
+pub fn company_name(id: u16) -> Option<&'static str> {
+    lookup(include_str!("data/bt_companies.tsv"), id)
+}
+
+/// Name of a 16-bit service UUID; for a company's own service that is the company.
 pub fn service_name(u: u16) -> Option<&'static str> {
-    Some(match u {
-        0x180A => "Device info",
-        0x180D => "Heart rate",
-        0x180F => "Battery",
-        0x1812 => "HID",
-        0x181A => "Environment",
-        0xFD6F => "Exposure notification",
-        0xFE9F => "Google",
-        0xFEAA => "Eddystone",
-        0xFD5A => "Samsung",
-        0xFE2C => "Google Fast Pair",
-        0xFCF1 => "Google",
-        _ => return None,
-    })
+    lookup(include_str!("data/bt_services.tsv"), u)
 }
 
 pub fn fmt_addr(a: &[u8; 6]) -> String {
@@ -833,6 +932,42 @@ pub mod tests {
         assert_eq!(a.company, Some(0x02E5));
         assert_eq!(a.flags, Some(6));
         assert!((p.cfo_hz - 30_000.0).abs() < 15_000.0, "cfo {}", p.cfo_hz);
+    }
+
+    #[test]
+    fn says_what_a_device_is() {
+        let adv = |kind: u8, payload: &[u8]| {
+            parse_adv(&BlePacket {
+                t: 0,
+                channel: 37,
+                header: kind,
+                payload: payload.to_vec(),
+                crc_ok: true,
+                fixed: 0,
+                rssi_db: 0.0,
+                cfo_hz: 0.0,
+            })
+        };
+        let a = adv(0, &[1, 2, 3, 4, 5, 6, 5, 0xFF, 0x4C, 0, 0x12, 0]);
+        assert_eq!(a.what, Some("Find My tag or device"));
+        assert_eq!(a.company.and_then(company_name), Some("Apple"));
+        let a = adv(0, &[1, 2, 3, 4, 5, 6, 4, 0x16, 0x5A, 0xFD, 0]);
+        assert_eq!(a.what, Some("Samsung SmartTag"));
+        assert_eq!(service_name(0x180F), Some("Battery"));
+        assert_eq!(company_name(0xFFFE), None);
+        // extended: ADI and a pointer to channel 11 on the 2M PHY, then TX power −4 dBm
+        let a = adv(7, &[7, 0x58, 0x34, 0x12, 11, 0x20, 0x20, 0xFC]);
+        assert_eq!(
+            a.aux,
+            Some(AuxPtr {
+                channel: 11,
+                phy: "2M"
+            })
+        );
+        assert_eq!((a.tx_power, a.adv_addr), (Some(-4), None));
+        assert_eq!(adv(7, &[9, 0x10]), AdvInfo::default(), "cut short");
+        assert_eq!(addr_kind(&[0xC1, 0, 0, 0, 0, 0], true).0, "S");
+        assert_eq!(addr_kind(&[0x41, 0, 0, 0, 0, 0], true).0, "R");
     }
 
     #[test]
