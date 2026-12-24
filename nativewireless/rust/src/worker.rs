@@ -2,19 +2,18 @@
 //! builds (networks, phones probing, channel occupancy, packet timing; BLE devices).
 //!
 //! ```text
-//!  engine thread ──Msg::Block (moved Vec<C32>)──▶ "wireless" thread ──snapshot every 250 ms──▶ Status.wifi / .ble
+//!  app's sample thread ──Msg::Block (moved Vec<C32>)──▶ "wireless" thread ──every 250 ms──▶ Snapshot
 //!  (also retunes for the channel scan)            WifiReceiver / BleReceiver
 //! ```
 //!
-//! The engine owns the source, so it does the retuning when scanning Wi-Fi channels or cycling
+//! The app owns the source, so it does the retuning when scanning Wi-Fi channels or cycling
 //! the three BLE advertising channels; the decoder works out the channel from each block's
 //! centre frequency and restarts its receiver whenever that changes.
 
-use crate::dsp::C32;
-use crate::dsp::ble::{self, BlePacket, BleReceiver};
-use crate::dsp::btclassic::{self, ClassicPacket, ClassicReceiver, Piconet};
-use crate::dsp::wifi::{self, Burst, BurstKind, DsssResult, WifiReceiver};
-use crate::settings::Mode;
+use crate::C32;
+use crate::ble::{self, BlePacket, BleReceiver};
+use crate::btclassic::{self, ClassicPacket, ClassicReceiver, Piconet};
+use crate::wifi::{self, Burst, BurstKind, DsssResult, WifiReceiver};
 use crossbeam_channel::{Receiver, Sender, TrySendError, bounded};
 use parking_lot::Mutex;
 use std::collections::{HashMap, VecDeque};
@@ -22,6 +21,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 pub const RATE: u32 = 20_000_000;
+
+/// Blocks ignored after a retune: libhackrf keeps four transfers in flight, and what they hold
+/// was received before the change although the app labels it with the new frequency.
+pub const SETTLE_BLOCKS: u32 = 4;
 
 /// "Channel" numbers above the BLE ones stand for classic Bluetooth: 100 cycles through the four
 /// ranges 101–104, which together cover its 79 channels, 19 MHz at a time.
@@ -46,6 +49,15 @@ pub fn bt_freq(ch: u8) -> u64 {
         CLASSIC_CYCLE => 2_411_000_000,
         _ => ble::adv_freq(ch),
     }
+}
+
+/// What to receive.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode {
+    /// Wi-Fi, 2.4 or 5 GHz
+    Wifi,
+    /// Bluetooth: Low Energy advertising or classic connections
+    Bt,
 }
 
 /// Settings the UI sends (whole struct on every change).
@@ -420,14 +432,21 @@ enum Msg {
     Reset,
 }
 
-/// Handle owned by the engine. Dropping it ends the thread.
+/// Handle owned by the app. Dropping it ends the thread.
 pub struct Worker {
     tx: Sender<Msg>,
     dropped: Arc<Mutex<u64>>,
 }
 
-/// Where the thread publishes: the engine's shared status (fields `wifi` / `ble`).
-pub type Shared = Arc<Mutex<crate::engine::Status>>;
+/// The newest tables of the mode that is running; the other one is `None`.
+#[derive(Clone, Debug, Default)]
+pub struct Snapshot {
+    pub wifi: Option<WifiStatus>,
+    pub ble: Option<BleStatus>,
+}
+
+/// Where the thread publishes.
+pub type Shared = Arc<Mutex<Snapshot>>;
 
 impl Worker {
     pub fn spawn(status: Shared, params: WirelessParams) -> Worker {
@@ -467,9 +486,8 @@ struct Decoder {
     clock: f64,
     center: u64,
     rate: u32,
-    /// skip the first block after a retune (it may be labelled with the new frequency but
-    /// hold samples from before the change)
-    skip: bool,
+    /// blocks still to ignore after a retune, see [`SETTLE_BLOCKS`]
+    skip: u32,
     channel: u8,
     wifi_rx: Option<WifiReceiver>,
     ble_rx: Option<BleReceiver>,
@@ -518,7 +536,7 @@ impl Decoder {
             clock: 0.0,
             center: 0,
             rate: 0,
-            skip: false,
+            skip: 0,
             channel: 0,
             wifi_rx: None,
             ble_rx: None,
@@ -624,7 +642,7 @@ impl Decoder {
         if center != self.center || rate != self.rate {
             self.center = center;
             self.rate = rate;
-            self.skip = true;
+            self.skip = SETTLE_BLOCKS;
             self.wifi_rx = None;
             self.ble_rx = None;
             self.classic_rx = None;
@@ -633,15 +651,14 @@ impl Decoder {
             self.clock += dt;
             return;
         }
-        if self.skip {
-            self.skip = false;
+        if self.skip > 0 {
+            self.skip -= 1;
             self.clock += dt;
             return;
         }
         match self.params.mode {
             Mode::Wifi => self.wifi_block(x, center),
             Mode::Bt => self.ble_block(x, center),
-            _ => {}
         }
         self.clock += dt;
     }
@@ -675,7 +692,7 @@ impl Decoder {
     }
 
     fn wifi_burst(&mut self, b: &Burst, t: f64, dur: f64, ch: u8) {
-        use crate::dsp::ofdm::{OfdmKind, OfdmResult};
+        use crate::ofdm::{OfdmKind, OfdmResult};
         let gap_us = ((t - self.last_burst_end) * 1e6).max(0.0) as f32;
         // (packets found by their preamble arrive a little late, so not always in order)
         self.last_burst_end = self.last_burst_end.max(t + dur);
@@ -1168,7 +1185,6 @@ impl Decoder {
                 s.ble = Some(st);
                 s.wifi = None;
             }
-            _ => {}
         }
     }
 }
@@ -1176,7 +1192,14 @@ impl Decoder {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::dsp::wifi::tests::{beacon_psdu, dsss_packet};
+    use crate::wifi::tests::{beacon_psdu, dsss_packet};
+
+    /// The quiet blocks a decoder ignores after a retune.
+    fn settle(d: &mut Decoder, center: u64) {
+        for _ in 0..SETTLE_BLOCKS {
+            d.block(&vec![C32::new(0.0, 0.0); 131_072], center, RATE);
+        }
+    }
 
     fn params(mode: Mode) -> WirelessParams {
         WirelessParams {
@@ -1193,7 +1216,7 @@ mod tests {
 
     #[test]
     fn wifi_tables_from_beacons() {
-        let status: Shared = Arc::new(Mutex::new(crate::engine::Status::default()));
+        let status: Shared = Arc::new(Mutex::new(Snapshot::default()));
         let mut d = Decoder::new(status.clone(), params(Mode::Wifi), Arc::new(Mutex::new(0)));
         let mut x = Vec::new();
         // two networks, beacons every ~102 ms (padded with noise-only samples)
@@ -1211,9 +1234,8 @@ mod tests {
                 x.push(tail[i % 1000]);
             }
         }
-        let center = crate::dsp::wifi::channel_freq(6);
-        // first block after a (re)tune is skipped: send a quiet one first
-        d.block(&vec![C32::new(0.0, 0.0); 131_072], center, RATE);
+        let center = crate::wifi::channel_freq(6);
+        settle(&mut d, center);
         for blk in x.chunks(131_072) {
             d.block(blk, center, RATE);
         }
@@ -1242,15 +1264,15 @@ mod tests {
 
     #[test]
     fn five_ghz_ofdm_beacons() {
-        use crate::dsp::ofdm::tests::{channel, ofdm_packet};
-        let status: Shared = Arc::new(Mutex::new(crate::engine::Status::default()));
+        use crate::ofdm::tests::{channel, ofdm_packet};
+        let status: Shared = Arc::new(Mutex::new(Snapshot::default()));
         let mut p = params(Mode::Wifi);
         p.wifi_band5 = true;
         p.wifi_channel = 44;
         let mut d = Decoder::new(status.clone(), p, Arc::new(Mutex::new(0)));
-        let center = crate::dsp::wifi::channel_freq(44);
+        let center = crate::wifi::channel_freq(44);
         assert_eq!(center, 5_220_000_000);
-        d.block(&vec![C32::new(0.0, 0.0); 131_072], center, RATE);
+        settle(&mut d, center);
         let mut x = Vec::new();
         for k in 0..3 {
             let pk = channel(
@@ -1301,11 +1323,11 @@ mod tests {
 
     #[test]
     fn classic_table() {
-        use crate::dsp::btclassic::tests::piconet_signal;
+        use crate::btclassic::tests::piconet_signal;
         let status: Shared = Arc::new(Mutex::new(Default::default()));
         let mut d = Decoder::new(status.clone(), params(Mode::Bt), Arc::new(Mutex::new(0)));
         let f = bt_freq(102);
-        d.block(&vec![C32::new(0.0, 0.0); 131_072], f, RATE); // skipped after the retune
+        settle(&mut d, f);
         for b in piconet_signal(0x3A5C71, 0x5E, 23, 40, 8.0).chunks(131_072) {
             d.block(b, f, RATE);
         }
@@ -1320,11 +1342,11 @@ mod tests {
 
     #[test]
     fn ble_tables_from_adverts() {
-        use crate::dsp::ble::tests::{adv_pdu, ble_signal};
-        let status: Shared = Arc::new(Mutex::new(crate::engine::Status::default()));
+        use crate::ble::tests::{adv_pdu, ble_signal};
+        let status: Shared = Arc::new(Mutex::new(Snapshot::default()));
         let mut d = Decoder::new(status.clone(), params(Mode::Bt), Arc::new(Mutex::new(0)));
-        let center = crate::dsp::ble::adv_freq(37) - crate::dsp::ble::TUNE_OFFSET;
-        d.block(&vec![C32::new(0.0, 0.0); 131_072], center, RATE);
+        let center = crate::ble::adv_freq(37) - crate::ble::TUNE_OFFSET;
+        settle(&mut d, center);
         let one = ble_signal(
             &adv_pdu([0xC0, 1, 2, 3, 4, 5], "ESP32"),
             37,
@@ -1428,8 +1450,8 @@ mod recorded {
         for b in &out {
             if let Some(r) = &b.ofdm {
                 let k = match r {
-                    crate::dsp::ofdm::OfdmResult::Frame(f)
-                        if f.kind == crate::dsp::ofdm::OfdmKind::Legacy =>
+                    crate::ofdm::OfdmResult::Frame(f)
+                        if f.kind == crate::ofdm::OfdmKind::Legacy =>
                     {
                         format!(
                             "OFDM legacy {} Mb/s fcs {} partial {} {:?}",
@@ -1443,7 +1465,7 @@ mod recorded {
                             }
                         )
                     }
-                    crate::dsp::ofdm::OfdmResult::Frame(f) => format!("OFDM {:?}", f.kind),
+                    crate::ofdm::OfdmResult::Frame(f) => format!("OFDM {:?}", f.kind),
                     r => format!("{r:?}"),
                 };
                 *ok.entry(k).or_insert(0) += 1;
@@ -1451,8 +1473,8 @@ mod recorded {
         }
         if std::env::var("RFA_LIST").is_ok() {
             for b in &out {
-                if let Some(crate::dsp::ofdm::OfdmResult::Frame(f)) = &b.ofdm {
-                    if f.kind == crate::dsp::ofdm::OfdmKind::Legacy && f.rate_mbps == 6 {
+                if let Some(crate::ofdm::OfdmResult::Frame(f)) = &b.ofdm {
+                    if f.kind == crate::ofdm::OfdmKind::Legacy && f.rate_mbps == 6 {
                         let m = if f.fcs_ok || f.partial {
                             wifi::parse_mac(&f.psdu).map(|m| {
                                 format!(
@@ -1601,14 +1623,14 @@ mod profile {
         let t3 = Instant::now();
         for b in &bursts {
             if wifi::ofdm_stf_score(b) > 0.7 {
-                std::hint::black_box(crate::dsp::ofdm::ofdm_demod_opts(b, true));
+                std::hint::black_box(crate::ofdm::ofdm_demod_opts(b, true));
             }
         }
         let to = t3.elapsed();
         let t4 = Instant::now();
         for b in &bursts {
             if wifi::ofdm_stf_score(b) > 0.7 {
-                std::hint::black_box(crate::dsp::ofdm::ofdm_demod_opts(b, false));
+                std::hint::black_box(crate::ofdm::ofdm_demod_opts(b, false));
             }
         }
         let tl = t4.elapsed();

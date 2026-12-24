@@ -14,9 +14,8 @@
 //! The output holds names and addresses of other people's devices: keep it private.
 
 use crate::dsp::ble;
-use crate::settings::Mode;
 use crate::wifi_survey::{Radio, show_name};
-use crate::wireless::{self, BleStatus, Shared, WirelessParams, Worker};
+use crate::wireless::{self, BleStatus, Mode, Shared, WirelessParams, Worker};
 use parking_lot::Mutex;
 use std::io::Write;
 use std::sync::Arc;

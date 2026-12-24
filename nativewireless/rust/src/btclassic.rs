@@ -620,8 +620,8 @@ pub mod tests {
 
     #[test]
     fn noise_and_ble_give_nothing() {
-        let pdu = crate::dsp::ble::tests::adv_pdu([1, 2, 3, 4, 5, 6], "Not classic");
-        let x = crate::dsp::ble::tests::ble_signal(&pdu, 37, 0.0, 15.0, 4);
+        let pdu = crate::ble::tests::adv_pdu([1, 2, 3, 4, 5, 6], "Not classic");
+        let x = crate::ble::tests::ble_signal(&pdu, 37, 0.0, 15.0, 4);
         let mut rx = ClassicReceiver::new();
         let mut out = Vec::new();
         for _ in 0..20 {

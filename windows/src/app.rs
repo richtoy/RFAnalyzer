@@ -521,7 +521,7 @@ impl RfaApp {
     pub fn wireless_params(&self) -> crate::wireless::WirelessParams {
         let w = &self.s.wireless;
         crate::wireless::WirelessParams {
-            mode: self.s.mode,
+            mode: self.s.mode.wireless().unwrap_or(crate::wireless::Mode::Bt),
             wifi_channel: if w.wifi_band5 {
                 w.wifi_channel5
             } else {
@@ -786,14 +786,16 @@ impl RfaApp {
             (Some(n), Some(o)) if n.serial == o.serial => {}
             _ => self.lab = st.lab.clone(),
         }
-        match (&st.wifi, &self.wifi) {
+        let wl = st.wireless.lock();
+        match (&wl.wifi, &self.wifi) {
             (Some(n), Some(o)) if n.serial == o.serial => {}
-            _ => self.wifi = st.wifi.clone(),
+            _ => self.wifi = wl.wifi.clone(),
         }
-        match (&st.ble, &self.ble) {
+        match (&wl.ble, &self.ble) {
             (Some(n), Some(o)) if n.serial == o.serial => {}
-            _ => self.ble = st.ble.clone(),
+            _ => self.ble = wl.ble.clone(),
         }
+        drop(wl);
         self.sa_info = st.sa_info.clone();
         match (&st.catv, &self.catv) {
             (Some(a), Some(b)) if a.serial == b.serial => {}

@@ -23,6 +23,7 @@ rootProject.name = "RFAnalyzer"
 include(":app")
 include(":nativedsp")
 include(":nativedab")
+include(":nativewireless")
 include(":libhackrf")
 include(":libairspy")
 include(":libusb")
