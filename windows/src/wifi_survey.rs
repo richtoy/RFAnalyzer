@@ -5,6 +5,7 @@
 //! rfanalyzer --wifi-survey [--band 2|5] [--channels 1,6,11] [--dwell-ms N] [--threshold dB]
 //!                          [--amp] [--lna dB] [--vga dB]
 //! rfanalyzer --wifi-survey --amp-compare [--rounds N] ...   RF amplifier gain from beacons
+//! rfanalyzer --wifi-survey --record file.cs8 --channels 120 --dwell-ms 10000 ...    raw IQ of one channel
 //! ```
 //!
 //! Defaults: 2.4 GHz, all channels of the band, 2000 ms, threshold 8 dB, amp off, LNA 16, VGA 30.
@@ -40,6 +41,8 @@ struct Opts {
     vga: u32,
     /// off/on rounds per channel for `--amp-compare`; None = normal survey
     compare_rounds: Option<u32>,
+    /// save the first channel's IQ to this file instead (to test the decoder with)
+    record: Option<String>,
 }
 
 fn parse(args: &[String]) -> Result<Opts, String> {
@@ -86,6 +89,12 @@ fn parse(args: &[String]) -> Result<Opts, String> {
         compare_rounds: flag("--amp-compare")
             .then(|| num("--rounds", 4.0).map(|n| n.max(1.0) as u32))
             .transpose()?,
+        record: match value("--record") {
+            Some(p) if p.is_empty() || p.starts_with("--") => {
+                return Err("--record needs a file name".into());
+            }
+            p => p.map(|p| p.to_string()),
+        },
     })
 }
 
@@ -95,9 +104,10 @@ pub fn run(args: &[String]) -> bool {
     if !args.iter().any(|a| a == "--wifi-survey") {
         return false;
     }
-    let res = parse(args).and_then(|o| match o.compare_rounds {
-        Some(rounds) => amp_compare(&o, rounds),
-        None => survey(&o),
+    let res = parse(args).and_then(|o| match (&o.record, o.compare_rounds) {
+        (Some(path), _) => record(&o, path),
+        (_, Some(rounds)) => amp_compare(&o, rounds),
+        _ => survey(&o),
     });
     if let Err(e) = res {
         println!("ERROR: {e}");
@@ -359,6 +369,34 @@ fn survey(o: &Opts) -> Result<(), String> {
                 .join(",")
         );
     }
+    Ok(())
+}
+
+/// Saves the dwell time's samples of the first channel (signed 8-bit IQ, 40 MB per second).
+fn record(o: &Opts, path: &str) -> Result<(), String> {
+    let err = |e: std::io::Error| format!("{path}: {e}");
+    let mut f =
+        std::io::BufWriter::with_capacity(1 << 22, std::fs::File::create(path).map_err(err)?);
+    let radio = Radio::open(o)?;
+    let t0 = Instant::now();
+    while t0.elapsed() < SETTLE {
+        radio.next()?;
+    }
+    let want = (o.dwell.as_secs_f64() * RATE as f64) as usize;
+    let (mut n, mut clipped) = (0usize, 0usize);
+    while n < want {
+        let b = radio.next()?;
+        f.write_all(&b.raw).map_err(err)?;
+        n += b.samples.len();
+        clipped += b.raw.iter().filter(|&&v| v == 0x7F || v == 0x80).count();
+    }
+    f.flush().map_err(err)?;
+    println!(
+        "channel {}: {:.1} s saved to {path}, {:.2} % of values clipped",
+        o.channels[0],
+        n as f64 / RATE as f64,
+        50.0 * clipped as f64 / n as f64
+    );
     Ok(())
 }
 

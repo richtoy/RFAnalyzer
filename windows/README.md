@@ -155,8 +155,8 @@ threshold to 5 dB for weak networks.
 occupancy, packets by generation and FCS results, then a table of the access points with the share of
 their beacons that was decoded. `--amp-compare` listens with the RF amplifier off and on in turn and
 gives its gain from the beacons of the same access points. Receive only. The output holds other
-people's network names: keep it private. Below a threshold of 5 dB noise is counted as packets; for
-occupancy at 2.4 GHz use 8 dB.
+people's network names: keep it private. `--record file.cs8 --channels 11` saves one channel's IQ
+instead, to test the decoder with.
 
 ### BT mode (HackRF)
 ![BT mode on advertising channel 37](docs/rfa-ble.jpg)
