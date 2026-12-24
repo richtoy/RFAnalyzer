@@ -8,6 +8,7 @@ import android.graphics.Paint
 import android.graphics.Rect
 import android.graphics.RectF
 import com.mantz_it.rfanalyzer.digiext.ExtensionConnectionState
+import com.mantz_it.rfanalyzer.digiext.usesDigitalExtension
 import com.mantz_it.rfanalyzer.database.AppStateRepository
 import com.mantz_it.rfanalyzer.analyzer.OverloadMonitor
 import com.mantz_it.rfanalyzer.database.GlobalPerformanceData
@@ -219,8 +220,7 @@ class TopRightOverlayRenderer(
 
             // The extension connection's state while it isn't CONNECTED, for the modes that use
             // the extension. Debug information only (see drawDemodDiagnostics()).
-            val usesDigitalExtension = demodulationMode.value.isDigitalExtension ||
-                (demodulationMode.value == DemodulationMode.WFM && demodulationWfmStereoAndRdsEnabled.value)
+            val usesDigitalExtension = usesDigitalExtension(demodulationMode.value, demodulationWfmStereoAndRdsEnabled.value)
             if (showDebugInformation.value && usesDigitalExtension && extensionConnectionState != ExtensionConnectionState.CONNECTED) {
                 connectionWarningPaint.textSize = textSmallPaint.textSize
                 text = "IPC: ${compactConnectionLabel(extensionConnectionState)}"

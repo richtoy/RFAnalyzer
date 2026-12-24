@@ -118,6 +118,7 @@ internal fun viewportSpanFor(mode: DemodulationMode, width: Int, currentSpan: Lo
     DemodulationMode.AM -> 50_000
     DemodulationMode.WFM, DemodulationMode.ADSB -> 2_000_000
     DemodulationMode.DAB -> 2_048_000
+    DemodulationMode.WIFI, DemodulationMode.BT -> 20_000_000
     DemodulationMode.LORA -> 4L * width
     DemodulationMode.OFF -> currentSpan
 }
@@ -129,6 +130,7 @@ internal fun minSampleRate(mode: DemodulationMode, file: Boolean): Long = when {
     mode.basebandSamplerate < 500_000 -> 0L
     mode == DemodulationMode.DAB -> mode.basebandSamplerate.toLong() // decoded centred: DAB's centre carrier is null
     file -> mode.basebandSamplerate.toLong()
+    mode == DemodulationMode.WIFI || mode == DemodulationMode.BT -> mode.basebandSamplerate.toLong() // all the HackRF has
     else -> mode.basebandSamplerate * 6L / 5
 }
 

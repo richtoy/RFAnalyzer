@@ -53,6 +53,8 @@ import com.mantz_it.rfanalyzer.BuildConfig
 import com.mantz_it.rfanalyzer.database.AppStateRepository
 import com.mantz_it.rfanalyzer.digiext.DigitalExtensionConnection
 import com.mantz_it.rfanalyzer.digiext.ExtensionLink
+import com.mantz_it.rfanalyzer.addon.wireless.LocalWireless
+import com.mantz_it.rfanalyzer.addon.wireless.LocalWireless.isWireless
 import com.mantz_it.rfanalyzer.digiext.LocalDecoders
 import com.mantz_it.rfanalyzer.addon.LocalExtensionConnection
 import com.mantz_it.rfanalyzer.digiext.ExtensionConnectionState
@@ -340,7 +342,35 @@ class AnalyzerService : Service() {
         // app-side LoRa parser, LoraSpec).
         MeshCoreChannelRegistry.init(this)
 
+        LocalWireless.init(this)
+        LocalWireless.radio = wirelessRadio
         handleAppStateChanges()
+    }
+
+    /** Personal fork: how the WiFi and Bluetooth modes tune the source (LocalWireless). */
+    private val wirelessRadio = object : LocalWireless.Radio {
+        private val asr get() = appStateRepository
+        override fun canTune() = asr.sourceType.value == SourceType.HACKRF
+        override fun isFile() = asr.sourceType.value == SourceType.FILESOURCE
+        override fun isRecording() = asr.recordingRunning.value
+        override fun tuning() = LocalWireless.Tuning(asr.sourceSampleRate.value, asr.sourceFrequency.value,
+            asr.viewportSampleRate.value, asr.viewportFrequency.value, asr.channelFrequency.value)
+        override fun tune(tuning: LocalWireless.Tuning) {
+            asr.sourceSampleRate.set(tuning.rate)
+            asr.sourceFrequency.set(tuning.source)
+            tuning.channelWidth?.let { asr.channelWidth.set(it) }
+            asr.viewportSampleRate.set(tuning.viewSpan)
+            asr.viewportFrequency.set(tuning.viewCenter)
+            asr.channelFrequency.set(tuning.channel)
+        }
+        override fun gains() = "amp ${if (asr.hackrfAmplifierEnabled.value) "on" else "off"}, " +
+            "LNA ${asr.hackrfLnaGainSteps[asr.hackrfLnaGainIndex.value]} dB, VGA ${asr.hackrfVgaGainSteps[asr.hackrfVgaGainIndex.value]} dB"
+        // Measured with the Windows app, 2.4 and 5 GHz: more gain overloads the HackRF
+        override fun setRecommendedGains() {
+            asr.hackrfAmplifierEnabled.set(true)
+            asr.hackrfLnaGainIndex.set(asr.hackrfLnaGainSteps.indexOf(32))
+            asr.hackrfVgaGainIndex.set(asr.hackrfVgaGainSteps.indexOf(20))
+        }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -590,6 +620,7 @@ class AnalyzerService : Service() {
 
         // Unbind Digital Extension Service (if bound)
         stopDigitalExtensionConnection()
+        LocalWireless.stop()
 
         // Wait for the demodulator to stop: after a quick restart a new Demodulator and this one
         // would otherwise both write into the same IqSharedMemoryRingWriter, unsynchronized.
@@ -1226,8 +1257,12 @@ class AnalyzerService : Service() {
         }
         refreshNotification()
 
+        // Personal fork: WiFi and Bluetooth take the source's samples directly (Scheduler), nothing is demodulated.
+        val wireless = demodulationMode.isWireless()
+        if (wireless) LocalWireless.start(demodulationMode) else LocalWireless.stop()
+
         // (de-)activate demodulation in the scheduler and set the sample rate accordingly:
-        if (demodulationMode == DemodulationMode.OFF) {
+        if (demodulationMode == DemodulationMode.OFF || wireless) {
             Log.d(TAG, "applyDemodulationSettings: De-activating demodulation")
             scheduler!!.isDemodulationActivated = false
             demodulator!!.demodulationMode = DemodulationMode.OFF
@@ -1786,7 +1821,10 @@ class AnalyzerService : Service() {
         s.collectAppState(asr.manualFftSizeEnabled) { recomputeAutoFftSettingsIfNeeded() }
 
         // demodulation tab
-        s.collectAppState(asr.demodulationMode) { applyDemodulationSettings() }
+        s.collectAppState(asr.demodulationMode) {
+            LocalWireless.onModeChanged(it)
+            applyDemodulationSettings()
+        }
         s.collectAppState(asr.demodulationWfmStereoAndRdsEnabled) { applyDemodulationSettings() }
         // RFA Digital installed, updated or removed (the activity rechecks when it comes back).
         s.launch { digitalExtensionStatus.availability.collect { applyDemodulationSettings() } }

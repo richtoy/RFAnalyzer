@@ -233,6 +233,16 @@ enum class DemodulationMode(
         fullName = "Digital Audio Broadcasting",
         description = "DAB/DAB+ digital radio (Band III)",
         tuneStepOptions = listOf(1_000, 8_000, 16_000)),
+    // Richard's fork: decoded in-process from the whole 20 Msps (nativewireless, LocalWireless.kt), past
+    // the demodulator. The frequency follows the Wi-Fi/Bluetooth channel; the wheel steps through those.
+    WIFI("WiFi", 20_000_000, 20_000_000, listOf(20_000_000), 20_000_000, 5_000_000, true, 20_000_000,
+        fullName = "IEEE 802.11",
+        description = "networks, devices and channel use, 2.4 and 5 GHz (HackRF)",
+        tuneStepOptions = listOf(5_000_000)),
+    BT("Bluetooth", 2_000_000, 19_000_000, listOf(2_000_000, 19_000_000), 2_000_000, 1_000_000, true, 20_000_000,
+        fullName = "Low Energy and Classic",
+        description = "devices nearby (HackRF)",
+        tuneStepOptions = listOf(1_000_000)),
 }
 fun DemodulationMode.normalizeChannelWidth(width: Int): Int {
     val snappedToStep = channelWidthSteps?.minByOrNull { step ->
@@ -479,7 +489,7 @@ fun DemodulationTabComposable(
                             DemodulationMode.OFF -> 0f..0.995f
                             DemodulationMode.AM, DemodulationMode.NFM, DemodulationMode.AX25, DemodulationMode.POCSAG -> 0f..0.7f
                             DemodulationMode.WFM, DemodulationMode.LORA -> 0f..0.45f
-                            DemodulationMode.ADSB, DemodulationMode.DAB -> 0f..0.45f
+                            DemodulationMode.ADSB, DemodulationMode.DAB, DemodulationMode.WIFI, DemodulationMode.BT -> 0f..0.45f
                             DemodulationMode.LSB, DemodulationMode.USB -> 0f..0.95f
                             DemodulationMode.CW, DemodulationMode.RTTY, DemodulationMode.PSK31, DemodulationMode.R09, DemodulationMode.FT8 -> 0f..0.997f
                         },
@@ -780,6 +790,8 @@ fun DemodulationTabComposable(
                     }
                     DemodulationMode.ADSB -> { /* no extra mode-specific settings here */ }
                     DemodulationMode.DAB -> com.mantz_it.rfanalyzer.addon.ui.DabControls()
+                    DemodulationMode.WIFI -> com.mantz_it.rfanalyzer.addon.ui.WifiControls()
+                    DemodulationMode.BT -> com.mantz_it.rfanalyzer.addon.ui.BluetoothControls()
                     else -> squelchAndBandwidth()
                 }
             }

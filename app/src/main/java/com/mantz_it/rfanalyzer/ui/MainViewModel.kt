@@ -1,6 +1,8 @@
 package com.mantz_it.rfanalyzer.ui
 
 import com.mantz_it.rfanalyzer.LogcatLogger
+import com.mantz_it.rfanalyzer.addon.wireless.LocalWireless
+import com.mantz_it.rfanalyzer.addon.wireless.LocalWireless.isWireless
 import com.mantz_it.rfanalyzer.digiext.LocalDecoders
 import com.mantz_it.rfanalyzer.source.RecordingFileName
 import com.mantz_it.rfanalyzer.source.FileIQSource
@@ -233,6 +235,8 @@ class MainViewModel @Inject constructor(
         private const val TAG = "MainViewModel"
         private const val BASEBAND_RECORDING_LOCK_SNACKBAR_COOLDOWN_MS = 3000L
         private const val DIGITAL_TRIAL_HINT_SECONDS = 5 * 60
+        /** Wheel movement per Wi-Fi/Bluetooth channel. */
+        private const val WIRELESS_WHEEL_STEP = 2f
         private const val PENDING_PAYMENT_RECHECK_MS = 30_000L
         /** Where a first KiwiSDR session starts (40 m - busy at any time of day). */
         private const val KIWISDR_START_FREQUENCY = 7_100_000L
@@ -1358,6 +1362,9 @@ class MainViewModel @Inject constructor(
         }
     }
 
+    /** The wheel's turn since the last Wi-Fi/Bluetooth channel step. */
+    private var wirelessWheel = 0f
+
     val demodulationTabActions = DemodulationTabActions(
         onDemodulationModeChanged = { newDemodulationMode ->
             val applyModeChange: () -> Unit = {
@@ -1397,6 +1404,13 @@ class MainViewModel @Inject constructor(
             setChannelFrequency(newChannelFrequency)
         },
         onTunerWheelDelta = wheel@{ delta ->
+            if (appStateRepository.demodulationMode.value.isWireless()) {
+                wirelessWheel += delta
+                if (abs(wirelessWheel) < WIRELESS_WHEEL_STEP) return@wheel
+                LocalWireless.step((if (wirelessWheel > 0) 1 else -1) * (if (appStateRepository.reverseTuningWheel.value) -1 else 1))
+                wirelessWheel = 0f
+                return@wheel
+            }
             // Richard's fork: in DAB mode the wheel steps through the Band III channels (they aren't evenly spaced).
             if (appStateRepository.demodulationMode.value == DemodulationMode.DAB) {
                 val channels = com.mantz_it.rfanalyzer.addon.dab.DabChannels.bandIII
@@ -2079,6 +2093,12 @@ class MainViewModel @Inject constructor(
                     showSnackbar(SnackbarEvent(message = "Channel frequency is locked while a baseband recording is running"))
                 }
             }
+            return
+        }
+        // Richard's fork: WiFi and Bluetooth have fixed channels - a tap or a typed frequency picks the nearest.
+        if (appStateRepository.demodulationMode.value.isWireless()) {
+            LocalWireless.selectNearest(newChannelFrequency)
+            onSuccess?.invoke()
             return
         }
         // Richard's fork: DAB is decoded centred (the 1.536 MHz ensemble needs the whole band, and its centre carrier

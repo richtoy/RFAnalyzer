@@ -271,6 +271,11 @@ mod tests {
             assert!(t0.elapsed() < Duration::from_secs(20), "no {want} in the tables");
             std::thread::sleep(Duration::from_millis(50));
             if let Some(t) = s.tables().filter(|t| t.contains(want)) {
+                // RFA_JSON=<directory>: writes the tables the Android app's unit tests read
+                if let Ok(dir) = std::env::var("RFA_JSON") {
+                    let name = if params.contains("\"bt\"") { "bt" } else { "wifi" };
+                    std::fs::write(format!("{dir}/{name}.json"), &t).unwrap();
+                }
                 return serde_json::from_str(&t).unwrap();
             }
         }
