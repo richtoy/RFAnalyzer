@@ -10,7 +10,7 @@
 //! * `dab` – Rust side of the native DAB+ decoder. `fmscan` – FM band scan and presets.
 //! * `catv` – CATV mode: cable sweep, DVB-C/DOCSIS QAM receiver, FEC and TS tables.
 //! * `source` – RTL-SDR, HackRF, rtl_tcp and IQ file inputs. `audio` – sound output.
-//! * `settings` – everything persisted to settings.json.
+//! * `settings` – everything persisted to settings.json. `window` – start size of the main window.
 #![cfg_attr(
     all(not(debug_assertions), target_os = "windows"),
     windows_subsystem = "windows"
@@ -30,6 +30,7 @@ mod sa;
 mod settings;
 mod source;
 mod ui;
+mod window;
 mod wireless;
 
 // libusb (built from source by libusb1-sys) for the built-in RTL-SDR and HackRF drivers
@@ -92,8 +93,9 @@ fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_title("RF Analyzer")
-            .with_inner_size([1600.0, 950.0])
-            .with_min_inner_size([900.0, 600.0])
+            // only until `window::fit_to_monitor` adapts both to the monitor, before the first frame
+            .with_inner_size(window::PREFERRED)
+            .with_min_inner_size(window::PREFERRED_MIN)
             .with_icon(app::icon()),
         // eframe saved a minimized window as 0x0 at (-32000,-32000) and then panicked on every start;
         // always open at the default size instead
@@ -104,6 +106,11 @@ fn main() -> eframe::Result<()> {
     eframe::run_native(
         "RF Analyzer",
         options,
-        Box::new(|cc| Ok(Box::new(app::RfaApp::new(cc)))),
+        Box::new(|cc| {
+            if let Some(w) = cc.winit_window() {
+                window::fit_to_monitor(w);
+            }
+            Ok(Box::new(app::RfaApp::new(cc)))
+        }),
     )
 }
