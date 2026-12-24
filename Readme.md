@@ -9,6 +9,11 @@ plots** of the radio frequency (RF) spectrum and supports **demodulation**,
 > extra modes for RF teaching: LAB (test-signal decoding with the
 > [ADF Lab](https://github.com/richtoy/esp32-adf4351-lab) transmitter), SA (spectrum
 > analyser), and WIFI and BT (2.4 and 5 GHz Wi-Fi and Bluetooth LE, HackRF).
+>
+> The Android app of this fork has the WIFI and BT modes too (HackRF, 64-bit ARM phones). Both
+> apps share their decoders, a Rust library in [`nativewireless/rust`](nativewireless/rust/src/lib.rs).
+> Building the Android app therefore also needs [Rust](https://rustup.rs) with the Android target:
+> `rustup target add aarch64-linux-android`.
 
 Whether you're a radio hobbyist, ham operator, or just curious about what's
 flying through the airwaves, RF Analyzer makes exploring the RF world from your

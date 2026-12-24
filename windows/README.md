@@ -178,13 +178,13 @@ timeline of packets per channel, and the latest packets (ADV_IND, SCAN_REQ, SCAN
 CONNECT_IND...). ADV_EXT_IND packets show on which channel the data follows; that data itself is not
 received.
 
-Decoding (`dsp/ble.rs`): fs/4 mix → ±650 kHz low-pass and decimate to 4 Msps → correlation with the
+Decoding (`ble.rs`): fs/4 mix → ±650 kHz low-pass and decimate to 4 Msps → correlation with the
 preamble + access address 0x8E89BED6 → frequency error from those 40 known bits → each bit decided by
 comparing five bits of signal with all 32 ideal GFSK waveforms → dewhitening → PDU → CRC-24. If the
 CRC fails, the six least certain bits are tried flipped, one or two at a time. Half the packets are
 decoded at 6.5 dB signal to noise in 1 MHz; the first version (a frequency discriminator) needed 12.
 
-**Classic** (`dsp/btclassic.rs`): connections of headphones, car kits and so on hop over 79 channels
+**Classic** (`btclassic.rs`): connections of headphones, car kits and so on hop over 79 channels
 1600 times a second, which a HackRF can't follow. Every packet does start with an access code made
 from the lower 24 address bits of the device in charge. A filter bank watches 19 of the channels at
 once (one of four ranges, or cycling), about a quarter of the packets. The table lists the
@@ -202,7 +202,8 @@ the devices; `--classic` does the four classic ranges instead. `--record file.cs
 addresses: keep it private.
 
 Both modes play IQ recordings too: record at 20 Msps in WIFI or BT mode, then open the file.
-Developers: `RFA_WIFI=file.cs8 cargo test --release wifi_recording -- --ignored --nocapture`
+The decoders of both modes are in [`nativewireless/rust`](../nativewireless/rust/src/lib.rs), shared with
+the Android app. In that folder, `RFA_WIFI=file.cs8 cargo test --release wifi_recording -- --ignored --nocapture`
 (or `RFA_BLE=` / `ble_recording`, `classic_recording`) prints what the decoders find in a recording.
 
 ### CATV mode (HackRF, cable TV)
