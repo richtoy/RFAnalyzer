@@ -169,23 +169,41 @@ instead, to test the decoder with.
 ### BT mode (HackRF)
 ![BT mode on advertising channel 37](docs/rfa-ble.jpg)
 
-Bluetooth Low Energy advertising on channel 37, 38 or 39, or cycling through them. The HackRF is
-tuned 5 MHz below the channel to keep its DC spike off the signal. Shows each device's address
-(public or random), name, manufacturer, services, signal, packet count per channel, measured
-advertising interval and frequency error, a 10-second timeline of packets per channel, and the
-latest packets (ADV_IND, SCAN_REQ, SCAN_RSP, CONNECT_IND...).
+**Low Energy**: advertising on channel 37, 38 or 39, or cycling through them. The HackRF is tuned
+5 MHz below the channel to keep its DC spike off the signal. Shows each device's address and its
+kind (public, static, private), name, maker (the Bluetooth SIG's full list), what it is where its
+data tells (Windows laptop, iPhone, Find My tag, SmartTag, Fast Pair accessory...), services, signal
+over noise, packet count per channel, measured advertising interval and frequency error, a 10-second
+timeline of packets per channel, and the latest packets (ADV_IND, SCAN_REQ, SCAN_RSP,
+CONNECT_IND...). ADV_EXT_IND packets show on which channel the data follows; that data itself is not
+received.
 
-Decoding: fs/4 mix → low-pass and decimate to 4 Msps → FM discriminator → preamble + access address
-0x8E89BED6 search on four sample phases → frequency-offset correction from the 40 known bits →
-dewhitening → PDU → CRC-24.
+Decoding (`dsp/ble.rs`): fs/4 mix → ±650 kHz low-pass and decimate to 4 Msps → correlation with the
+preamble + access address 0x8E89BED6 → frequency error from those 40 known bits → each bit decided by
+comparing five bits of signal with all 32 ideal GFSK waveforms → dewhitening → PDU → CRC-24. If the
+CRC fails, the six least certain bits are tried flipped, one or two at a time. Half the packets are
+decoded at 6.5 dB signal to noise in 1 MHz; the first version (a frequency discriminator) needed 12.
 
-Tested live: 11 devices on channel 37 within a minute (phones, laptops, Apple and Microsoft
-devices), about 30 packets a second, advertising intervals from 100 ms to about 2 s; about 75–80 %
-of synchronised packets pass the CRC (the rest are weak, clipped or colliding).
+**Classic** (`dsp/btclassic.rs`): connections of headphones, car kits and so on hop over 79 channels
+1600 times a second, which a HackRF can't follow. Every packet does start with an access code made
+from the lower 24 address bits of the device in charge. A filter bank watches 19 of the channels at
+once (one of four ranges, or cycling), about a quarter of the packets. The table lists the
+connections with their address part, 8 more address bits (one of two values, from the header
+checksum) and the packet types, which hint at music, calls or an idle link. "Calling this device"
+means bare access codes only: some device is trying to reach the one with this address. Names, the
+rest of the address and the contents are not available: they are never sent in the clear.
+
+Gains with a 2.4 GHz antenna: amp on, LNA 32, VGA 20.
+
+**Survey from the command line.** `rfanalyzer.exe --bt-survey --amp --lna 32 --vga 20 > survey.txt`
+listens 10 s (`--dwell-ms`) on each advertising channel and prints packets, CRC errors, clipping and
+the devices; `--classic` does the four classic ranges instead. `--record file.cs8 --channels 38` or
+`--record file.cs8 --mhz 2471` saves the IQ. The output holds other people's device names and
+addresses: keep it private.
 
 Both modes play IQ recordings too: record at 20 Msps in WIFI or BT mode, then open the file.
 Developers: `RFA_WIFI=file.cs8 cargo test --release wifi_recording -- --ignored --nocapture`
-(or `RFA_BLE=` / `ble_recording`) prints what the decoders find in a recording.
+(or `RFA_BLE=` / `ble_recording`, `classic_recording`) prints what the decoders find in a recording.
 
 ### CATV mode (HackRF, cable TV)
 Explores a cable TV feed (tested on Ziggo, the Netherlands). The HackRF is connected to the

@@ -137,7 +137,7 @@ impl ClassicReceiver {
     }
 
     /// Frequency of a channel relative to the hardware frequency, MHz (−10…+9).
-    pub fn offset_mhz(channel: usize) -> i32 {
+    pub const fn offset_mhz(channel: usize) -> i32 {
         channel as i32 - (CHANNELS / 2) as i32
     }
 
@@ -324,6 +324,7 @@ fn header_whitening(clk: u8) -> u32 {
 }
 
 /// Header checksum of the 10 information bits, for a UAP. Bit 0 is sent first.
+#[cfg(test)]
 fn hec(data: u32, uap: u8) -> u8 {
     // g(D) = D^8 + D^7 + D^5 + D^2 + D + 1; the register's top bit is sent first
     let mut r = uap;
@@ -334,7 +335,7 @@ fn hec(data: u32, uap: u8) -> u8 {
     r.reverse_bits()
 }
 
-/// The UAP that gives this checksum: [`hec`] run backwards.
+/// The UAP that gives this checksum: the header checksum's shift register run backwards.
 fn uap_of(data: u32, check: u8) -> u8 {
     let mut r = check.reverse_bits();
     for b in (0..10).rev() {
@@ -383,7 +384,6 @@ struct Phase {
 /// What is known about one piconet, from its packets.
 #[derive(Clone, Debug)]
 pub struct Piconet {
-    pub lap: u32,
     pub packets: u64,
     phases: Vec<Phase>,
     /// time of the reference packet, µs; kept near the latest one so clock drift doesn't add up
@@ -392,9 +392,8 @@ pub struct Piconet {
 }
 
 impl Piconet {
-    pub fn new(lap: u32) -> Self {
+    pub fn new() -> Self {
         Self {
-            lap,
             packets: 0,
             phases: Vec::new(),
             ref_us: 0.0,
@@ -459,7 +458,7 @@ impl Piconet {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
 
     #[test]
@@ -488,7 +487,7 @@ mod tests {
     }
 
     /// Packets of one piconet on random channels at 20 MS/s: access code, header, random payload.
-    fn piconet_signal(lap: u32, uap: u8, clk0: u8, packets: usize, snr_db: f32) -> Vec<C32> {
+    pub fn piconet_signal(lap: u32, uap: u8, clk0: u8, packets: usize, snr_db: f32) -> Vec<C32> {
         let mut seed = 12345u64;
         let mut rnd = move || {
             seed = seed
@@ -553,7 +552,7 @@ mod tests {
         }
         assert!(out.len() >= 38, "{} packets", out.len());
         assert!(out.iter().all(|p| p.lap == 0x3A5C71));
-        let mut net = Piconet::new(0x3A5C71);
+        let mut net = Piconet::new();
         let heads: Vec<_> = out.iter().filter_map(|p| net.add(p)).collect();
         let uaps = net.uaps().expect("a clock phase");
         assert!(uaps.contains(&0x5E), "{uaps:02X?}");
@@ -610,7 +609,7 @@ mod tests {
             nets.iter().filter(|n| n.1.len() == 1).count()
         );
         for (i, (lap, pk)) in nets.iter().filter(|n| n.1.len() > 1).enumerate() {
-            let mut net = Piconet::new(*lap);
+            let mut net = Piconet::new();
             let mut kinds: std::collections::BTreeMap<&str, u32> = Default::default();
             for p in pk {
                 if let Some(kind) = net.add(p) {

@@ -495,7 +495,7 @@ impl RfaApp {
                 .map(|c| c.freq)
                 .unwrap_or(227_360_000),
             Mode::Wifi => crate::dsp::wifi::channel_freq(self.wifi_channel_now()),
-            Mode::Bt => crate::dsp::ble::adv_freq(self.ble_channel_now()),
+            Mode::Bt => crate::wireless::bt_freq(self.ble_channel_now()),
             Mode::Sa => self.s.sa.center,
             Mode::Catv => self.s.catv.lock_freq,
             _ => self.s.channel_freq,
@@ -509,12 +509,12 @@ impl RfaApp {
             _ => self.wireless_params().channel_at(0),
         }
     }
-    /// BLE advertising channel being received.
+    /// BLE advertising channel or classic Bluetooth range being received.
     pub fn ble_channel_now(&self) -> u8 {
+        use crate::wireless::CLASSIC_CYCLE;
         match (&self.ble, self.s.wireless.ble_channel) {
-            (Some(b), 0) if b.channel > 0 => b.channel,
-            (_, 0) => 37,
-            (_, c) => c,
+            (Some(b), 0 | CLASSIC_CYCLE) if b.channel > 0 => b.channel,
+            _ => self.wireless_params().channel_at(0),
         }
     }
 
@@ -1022,11 +1022,9 @@ impl RfaApp {
             }
             Mode::Bt => {
                 let w = &mut self.s.wireless;
-                let i = [37u8, 38, 39]
-                    .iter()
-                    .position(|&c| c == w.ble_channel)
-                    .unwrap_or(0) as i32;
-                w.ble_channel = [37u8, 38, 39][(i + n).rem_euclid(3) as usize];
+                let list = crate::wireless::bt_channels(w.ble_channel);
+                let i = list.iter().position(|&c| c == w.ble_channel).unwrap_or(0) as i32;
+                w.ble_channel = list[(i + n).rem_euclid(list.len() as i32) as usize];
                 return;
             }
             Mode::Sa => {

@@ -3,6 +3,7 @@
 //!
 //! ```text
 //! rfanalyzer --bt-survey [--channels 37,38,39] [--dwell-ms N] [--amp] [--lna dB] [--vga dB]
+//! rfanalyzer --bt-survey --classic ...            classic Bluetooth instead, four ranges
 //! rfanalyzer --bt-survey --record file.cs8 [--channels 37 | --mhz 2441] ...   raw IQ
 //! ```
 //!
@@ -15,7 +16,7 @@
 use crate::dsp::ble;
 use crate::settings::Mode;
 use crate::wifi_survey::{Radio, show_name};
-use crate::wireless::{BleStatus, Shared, WirelessParams, Worker};
+use crate::wireless::{self, BleStatus, Shared, WirelessParams, Worker};
 use parking_lot::Mutex;
 use std::io::Write;
 use std::sync::Arc;
@@ -45,17 +46,22 @@ fn parse(args: &[String]) -> Result<Opts, String> {
             .parse::<u32>()
             .map_err(|_| format!("{name}: \"{v}\" is not a usable number")),
     };
-    let channels = value("--channels")
-        .unwrap_or("37,38,39")
-        .split(',')
-        .map(|s| {
-            s.trim()
-                .parse::<u8>()
-                .ok()
-                .filter(|c| (37..=39).contains(c))
-                .ok_or(format!("--channels: \"{s}\" is not 37, 38 or 39"))
-        })
-        .collect::<Result<Vec<_>, _>>()?;
+    let classic = args.iter().any(|a| a == "--classic");
+    let channels = if classic {
+        wireless::CLASSIC_RANGES.to_vec()
+    } else {
+        value("--channels")
+            .unwrap_or("37,38,39")
+            .split(',')
+            .map(|s| {
+                s.trim()
+                    .parse::<u8>()
+                    .ok()
+                    .filter(|c| (37..=39).contains(c))
+                    .ok_or(format!("--channels: \"{s}\" is not 37, 38 or 39"))
+            })
+            .collect::<Result<Vec<_>, _>>()?
+    };
     Ok(Opts {
         channels,
         dwell: Duration::from_millis(num("--dwell-ms", 10_000)?.max(100) as u64),
@@ -93,7 +99,11 @@ pub fn run(args: &[String]) -> bool {
 }
 
 fn tune_freq(ch: u8) -> u64 {
-    ble::adv_freq(ch) - ble::TUNE_OFFSET
+    if wireless::is_classic(ch) {
+        wireless::bt_freq(ch)
+    } else {
+        ble::adv_freq(ch) - ble::TUNE_OFFSET
+    }
 }
 
 fn record(o: &Opts, path: &str) -> Result<(), String> {
@@ -133,7 +143,9 @@ fn survey(o: &Opts) -> Result<(), String> {
             ble_dwell_ms: 0,
         },
     );
-    println!("  ch    MHz  noise  clip%  packets  /s      bad CRC");
+    if !wireless::is_classic(o.channels[0]) {
+        println!("  ch    MHz  noise  clip%  packets  /s      bad CRC");
+    }
     let mut status = BleStatus::default();
     for &ch in &o.channels {
         radio.tune(tune_freq(ch), o.amp)?;
@@ -148,6 +160,15 @@ fn survey(o: &Opts) -> Result<(), String> {
             worker.block(b.samples, b.frequency, b.rate);
         }
         status = drain(&radio, &shared)?;
+        if wireless::is_classic(ch) {
+            println!(
+                "{} MHz: {:.2} % clipped, {} piconets so far",
+                wireless::bt_freq(ch) / 1_000_000,
+                100.0 * clipped as f32 / looked.max(1) as f32,
+                status.classic.len()
+            );
+            continue;
+        }
         let (ok, bad, secs) = status.per_channel[(ch - 37) as usize];
         println!(
             "  {ch}   {}  {:>5.1}  {:>5.2}  {ok:>7}  {:>6.1}  {bad:>7}",
@@ -159,11 +180,33 @@ fn survey(o: &Opts) -> Result<(), String> {
         let _ = std::io::stdout().flush();
     }
     println!(
-        "\ndecoder load {:.0} %, {} blocks lost\n{} devices",
+        "\ndecoder load {:.0} %, {} blocks lost",
         100.0 * status.load,
-        status.dropped_blocks,
-        status.devices.len()
+        status.dropped_blocks
     );
+    if wireless::is_classic(o.channels[0]) {
+        println!("\nLAP     UAP    dBFS  packets  channels  longest  state / packet types");
+        for c in &status.classic {
+            println!(
+                "{:06X}  {}  {:>5.1}  {:>7}  {:>8}  {:>4.0} us  {} / {}",
+                c.lap,
+                c.uaps
+                    .map_or("?    ".into(), |u| format!("{:02X}/{:02X}", u[0], u[1])),
+                c.rssi_db,
+                c.packets,
+                c.channels,
+                c.longest_us,
+                c.state,
+                c.kinds
+                    .iter()
+                    .map(|(k, n)| format!("{k}: {n}"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+        }
+        return Ok(());
+    }
+    println!("{} devices", status.devices.len());
     println!(
         "address              k    dBFS  packets  37/38/39        interval  kinds / what / maker / services / name"
     );
@@ -224,6 +267,8 @@ mod tests {
         .unwrap();
         assert_eq!(o.freq, Some(2_441_000_000));
         assert_eq!((o.amp, o.lna, o.vga), (true, 32, 30));
+        let o = parse(&args("--bt-survey --classic")).unwrap();
+        assert_eq!(o.channels, wireless::CLASSIC_RANGES);
         assert!(parse(&args("--bt-survey --channels 5")).is_err());
         assert!(parse(&args("--bt-survey --mhz x")).is_err());
     }
