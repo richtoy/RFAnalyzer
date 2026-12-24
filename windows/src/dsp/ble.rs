@@ -31,12 +31,26 @@ const RATE: f64 = 4e6;
 /// Advertising access address, as sent (LSB first), preceded by the 0xAA preamble.
 const ACCESS_ADDRESS: u32 = 0x8E89_BED6;
 const SYNC_BITS: u64 = 0xAA | ((ACCESS_ADDRESS as u64) << 8);
+/// Preamble + access address.
+const SYNC_LEN: usize = 40;
 /// Longest PDU payload accepted on an advertising channel (legacy is 37, extended headers
 /// on the primary channels are short).
 const MAX_PAYLOAD: usize = 60;
 /// Samples (4 MS/s) needed after the access address for the longest packet.
-const MAX_TAIL: usize = (2 + MAX_PAYLOAD + 3) * 8 * SPS + 8;
-const FIR_TAPS: usize = 31;
+const MAX_TAIL: usize = (2 + MAX_PAYLOAD + 3 + 1) * 8 * SPS;
+/// Samples kept before the next one to examine: the sync word and the packet filter's reach.
+const HISTORY: usize = (SYNC_LEN + 8) * SPS;
+const FIR_TAPS: usize = 64;
+/// Sync word correlation, 0–1, above which a packet is tried. Noise alone passes 0.5 a few
+/// times per second; a packet at the decoder's limit reaches about 0.6.
+const SYNC_MIN: f32 = 0.52;
+/// Bits compared at once when deciding one bit (the one in the middle).
+const WINDOW: usize = 5;
+/// Samples across that window, both edges included.
+const WINDOW_LEN: usize = WINDOW * SPS + 1;
+/// When the CRC fails, this many of the least certain bits are tried flipped, one or two at a
+/// time. 21 tries against a 24-bit CRC let a wrong packet through about once in 800 000.
+const WEAK_BITS: usize = 6;
 
 #[derive(Clone, Debug)]
 pub struct BlePacket {
@@ -47,6 +61,8 @@ pub struct BlePacket {
     pub header: u8,
     pub payload: Vec<u8>,
     pub crc_ok: bool,
+    /// bits corrected to make the CRC match
+    pub fixed: u8,
     /// mean power over the packet, dBFS
     pub rssi_db: f32,
     /// frequency error of the transmitter (plus the HackRF's), Hz
@@ -65,37 +81,81 @@ impl BlePacket {
 pub struct BleReceiver {
     pub channel: u8,
     taps: [f32; FIR_TAPS],
-    hist: [C32; FIR_TAPS],
+    /// filter history, real and imaginary parts, written twice so that the last [`FIR_TAPS`]
+    /// samples are always one slice
+    hist_re: [f32; 2 * FIR_TAPS],
+    hist_im: [f32; 2 * FIR_TAPS],
     hpos: usize,
     mix: u8,
     dec: u8,
-    prev: C32,
-    /// discriminator output and power at 4 MS/s, from index `base` on
-    d: Vec<f32>,
-    p: Vec<f32>,
+    /// baseband at 4 MS/s, from index `base` on
+    z: Vec<C32>,
+    /// Im(z[n]·z*[n−4]), positive for a 1: the discriminator over one bit
+    v: Vec<f32>,
     base: u64,
-    /// next index in `d` to examine
+    /// next index in `z` to examine
     next: usize,
-    regs: [u64; SPS],
-    /// packets with a sync but a bad CRC
-    pub crc_errors: u64,
+    corr: Vec<f32>,
+    /// ideal waveform of the sync word, bit edges included
+    sync_ref: Vec<C32>,
+    /// ideal waveforms of every bit pattern in the window
+    patterns: Vec<[C32; WINDOW_LEN]>,
+    noise: f32,
     /// input samples (20 MS/s) processed so far
     pub t: u64,
 }
 
+/// Ideal GFSK waveform (BT 0.5, modulation index 0.5) for a bit sequence, sampled from the first
+/// bit's start to the last bit's end. The bits outside count as "no deviation".
+fn waveform(bits: &[f32]) -> Vec<C32> {
+    const OVER: usize = 8;
+    let per_bit = SPS * OVER;
+    // Gaussian filter's impulse response, in steps of 1/(SPS·OVER) bit
+    let sigma = 2f32.ln().sqrt() / (std::f32::consts::TAU * 0.5) * per_bit as f32;
+    let half = (3.0 * sigma) as i64;
+    let g: Vec<f32> = (-half..=half)
+        .map(|k| (-((k * k) as f32) / (2.0 * sigma * sigma)).exp())
+        .collect();
+    let norm: f32 = g.iter().sum();
+    let n = bits.len() * per_bit;
+    let mut phase = 0f32;
+    let mut out = vec![C32::new(1.0, 0.0)];
+    for i in 0..n {
+        let f: f32 = g
+            .iter()
+            .enumerate()
+            .map(|(j, gk)| {
+                let at = i as i64 + j as i64 - half;
+                if at >= 0 && (at as usize) < n {
+                    bits[at as usize / per_bit] * gk
+                } else {
+                    0.0
+                }
+            })
+            .sum::<f32>()
+            / norm;
+        phase += std::f32::consts::FRAC_PI_2 * f / per_bit as f32;
+        if (i + 1) % OVER == 0 {
+            out.push(C32::from_polar(1.0, phase));
+        }
+    }
+    out
+}
+
+fn sign(word: u64, bit: usize) -> f32 {
+    if (word >> bit) & 1 == 1 { 1.0 } else { -1.0 }
+}
+
 impl BleReceiver {
     pub fn new(channel: u8) -> Self {
-        // windowed-sinc low-pass, cut-off 1 MHz at 20 MS/s
+        // Windowed-sinc low-pass at 20 MS/s. A packet is about 1 MHz wide; ±650 kHz leaves room
+        // for transmitters up to 100 kHz off and keeps out the noise and Wi-Fi beside it.
         let mut taps = [0f32; FIR_TAPS];
-        let fc = 1.0e6 / 20e6;
+        let fc = 0.65e6 / 20e6;
         let m = (FIR_TAPS - 1) as f64 / 2.0;
         for (i, t) in taps.iter_mut().enumerate() {
-            let x = i as f64 - m;
-            let sinc = if x == 0.0 {
-                2.0 * fc
-            } else {
-                (std::f64::consts::TAU * fc * x).sin() / (std::f64::consts::PI * x)
-            };
+            let x = i as f64 - m; // never 0: the number of taps is even
+            let sinc = (std::f64::consts::TAU * fc * x).sin() / (std::f64::consts::PI * x);
             let w = 0.54 - 0.46 * (std::f64::consts::TAU * i as f64 / (FIR_TAPS - 1) as f64).cos();
             *t = (sinc * w) as f32;
         }
@@ -103,27 +163,42 @@ impl BleReceiver {
         for t in taps.iter_mut() {
             *t /= g;
         }
+        let sync: Vec<f32> = (0..SYNC_LEN).map(|j| sign(SYNC_BITS, j)).collect();
+        let patterns = (0..1u64 << WINDOW)
+            .map(|p| {
+                let bits: Vec<f32> = (0..WINDOW).map(|j| sign(p, j)).collect();
+                waveform(&bits).try_into().expect("window length")
+            })
+            .collect();
         Self {
             channel,
             taps,
-            hist: [C32::new(0.0, 0.0); FIR_TAPS],
+            hist_re: [0.0; 2 * FIR_TAPS],
+            hist_im: [0.0; 2 * FIR_TAPS],
             hpos: 0,
             mix: 0,
             dec: 0,
-            prev: C32::new(0.0, 0.0),
-            d: Vec::with_capacity(1 << 17),
-            p: Vec::with_capacity(1 << 17),
+            z: vec![C32::new(0.0, 0.0); HISTORY],
+            v: vec![0.0; HISTORY],
             base: 0,
-            next: 3,
-            regs: [0; SPS],
-            crc_errors: 0,
+            next: HISTORY,
+            corr: Vec::new(),
+            sync_ref: waveform(&sync),
+            patterns,
+            noise: 0.0,
             t: 0,
         }
+    }
+
+    /// Noise floor in the packet filter's 1.3 MHz, dBFS.
+    pub fn noise_db(&self) -> f32 {
+        10.0 * self.noise.max(1e-10).log10()
     }
 
     /// Processes a block of 20 MS/s samples (hardware tuned [`TUNE_OFFSET`] below the channel).
     pub fn process(&mut self, x: &[C32], out: &mut Vec<BlePacket>) {
         self.t += x.len() as u64;
+        let first = self.z.len();
         for &s in x {
             // mix down by fs/4: multiply by e^(-jπn/2) = 1, -j, -1, +j
             let m = match self.mix {
@@ -133,143 +208,269 @@ impl BleReceiver {
                 _ => C32::new(-s.im, s.re),
             };
             self.mix = (self.mix + 1) & 3;
-            self.hist[self.hpos] = m;
+            for at in [self.hpos, self.hpos + FIR_TAPS] {
+                self.hist_re[at] = m.re;
+                self.hist_im[at] = m.im;
+            }
             self.hpos = (self.hpos + 1) % FIR_TAPS;
             self.dec += 1;
             if self.dec < 5 {
                 continue;
             }
             self.dec = 0;
-            let mut z = C32::new(0.0, 0.0);
-            for k in 0..FIR_TAPS {
-                z += self.hist[(self.hpos + k) % FIR_TAPS] * self.taps[k];
-            }
-            let q = z * self.prev.conj();
-            self.prev = z;
-            self.d.push(q.im.atan2(q.re));
-            self.p.push(z.norm_sqr());
+            let y = C32::new(
+                dot(&self.taps, &self.hist_re[self.hpos..]),
+                dot(&self.taps, &self.hist_im[self.hpos..]),
+            );
+            let q = y * self.z[self.z.len() - SPS].conj();
+            self.z.push(y);
+            self.v.push(q.im);
         }
+        self.track_noise(first);
         self.search(out);
     }
 
+    /// Noise floor: a low percentile of the power in 16 µs pieces, so packets don't count.
+    fn track_noise(&mut self, first: usize) {
+        let mut p: Vec<f32> = self.z[first..]
+            .chunks_exact(64)
+            .map(|c| c.iter().map(|z| z.norm_sqr()).sum::<f32>() / 64.0)
+            .collect();
+        if p.len() < 16 {
+            return;
+        }
+        let k = p.len() / 4;
+        let now = *p.select_nth_unstable_by(k, f32::total_cmp).1;
+        self.noise = if self.noise == 0.0 {
+            now
+        } else {
+            self.noise * 0.95 + now * 0.05
+        };
+    }
+
+    /// Correlates the samples not examined yet with the sync word: `corr[i]` belongs to an access
+    /// address ending at `next + i`. 1 is a perfect match.
+    fn correlate(&mut self, end: usize) {
+        let n0 = self.next;
+        self.corr.clear();
+        self.corr.resize(end - n0, 0.0);
+        for j in 0..SYNC_LEN {
+            let from = n0 - SPS * (SYNC_LEN - 1 - j);
+            let v = &self.v[from..from + self.corr.len()];
+            if sign(SYNC_BITS, j) > 0.0 {
+                self.corr.iter_mut().zip(v).for_each(|(c, v)| *c += v);
+            } else {
+                self.corr.iter_mut().zip(v).for_each(|(c, v)| *c -= v);
+            }
+        }
+        // the energy under the sync word, as a running sum (restarted with every block)
+        let span = SYNC_LEN * SPS;
+        let mut e: f64 = self.z[n0 - span..n0]
+            .iter()
+            .map(|z| z.norm_sqr() as f64)
+            .sum();
+        for (i, c) in self.corr.iter_mut().enumerate() {
+            let n = n0 + i;
+            e += self.z[n].norm_sqr() as f64 - self.z[n - span].norm_sqr() as f64;
+            *c *= SPS as f32 / (e as f32).max(1e-12);
+        }
+    }
+
     fn search(&mut self, out: &mut Vec<BlePacket>) {
-        let len = self.d.len();
-        while self.next + MAX_TAIL < len {
-            let n = self.next;
-            let s = self.d[n - 3] + self.d[n - 2] + self.d[n - 1] + self.d[n];
-            let k = ((self.base + n as u64) % SPS as u64) as usize;
-            let r = (self.regs[k] >> 1) | (((s > 0.0) as u64) << 39);
-            self.regs[k] = r;
-            let aa_err = ((r >> 8) as u32 ^ ACCESS_ADDRESS).count_ones();
-            let pre_err = ((r & 0xFF) as u8 ^ 0xAA).count_ones();
-            if aa_err <= 1 && pre_err <= 2 {
-                // the same packet also lines up at the neighbouring sample phases: try the
-                // clearest eye first, the others only if its CRC fails, and report it once
-                let mut cands: Vec<(usize, f32, f32)> = (0..SPS)
-                    .filter_map(|j| {
-                        let m = n + j;
-                        self.fit(m).map(|(a, c)| (m, a, c))
-                    })
-                    .filter(|&(m, _, _)| m >= n.saturating_sub(1))
-                    .collect();
-                if n >= 1 {
-                    if let Some((a, c)) = self.fit(n - 1) {
-                        cands.push((n - 1, a, c));
+        let len = self.z.len();
+        if len <= self.next + MAX_TAIL {
+            return;
+        }
+        let end = len - MAX_TAIL;
+        self.correlate(end);
+        let n0 = self.next;
+        let corr = std::mem::take(&mut self.corr);
+        let mut n = n0;
+        while n < end {
+            if corr[n - n0] < SYNC_MIN {
+                n += 1;
+                continue;
+            }
+            // the best alignment is the highest of the next few
+            let last = (n + SPS).min(end);
+            let best = (n..last)
+                .max_by(|&a, &b| corr[a - n0].total_cmp(&corr[b - n0]))
+                .unwrap_or(n);
+            let mut pkt = self.decode(best);
+            if !pkt.as_ref().is_some_and(|p| p.crc_ok) {
+                for m in [best - 1, best + 1] {
+                    if let Some(p) = self.decode(m).filter(|p| p.crc_ok) {
+                        pkt = Some(p);
+                        break;
                     }
-                }
-                cands.sort_by(|x, y| y.1.total_cmp(&x.1));
-                let mut first: Option<BlePacket> = None;
-                let mut good: Option<BlePacket> = None;
-                for &(m, a, c) in cands.iter().take(3) {
-                    if let Some(pkt) = self.decode(m, a, c) {
-                        if pkt.crc_ok {
-                            good = Some(pkt);
-                            break;
-                        }
-                        first.get_or_insert(pkt);
-                    }
-                }
-                if let Some(pkt) = good.or(first) {
-                    let end = n + (2 + pkt.payload.len() + 3) * 8 * SPS;
-                    if !pkt.crc_ok {
-                        self.crc_errors += 1;
-                    }
-                    out.push(pkt);
-                    self.next = end;
-                    self.regs = [0; SPS];
-                    continue;
                 }
             }
-            self.next += 1;
+            n = best + SPS;
+            if let Some(p) = pkt {
+                if p.crc_ok {
+                    n = best + (2 + p.payload.len() + 3) * 8 * SPS;
+                    out.push(p);
+                } else if self.sync_errors(best) <= 1 {
+                    // certainly a packet; a stronger one may start inside it, so go on from here
+                    out.push(p);
+                }
+            }
         }
-        // keep enough history for the 40 sync symbols before `next`
-        let keep_from = self.next.saturating_sub(48 * SPS);
-        if keep_from > 0 {
-            self.d.drain(..keep_from);
-            self.p.drain(..keep_from);
-            self.base += keep_from as u64;
-            self.next -= keep_from;
-        }
+        self.corr = corr;
+        self.next = n;
+        let keep_from = self.next.min(len) - HISTORY;
+        self.z.drain(..keep_from);
+        self.v.drain(..keep_from);
+        self.base += keep_from as u64;
+        self.next -= keep_from;
     }
 
-    /// Least-squares fit of the 40 known sync bits ending at sample `n`: v = a·b + c, where
-    /// `a` is the eye opening and `c` the frequency offset. None if there is no eye.
-    fn fit(&self, n: usize) -> Option<(f32, f32)> {
-        if n < 39 * SPS + 3 || n + MAX_TAIL >= self.d.len() + 8 {
-            return None;
-        }
-        let sym = |end: usize| self.d[end - 3] + self.d[end - 2] + self.d[end - 1] + self.d[end];
-        let (mut sb, mut sv, mut svb) = (0f32, 0f32, 0f32);
-        for j in 0..40 {
-            let b = if (SYNC_BITS >> j) & 1 == 1 { 1.0 } else { -1.0 };
-            let v = sym(n - SPS * (39 - j));
-            sb += b;
-            sv += v;
-            svb += v * b;
-        }
-        let nn = 40.0;
-        let a = (svb - sb * sv / nn) / (nn - sb * sb / nn);
-        let c = (sv - a * sb) / nn;
-        (a > 0.05).then_some((a, c))
+    /// Wrong bits in the 40-bit sync word whose last bit ends at sample `n`.
+    fn sync_errors(&self, n: usize) -> usize {
+        (0..SYNC_LEN)
+            .filter(|&j| self.v[n - SPS * (SYNC_LEN - 1 - j)] * sign(SYNC_BITS, j) <= 0.0)
+            .count()
     }
 
-    /// `n` is the index of the last sample of the access address's last bit.
-    fn decode(&self, n: usize, _a: f32, c: f32) -> Option<BlePacket> {
-        let sym = |end: usize| self.d[end - 3] + self.d[end - 2] + self.d[end - 1] + self.d[end];
-        if n + MAX_TAIL > self.d.len() + 4 {
+    /// Phase advance per sample caused by the frequency error, from the known sync word that ends
+    /// at sample `n`.
+    fn frequency_error(&self, n: usize) -> f32 {
+        let start = n - SYNC_LEN * SPS;
+        let w: Vec<C32> = self
+            .sync_ref
+            .iter()
+            .zip(&self.z[start..=n])
+            .map(|(r, z)| z * r.conj())
+            .collect();
+        let turn = |lag: usize, step: f32| {
+            let s: C32 = w[lag..]
+                .iter()
+                .zip(&w)
+                .map(|(a, b)| a * b.conj())
+                .sum::<C32>()
+                * C32::from_polar(1.0, -step * lag as f32);
+            s.arg() / lag as f32
+        };
+        // short lag: unambiguous up to ±500 kHz; long lag: precise
+        let coarse = turn(4, 0.0);
+        coarse + turn(32, coarse)
+    }
+
+    /// Decodes the packet whose access address ends at sample `n` (a bit edge).
+    fn decode(&self, n: usize) -> Option<BlePacket> {
+        let step = self.frequency_error(n);
+        let mut bits = BitReader {
+            rx: self,
+            edge: n,
+            step,
+        };
+        let mut soft: Vec<f32> = Vec::with_capacity(400);
+        let mut air: Vec<u8> = Vec::with_capacity(48);
+        let mut read = |count: usize, air: &mut Vec<u8>, soft: &mut Vec<f32>| {
+            for _ in 0..count {
+                let mut b = 0u8;
+                for k in 0..8 {
+                    let m = bits.bit(soft.len());
+                    b |= ((m > 0.0) as u8) << k;
+                    soft.push(m.abs());
+                }
+                air.push(b);
+            }
+        };
+        read(2, &mut air, &mut soft);
+        let len = {
+            let mut w = Whitener::new(self.channel);
+            w.byte(air[0]);
+            w.byte(air[1]) as usize
+        };
+        if len > MAX_PAYLOAD {
             return None;
         }
-        let bit = |q: usize| -> u8 { (sym(n + SPS * (q + 1)) - c > 0.0) as u8 };
-        let byte = |i: usize| -> u8 { (0..8).fold(0u8, |v, k| v | (bit(8 * i + k) << k)) };
-        let mut w = Whitener::new(self.channel);
-        let h0 = w.byte(byte(0));
-        let h1 = w.byte(byte(1));
-        let plen = h1 as usize;
-        if plen > MAX_PAYLOAD {
-            return None;
+        read(len + 3, &mut air, &mut soft);
+
+        let unwhiten = |air: &[u8]| -> Vec<u8> {
+            let mut w = Whitener::new(self.channel);
+            air.iter().map(|&b| w.byte(b)).collect()
+        };
+        let good = |b: &[u8]| crc24(&b[..2 + len]) == b[2 + len..];
+        let mut bytes = unwhiten(&air);
+        let mut crc_ok = good(&bytes);
+        let mut fixed = 0;
+        if !crc_ok {
+            // whitening is an XOR, so a bit flipped on air is the same bit flipped here. The
+            // header is left alone: its length has been used already.
+            let mut weak: Vec<usize> = (16..soft.len()).collect();
+            weak.sort_by(|&a, &b| soft[a].total_cmp(&soft[b]));
+            weak.truncate(WEAK_BITS);
+            'tries: for (i, &a) in weak.iter().enumerate() {
+                for &b in &weak[i..] {
+                    let mut t = bytes.clone();
+                    t[a / 8] ^= 1 << (a % 8);
+                    if b != a {
+                        t[b / 8] ^= 1 << (b % 8);
+                    }
+                    if good(&t) {
+                        bytes = t;
+                        crc_ok = true;
+                        fixed = 1 + (b != a) as u8;
+                        break 'tries;
+                    }
+                }
+            }
         }
-        let mut pdu = vec![h0, h1];
-        for i in 0..plen {
-            pdu.push(w.byte(byte(2 + i)));
-        }
-        let crc_rx = [
-            w.byte(byte(2 + plen)),
-            w.byte(byte(3 + plen)),
-            w.byte(byte(4 + plen)),
-        ];
-        let crc_ok = crc24(&pdu) == crc_rx;
-        let end = n + (5 + plen) * 8 * SPS;
-        let pw: f32 = self.p[n - 39 * SPS..end].iter().sum::<f32>() / (end - (n - 39 * SPS)) as f32;
-        let cfo_hz = (c / SPS as f32) * RATE as f32 / std::f32::consts::TAU;
+        let span = &self.z[n - SYNC_LEN * SPS..n + soft.len() * SPS];
+        let power = span.iter().map(|z| z.norm_sqr()).sum::<f32>() / span.len() as f32;
         Some(BlePacket {
             t: (self.base + n as u64) * 5,
             channel: self.channel,
-            header: h0,
-            payload: pdu[2..].to_vec(),
+            header: bytes[0],
+            payload: bytes[2..2 + len].to_vec(),
             crc_ok,
-            rssi_db: 10.0 * pw.max(1e-20).log10(),
-            cfo_hz,
+            fixed,
+            rssi_db: 10.0 * power.max(1e-20).log10(),
+            cfo_hz: step * RATE as f32 / std::f32::consts::TAU,
         })
+    }
+}
+
+fn dot(a: &[f32; FIR_TAPS], b: &[f32]) -> f32 {
+    let mut acc = [0f32; 8];
+    for (a, b) in a.chunks_exact(8).zip(b.chunks_exact(8)) {
+        for k in 0..8 {
+            acc[k] += a[k] * b[k];
+        }
+    }
+    acc.iter().sum()
+}
+
+/// Decides the bits after a sync word one by one. Each decision compares five bits' worth of
+/// signal with the ideal waveform of all 32 patterns, without needing the carrier's phase, and
+/// takes the middle bit of the best match. That is several dB better than looking at the frequency of
+/// one bit at a time, because a bit's waveform is smeared over its neighbours.
+struct BitReader<'a> {
+    rx: &'a BleReceiver,
+    edge: usize,
+    step: f32,
+}
+
+impl BitReader<'_> {
+    /// Bit `q` after the access address: positive for a 1, larger = more certain.
+    fn bit(&mut self, q: usize) -> f32 {
+        let from = self.edge + SPS * q - SPS * (WINDOW / 2);
+        let mut x = [C32::new(0.0, 0.0); WINDOW_LEN];
+        let turn = C32::from_polar(1.0, -self.step);
+        let mut r = C32::new(1.0, 0.0);
+        for (x, z) in x.iter_mut().zip(&self.rx.z[from..from + WINDOW_LEN]) {
+            *x = z * r;
+            r *= turn;
+        }
+        let mut best = [0f32; 2];
+        for (p, w) in self.rx.patterns.iter().enumerate() {
+            let s: C32 = x.iter().zip(w).map(|(x, w)| x * w.conj()).sum();
+            let b = &mut best[(p >> (WINDOW / 2)) & 1];
+            *b = b.max(s.norm());
+        }
+        best[1] - best[0]
     }
 }
 
@@ -701,5 +902,34 @@ mod bench {
             t.elapsed(),
             out.len()
         );
+    }
+
+    /// Share of packets decoded against signal strength. The SNR is in the full 20 MHz: in the
+    /// 1 MHz a packet occupies it is 13 dB more.
+    #[test]
+    #[ignore]
+    fn sensitivity() {
+        let pdu = super::tests::adv_pdu([0xC0, 1, 2, 3, 4, 5], "Some device");
+        for cfo in [0.0, 60e3] {
+            for snr in [-10.0, -8.0, -7.0, -6.0, -5.0, -4.0, -3.0, -2.0, 0.0, 3.0] {
+                let n = 200;
+                let mut rx = super::BleReceiver::new(37);
+                let mut out = Vec::new();
+                for i in 0..n {
+                    let x = super::tests::ble_signal(&pdu, 37, cfo, snr, 77 + 1000 * i);
+                    rx.process(&x, &mut out);
+                }
+                rx.process(&vec![super::C32::new(0.0, 0.0); 40_000], &mut out);
+                let ok = out.iter().filter(|p| p.crc_ok).count();
+                eprintln!(
+                    "cfo {:3.0} kHz  SNR {:5.1} dB (1 MHz: {:4.1})  {:5.1} %  bad {}",
+                    cfo / 1e3,
+                    snr,
+                    snr + 13.0,
+                    100.0 * ok as f64 / n as f64,
+                    out.len() - ok
+                );
+            }
+        }
     }
 }
