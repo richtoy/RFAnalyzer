@@ -1318,7 +1318,7 @@ mod tests {
         assert_eq!(b.classic.len(), 1);
         let c = &b.classic[0];
         assert_eq!((c.lap, c.state), (0x3A5C71, "Connection"));
-        assert!(c.uap == Some(0x5E) && c.channels > 5 && c.kinds.len() == 2);
+        assert!(c.uap == Some(0x5E) && c.channels > 5 && c.kinds.len() == 3);
         assert_eq!(b.channel, 102);
     }
 

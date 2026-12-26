@@ -33,8 +33,12 @@ const NEED_BITS: usize = 126;
 const MAX_BURST: usize = 3200 * SPS;
 /// How far over the noise a burst must be (power ratio, 9 dB).
 const BURST_RATIO: f32 = 8.0;
-/// The sync word is looked for in this many bits after the detected start of a burst.
-const START_SLACK: usize = 14;
+/// The sync word is looked for in this many bits after the detected start of a burst. Some phones
+/// send a bare carrier for 25 µs before the packet, and a strong one is noticed even earlier.
+const START_SLACK: usize = 48;
+/// Mean phase advance over a bit, without sign, above which there can't be a sync word: a packet
+/// has about 0.8 rad, noise and Wi-Fi 1.6.
+const MAX_ADVANCE: f32 = 1.3;
 
 /// LAP of the general inquiry ("which devices are there?").
 pub const LAP_INQUIRY: u32 = 0x9E8B33;
@@ -46,8 +50,10 @@ const PN: u64 = 0x8384_8D96_BBCC_54FC;
 const GENERATOR: u64 = 0o260534236651;
 
 /// Remainder of the 64-bit word divided by the code's generator: 0 for a code word.
-fn syndrome(mut w: u64) -> u64 {
-    for i in (34..64).rev() {
+const fn syndrome(mut w: u64) -> u64 {
+    let mut i = 64;
+    while i > 34 {
+        i -= 1;
         if (w >> i) & 1 == 1 {
             w ^= GENERATOR << (i - 34);
         }
@@ -66,20 +72,33 @@ pub fn sync_word(lap: u32) -> u64 {
     (info | syndrome(info)) ^ PN
 }
 
+/// The syndromes of single wrong bits.
+const ONE_BIT: [u64; 64] = {
+    let mut t = [0; 64];
+    let mut i = 0;
+    while i < 64 {
+        t[i] = syndrome(1 << i);
+        i += 1;
+    }
+    t
+};
+
 /// LAP of a received sync word with at most one wrong bit.
 fn lap_of(word: u64) -> Option<(u32, u8)> {
-    let barker_ok = |w: u64| {
-        let lap_msb = (w >> 57) & 1;
-        (w >> 58) == if lap_msb == 1 { 0b010011 } else { 0b101100 }
-    };
+    // the last 7 bits are one of two complementary patterns: rules out most words at once
+    let off = ((word >> 57) as u32 ^ 0b1011000).count_ones();
+    if (2..=5).contains(&off) {
+        return None;
+    }
     let s = syndrome(word ^ PN);
     let (w, errors) = if s == 0 {
         (word, 0)
     } else {
-        let bit = (0..64).find(|&i| syndrome(1 << i) == s)?;
+        let bit = ONE_BIT.iter().position(|&b| b == s)?;
         (word ^ (1 << bit), 1)
     };
-    barker_ok(w).then_some((((w >> 34) & 0xFF_FFFF) as u32, errors))
+    let end = w >> 57;
+    (end == 0b1011000 || end == 0b0100111).then_some((((w >> 34) & 0xFF_FFFF) as u32, errors))
 }
 
 #[derive(Clone, Debug)]
@@ -269,10 +288,23 @@ impl ClassicReceiver {
             .windows(FINE + 1)
             .map(|w| (w[FINE] * w[0].conj()).arg())
             .collect();
-        let mut best: Option<(u32, usize, u32, f32)> = None; // errors, start, LAP, offset
+        // errors, clearness of the bits, start, LAP, frequency offset
+        let mut best: Option<(u32, f32, usize, u32, f32)> = None;
+        // sum of |v| over the 64 bits, for each of the bit timings, moved along bit by bit
+        let mut advance = [0f32; FINE];
         for s in 0..START_SLACK * FINE {
-            if s + 64 * FINE > v.len() {
+            let done = best.is_some_and(|b| b.0 == 0 && s > b.2 + 2 * FINE);
+            if done || s + 64 * FINE > v.len() {
                 break;
+            }
+            let sum = &mut advance[s % FINE];
+            if s < FINE {
+                *sum = (0..64).map(|b| v[s + b * FINE].abs()).sum();
+            } else {
+                *sum += v[s + 63 * FINE].abs() - v[s - FINE].abs();
+            }
+            if *sum > 64.0 * MAX_ADVANCE {
+                continue;
             }
             let at = |b: usize| v[s + b * FINE];
             // Sync words hold about as many ones as zeros, so their mean is the frequency error
@@ -288,20 +320,24 @@ impl ClassicReceiver {
                     .filter(|h| h.0 <= 7),
             };
             if let Some((e, lap)) = hit {
-                if best.is_none_or(|b| e < b.0) {
-                    best = Some((e, s, lap, c));
+                // several timings fit: the clearest bits are in the middle of these
+                let clear = (0..64).map(|b| (at(b) - c).abs()).sum::<f32>();
+                if best.is_none_or(|b| e < b.0 || e == b.0 && clear > b.1) {
+                    best = Some((e, clear, s, lap, c));
                 }
             }
         }
-        let (errors, s, lap, c) = best?;
+        let (errors, _, s, lap, c) = best?;
         if errors == 0 && !self.known.iter().any(|k| k.0 == lap) {
             if self.known.len() >= 64 {
                 self.known.remove(0);
             }
             self.known.push((lap, sync_word(lap)));
         }
+        // from the preamble's 4 bits before the sync word on: what came before is not the packet
+        let dur_us = (to - from) as f32 / SPS as f32 - s as f32 / FINE as f32 + 4.0;
         // header: each bit three times, after the 4 trailer bits
-        let long_enough = to - from >= 100 * SPS && s + NEED_BITS * FINE - 4 * FINE <= v.len();
+        let long_enough = dur_us >= 110.0 && s + NEED_BITS * FINE - 4 * FINE <= v.len();
         let header = long_enough.then(|| {
             (0..18).fold(0u32, |h, b| {
                 let m: f32 = (0..3).map(|r| v[s + (68 + 3 * b + r) * FINE] - c).sum();
@@ -316,7 +352,7 @@ impl ClassicReceiver {
             lap,
             header,
             rssi_db: 10.0 * power.max(1e-20).log10(),
-            dur_us: (to - from) as f32 / SPS as f32,
+            dur_us,
         })
     }
 }
@@ -396,7 +432,7 @@ fn packet_type(data: u32) -> u8 {
 
 /// Bursts shorter than this, as measured, are access code and header without payload (126 µs); the
 /// shortest packet with a payload is 171 µs.
-pub const BARE_US: f32 = 158.0;
+pub const BARE_US: f32 = 150.0;
 
 /// Can a packet of this type last this long? NULL and POLL are access code and header alone,
 /// 126 µs; the others have a payload of up to 1, 3 (types 10–13) or 5 slots.
@@ -554,6 +590,8 @@ pub mod tests {
     }
 
     /// Packets of one piconet on random channels at 20 MS/s: access code, header, random payload.
+    /// As a strong phone sends them: with a carrier rising for 8 µs and steady for 20 before the
+    /// packet.
     pub fn piconet_signal(lap: u32, uap: u8, clk0: u8, packets: usize, snr_db: f32) -> Vec<C32> {
         let mut seed = 12345u64;
         let mut rnd = move || {
@@ -568,20 +606,21 @@ pub mod tests {
         for i in 0..packets {
             let clk = (clk0 as usize + 3 * i) as u8 & 63;
             let sync = sync_word(lap);
-            let mut bits: Vec<u8> = Vec::new();
+            // 2 = carrier without modulation
+            let mut bits = vec![2u8; 28];
             let first = (sync & 1) as u8;
             bits.extend([first, first ^ 1, first, first ^ 1]);
             bits.extend((0..64).map(|b| ((sync >> b) & 1) as u8));
             let last = (sync >> 63) as u8;
             bits.extend([last ^ 1, last, last ^ 1, last]);
-            // LT_ADDR 1; DH1, and every third packet a POLL (header only)
-            let poll = i % 3 == 0;
-            let data = 1 | (if poll { 1 } else { 4 } << 3) | ((i as u32 & 1) << 8);
+            // LT_ADDR 1; POLL (header only), DH1 and DH3 in turn
+            let (kind, payload) = [(1, 0), (4, 200), (11, 1300)][i % 3];
+            let data = 1 | (kind << 3) | ((i as u32 & 1) << 8);
             let head = (data | (hec(data, uap) as u32) << 10) ^ header_whitening(clk);
             for b in 0..18 {
                 bits.extend([((head >> b) & 1) as u8; 3]);
             }
-            bits.extend((0..if poll { 0 } else { 200 }).map(|_| (rnd() & 1) as u8));
+            bits.extend((0..payload).map(|_| (rnd() & 1) as u8));
             let ch = 2 + rnd() % 16;
             let f0 = (ClassicReceiver::offset_mhz(ch as usize) as f32 + 0.02) / 20.0;
             let (mut ph, mut dev) = (0f32, 0f32);
@@ -590,10 +629,11 @@ pub mod tests {
                 .take(bits.len() * 20)
                 .enumerate()
             {
-                let b = if bits[k / 20] == 1 { 1.0 } else { -1.0 };
+                let b = [-1.0, 1.0, 0.0][bits[k / 20] as usize];
+                let level = if k < 160 { 0.01 } else { 0.2 };
                 dev += (b - dev) * 0.15; // roughly the Gaussian filter
                 ph += std::f32::consts::TAU * (f0 + dev * 0.16 / 20.0);
-                *o = C32::from_polar(0.2, ph % std::f32::consts::TAU);
+                *o = C32::from_polar(level, ph % std::f32::consts::TAU);
             }
         }
         let sigma = 0.2 * 10f32.powf(-snr_db / 20.0) / 2f32.sqrt();
@@ -623,7 +663,15 @@ pub mod tests {
         let heads: Vec<_> = out.iter().filter_map(|p| net.add(p)).collect();
         assert_eq!(net.uap(), Some(0x5E));
         assert!(heads.len() > 15, "{} headers", heads.len());
-        assert!(heads.iter().all(|&kind| kind == 1 || kind == 4));
+        for (i, p) in out.iter().enumerate().filter(|_| out.len() == 40) {
+            let want = [126.0, 326.0, 1426.0][i % 3];
+            assert!(
+                (p.dur_us - want).abs() < 14.0,
+                "{} µs, not {want}",
+                p.dur_us
+            );
+        }
+        assert!(heads.iter().all(|&kind| [1, 4, 11].contains(&kind)));
     }
 
     #[test]
@@ -636,7 +684,7 @@ pub mod tests {
         let kinds: Vec<_> = out.iter().map(|p| net.add(p)).collect();
         assert_eq!(net.uap(), Some(0x5E));
         assert!(
-            kinds.iter().flatten().all(|&k| k == 1 || k == 4),
+            kinds.iter().flatten().all(|&k| [1, 4, 11].contains(&k)),
             "{kinds:?}"
         );
         assert!(kinds[45..].iter().flatten().count() >= 8, "{kinds:?}");
@@ -708,110 +756,6 @@ pub mod tests {
             });
         }
         assert_eq!(net.uap(), Some(uap));
-    }
-
-    /// Diagnosis: why are long bursts not recognised? Shows their power at the start and where the
-    /// sync word of the busiest piconet is, if anywhere. No addresses.
-    #[test]
-    #[ignore]
-    fn classic_long_bursts() {
-        let Ok(path) = std::env::var("RFA_BLE") else {
-            return;
-        };
-        let raw = std::fs::read(path).unwrap();
-        let raw = &raw[..raw.len().min(80_000_000)]; // 2 s
-        let x: Vec<C32> = raw
-            .chunks_exact(2)
-            .map(|c| C32::new(c[0] as i8 as f32 / 128.0, c[1] as i8 as f32 / 128.0))
-            .collect();
-        let mut out = Vec::new();
-        let mut rx = ClassicReceiver::new();
-        for b in x.chunks(131_072) {
-            rx.process(b, &mut out);
-        }
-        let mut count = std::collections::HashMap::<u32, u32>::new();
-        out.iter()
-            .for_each(|p| *count.entry(p.lap).or_default() += 1);
-        let lap = *count.iter().max_by_key(|c| c.1).expect("a piconet").0;
-        let sync = sync_word(lap);
-        // the channels' samples, without the scan
-        let mut rx = ClassicReceiver::new();
-        rx.noise = [1e9; CHANNELS];
-        let mut chans = vec![Vec::new(); CHANNELS];
-        for b in x.chunks(131_072) {
-            rx.filter_bank(b);
-            for (c, y) in chans.iter_mut().zip(&mut rx.y) {
-                c.append(y);
-            }
-        }
-        let db = |p: f32| 10.0 * p.max(1e-12).log10();
-        let mut shown = 0;
-        let mut dist = std::collections::BTreeMap::<u32, u32>::new();
-        for (ch, y) in chans.iter().enumerate() {
-            let p: Vec<f32> = y
-                .chunks_exact(8)
-                .map(|c| c.iter().map(|v| v.norm_sqr()).sum::<f32>() / 8.0)
-                .collect();
-            let mut s = p.clone();
-            s.sort_by(f32::total_cmp);
-            let (floor, top) = (s[s.len() / 4], s[s.len() * 997 / 1000]);
-            let limit = top / 30.0;
-            let mut i = 20;
-            let mut n_ch = 0;
-            while i + 800 < p.len() {
-                if p[i] < limit || p[i - 1] >= limit {
-                    i += 1;
-                    continue;
-                }
-                let mut e = i;
-                // bridge dips of up to 12 µs
-                while e + 4 < p.len() && p[e..e + 4].iter().any(|&v| v >= limit) {
-                    e += 1;
-                }
-                if (e - i) * 4 > 1500 {
-                    // best match of the sync word around the start, at half-bit steps
-                    let from = i * 8 - 120;
-                    let v: Vec<f32> = y[from..from + 700]
-                        .windows(3)
-                        .map(|w| (w[2] * w[0].conj()).arg())
-                        .collect();
-                    let best = (0..v.len() - 128)
-                        .map(|s| {
-                            let c = (0..64).map(|b| v[s + 2 * b]).sum::<f32>() / 64.0;
-                            let w =
-                                (0..64).fold(0u64, |w, b| w | (((v[s + 2 * b] > c) as u64) << b));
-                            ((w ^ sync).count_ones(), s as i32 - 120, c)
-                        })
-                        .min_by_key(|b| b.0)
-                        .unwrap();
-                    *dist.entry(best.0).or_default() += 1;
-                    if n_ch < 1 && shown < 14 {
-                        n_ch += 1;
-                        shown += 1;
-                        let prof: Vec<String> = p[i - 12..i + 45]
-                            .iter()
-                            .map(|&v| format!("{:.0}", db(v)))
-                            .collect();
-                        eprintln!(
-                            "ch {ch} len {} us floor {:.0} dB; sync errors {} at {:.1} us, offset {:.2} rad/bit\n   {}",
-                            (e - i) * 4,
-                            db(floor),
-                            best.0,
-                            best.1 as f32 / 2.0,
-                            best.2,
-                            prof.join(" ")
-                        );
-                    }
-                }
-                i = e.max(i + 1);
-            }
-        }
-        eprintln!("long bursts by errors in the best sync match: {dist:?}");
-        let mut lens = std::collections::BTreeMap::<u32, u32>::new();
-        out.iter()
-            .filter(|p| p.lap == lap)
-            .for_each(|p| *lens.entry(p.dur_us as u32 / 20 * 20).or_default() += 1);
-        eprintln!("recognised packets by length (us): {lens:?}");
     }
 
     /// RFA_BLE=recording.cs8 cargo test --release classic_recording -- --ignored --nocapture
