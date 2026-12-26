@@ -334,8 +334,10 @@ impl ClassicReceiver {
             }
             self.known.push((lap, sync_word(lap)));
         }
-        // from the preamble's 4 bits before the sync word on: what came before is not the packet
+        // From the preamble's 4 bits before the sync word on: what came before is not the packet.
+        // Nor is what comes after the longest possible one, when Wi-Fi follows without a gap.
         let dur_us = (to - from) as f32 / SPS as f32 - s as f32 / FINE as f32 + 4.0;
+        let dur_us = dur_us.min(LONGEST_US);
         // header: each bit three times, after the 4 trailer bits
         let long_enough = dur_us >= 110.0 && s + NEED_BITS * FINE - 4 * FINE <= v.len();
         let header = long_enough.then(|| {
@@ -433,6 +435,9 @@ fn packet_type(data: u32) -> u8 {
 /// Bursts shorter than this, as measured, are access code and header without payload (126 µs); the
 /// shortest packet with a payload is 171 µs.
 pub const BARE_US: f32 = 150.0;
+
+/// The longest packet, 5 slots.
+const LONGEST_US: f32 = 2871.0;
 
 /// Can a packet of this type last this long? NULL and POLL are access code and header alone,
 /// 126 µs; the others have a payload of up to 1, 3 (types 10–13) or 5 slots.
