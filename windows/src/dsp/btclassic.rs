@@ -143,8 +143,8 @@ impl ClassicReceiver {
         channel as i32 - (CHANNELS / 2) as i32
     }
 
-    /// Processes 20 MS/s samples and appends the packets found.
-    pub fn process(&mut self, x: &[C32], out: &mut Vec<ClassicPacket>) {
+    /// Splits 20 MS/s samples into the channels.
+    fn filter_bank(&mut self, x: &[C32]) {
         self.x.extend_from_slice(x);
         let hops = (self.x.len() + HOP).saturating_sub(TAPS) / HOP;
         let at = hops * HOP;
@@ -183,7 +183,11 @@ impl ClassicReceiver {
         }
         self.hops += hops as u64;
         self.x.drain(..at);
+    }
 
+    /// Processes 20 MS/s samples and appends the packets found.
+    pub fn process(&mut self, x: &[C32], out: &mut Vec<ClassicPacket>) {
+        self.filter_bank(x);
         let from = out.len();
         for ch in 0..CHANNELS {
             self.scan_channel(ch, out);
@@ -704,6 +708,110 @@ pub mod tests {
             });
         }
         assert_eq!(net.uap(), Some(uap));
+    }
+
+    /// Diagnosis: why are long bursts not recognised? Shows their power at the start and where the
+    /// sync word of the busiest piconet is, if anywhere. No addresses.
+    #[test]
+    #[ignore]
+    fn classic_long_bursts() {
+        let Ok(path) = std::env::var("RFA_BLE") else {
+            return;
+        };
+        let raw = std::fs::read(path).unwrap();
+        let raw = &raw[..raw.len().min(80_000_000)]; // 2 s
+        let x: Vec<C32> = raw
+            .chunks_exact(2)
+            .map(|c| C32::new(c[0] as i8 as f32 / 128.0, c[1] as i8 as f32 / 128.0))
+            .collect();
+        let mut out = Vec::new();
+        let mut rx = ClassicReceiver::new();
+        for b in x.chunks(131_072) {
+            rx.process(b, &mut out);
+        }
+        let mut count = std::collections::HashMap::<u32, u32>::new();
+        out.iter()
+            .for_each(|p| *count.entry(p.lap).or_default() += 1);
+        let lap = *count.iter().max_by_key(|c| c.1).expect("a piconet").0;
+        let sync = sync_word(lap);
+        // the channels' samples, without the scan
+        let mut rx = ClassicReceiver::new();
+        rx.noise = [1e9; CHANNELS];
+        let mut chans = vec![Vec::new(); CHANNELS];
+        for b in x.chunks(131_072) {
+            rx.filter_bank(b);
+            for (c, y) in chans.iter_mut().zip(&mut rx.y) {
+                c.append(y);
+            }
+        }
+        let db = |p: f32| 10.0 * p.max(1e-12).log10();
+        let mut shown = 0;
+        let mut dist = std::collections::BTreeMap::<u32, u32>::new();
+        for (ch, y) in chans.iter().enumerate() {
+            let p: Vec<f32> = y
+                .chunks_exact(8)
+                .map(|c| c.iter().map(|v| v.norm_sqr()).sum::<f32>() / 8.0)
+                .collect();
+            let mut s = p.clone();
+            s.sort_by(f32::total_cmp);
+            let (floor, top) = (s[s.len() / 4], s[s.len() * 997 / 1000]);
+            let limit = top / 30.0;
+            let mut i = 20;
+            let mut n_ch = 0;
+            while i + 800 < p.len() {
+                if p[i] < limit || p[i - 1] >= limit {
+                    i += 1;
+                    continue;
+                }
+                let mut e = i;
+                // bridge dips of up to 12 µs
+                while e + 4 < p.len() && p[e..e + 4].iter().any(|&v| v >= limit) {
+                    e += 1;
+                }
+                if (e - i) * 4 > 1500 {
+                    // best match of the sync word around the start, at half-bit steps
+                    let from = i * 8 - 120;
+                    let v: Vec<f32> = y[from..from + 700]
+                        .windows(3)
+                        .map(|w| (w[2] * w[0].conj()).arg())
+                        .collect();
+                    let best = (0..v.len() - 128)
+                        .map(|s| {
+                            let c = (0..64).map(|b| v[s + 2 * b]).sum::<f32>() / 64.0;
+                            let w =
+                                (0..64).fold(0u64, |w, b| w | (((v[s + 2 * b] > c) as u64) << b));
+                            ((w ^ sync).count_ones(), s as i32 - 120, c)
+                        })
+                        .min_by_key(|b| b.0)
+                        .unwrap();
+                    *dist.entry(best.0).or_default() += 1;
+                    if n_ch < 1 && shown < 14 {
+                        n_ch += 1;
+                        shown += 1;
+                        let prof: Vec<String> = p[i - 12..i + 45]
+                            .iter()
+                            .map(|&v| format!("{:.0}", db(v)))
+                            .collect();
+                        eprintln!(
+                            "ch {ch} len {} us floor {:.0} dB; sync errors {} at {:.1} us, offset {:.2} rad/bit\n   {}",
+                            (e - i) * 4,
+                            db(floor),
+                            best.0,
+                            best.1 as f32 / 2.0,
+                            best.2,
+                            prof.join(" ")
+                        );
+                    }
+                }
+                i = e.max(i + 1);
+            }
+        }
+        eprintln!("long bursts by errors in the best sync match: {dist:?}");
+        let mut lens = std::collections::BTreeMap::<u32, u32>::new();
+        out.iter()
+            .filter(|p| p.lap == lap)
+            .for_each(|p| *lens.entry(p.dur_us as u32 / 20 * 20).or_default() += 1);
+        eprintln!("recognised packets by length (us): {lens:?}");
     }
 
     /// RFA_BLE=recording.cs8 cargo test --release classic_recording -- --ignored --nocapture
