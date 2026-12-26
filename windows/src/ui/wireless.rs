@@ -813,7 +813,7 @@ fn classic_table(ui: &mut egui::Ui, s: &BleStatus) {
                 let uap = c.uap.map_or("??".into(), |u| format!("{u:02X}"));
                 ui.label(mono(format!("??:??:{uap}:{lap}")))
                     .on_hover_text("The first two bytes are never sent in the clear.");
-                ui.label(c.state).on_hover_text("Connection: packets with a header, so two devices are linked.\nCalling this device: only bare access codes. Another device is trying to reach the one with this address.\nLooking for devices: a search for anything nearby.");
+                ui.label(c.state).on_hover_text("Connection: packets with a header, so two devices are linked.\nIdle connection: linked, but hardly any packet carries data.\nCalling this device: only bare access codes. Another device is trying to reach the one with this address.\nLooking for devices: a search for anything nearby.");
                 ui.label(format!("{:.0} dB", c.rssi_db));
                 ui.label(c.packets.to_string()).on_hover_text(format!(
                     "heard on {} of 79 channels\nlongest packet {:.0} µs",

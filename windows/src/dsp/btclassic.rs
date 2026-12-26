@@ -23,6 +23,8 @@ pub const CHANNELS: usize = 20;
 /// 20 MS/s in, one output sample per channel for every 10 in.
 const HOP: usize = 10;
 const TAPS: usize = 5 * CHANNELS;
+/// Hops the filter bank handles together.
+const BATCH: usize = 32;
 /// Channel sample rate, per microsecond (and per bit).
 const SPS: usize = 2;
 /// Bits needed from a burst's start: preamble 4, sync word 64, trailer 4, header 54.
@@ -31,8 +33,12 @@ const NEED_BITS: usize = 126;
 const MAX_BURST: usize = 3200 * SPS;
 /// How far over the noise a burst must be (power ratio, 9 dB).
 const BURST_RATIO: f32 = 8.0;
-/// The sync word is looked for in this many bits after the detected start of a burst.
-const START_SLACK: usize = 14;
+/// The sync word is looked for in this many bits after the detected start of a burst. Some phones
+/// send a bare carrier for 25 µs before the packet, and a strong one is noticed even earlier.
+const START_SLACK: usize = 48;
+/// Mean phase advance over a bit, without sign, above which there can't be a sync word: a packet
+/// has about 0.8 rad, noise and Wi-Fi 1.6.
+const MAX_ADVANCE: f32 = 1.3;
 
 /// LAP of the general inquiry ("which devices are there?").
 pub const LAP_INQUIRY: u32 = 0x9E8B33;
@@ -44,8 +50,10 @@ const PN: u64 = 0x8384_8D96_BBCC_54FC;
 const GENERATOR: u64 = 0o260534236651;
 
 /// Remainder of the 64-bit word divided by the code's generator: 0 for a code word.
-fn syndrome(mut w: u64) -> u64 {
-    for i in (34..64).rev() {
+const fn syndrome(mut w: u64) -> u64 {
+    let mut i = 64;
+    while i > 34 {
+        i -= 1;
         if (w >> i) & 1 == 1 {
             w ^= GENERATOR << (i - 34);
         }
@@ -64,20 +72,33 @@ pub fn sync_word(lap: u32) -> u64 {
     (info | syndrome(info)) ^ PN
 }
 
+/// The syndromes of single wrong bits.
+const ONE_BIT: [u64; 64] = {
+    let mut t = [0; 64];
+    let mut i = 0;
+    while i < 64 {
+        t[i] = syndrome(1 << i);
+        i += 1;
+    }
+    t
+};
+
 /// LAP of a received sync word with at most one wrong bit.
 fn lap_of(word: u64) -> Option<(u32, u8)> {
-    let barker_ok = |w: u64| {
-        let lap_msb = (w >> 57) & 1;
-        (w >> 58) == if lap_msb == 1 { 0b010011 } else { 0b101100 }
-    };
+    // the last 7 bits are one of two complementary patterns: rules out most words at once
+    let off = ((word >> 57) as u32 ^ 0b1011000).count_ones();
+    if (2..=5).contains(&off) {
+        return None;
+    }
     let s = syndrome(word ^ PN);
     let (w, errors) = if s == 0 {
         (word, 0)
     } else {
-        let bit = (0..64).find(|&i| syndrome(1 << i) == s)?;
+        let bit = ONE_BIT.iter().position(|&b| b == s)?;
         (word ^ (1 << bit), 1)
     };
-    barker_ok(w).then_some((((w >> 34) & 0xFF_FFFF) as u32, errors))
+    let end = w >> 57;
+    (end == 0b1011000 || end == 0b0100111).then_some((((w >> 34) & 0xFF_FFFF) as u32, errors))
 }
 
 #[derive(Clone, Debug)]
@@ -141,35 +162,51 @@ impl ClassicReceiver {
         channel as i32 - (CHANNELS / 2) as i32
     }
 
-    /// Processes 20 MS/s samples and appends the packets found.
-    pub fn process(&mut self, x: &[C32], out: &mut Vec<ClassicPacket>) {
+    /// Splits 20 MS/s samples into the channels.
+    fn filter_bank(&mut self, x: &[C32]) {
         self.x.extend_from_slice(x);
-        let mut at = 0;
-        let mut f = [C32::new(0.0, 0.0); CHANNELS];
-        while at + TAPS <= self.x.len() {
-            // fold the windowed samples onto 20 points: the FFT of that is one sample per channel
-            f.fill(C32::new(0.0, 0.0));
-            let w = &self.x[at..at + TAPS];
-            for (x, h) in w
-                .chunks_exact(CHANNELS)
-                .zip(self.taps.chunks_exact(CHANNELS))
-            {
-                for i in 0..CHANNELS {
-                    f[i] += x[i] * h[i];
+        let hops = (self.x.len() + HOP).saturating_sub(TAPS) / HOP;
+        let at = hops * HOP;
+        for y in &mut self.y {
+            y.reserve(hops);
+        }
+        // Fold the windowed samples of each hop onto 20 points: the FFT of that is one sample per
+        // channel. Some hops go through each step together: faster, and still inside the cache.
+        let mut f = [C32::new(0.0, 0.0); BATCH * CHANNELS];
+        for first in (0..hops).step_by(BATCH) {
+            let n = BATCH.min(hops - first);
+            for (hop, f) in f.chunks_exact_mut(CHANNELS).take(n).enumerate() {
+                let w: &[C32; TAPS] = self.x[(first + hop) * HOP..][..TAPS].try_into().unwrap();
+                for (i, f) in f.iter_mut().enumerate() {
+                    let (mut re, mut im) = (0.0, 0.0);
+                    for k in 0..TAPS / CHANNELS {
+                        let h = self.taps[i + k * CHANNELS];
+                        re += w[i + k * CHANNELS].re * h;
+                        im += w[i + k * CHANNELS].im * h;
+                    }
+                    *f = C32::new(re, im);
                 }
             }
-            self.fft.process_with_scratch(&mut f, &mut self.scratch);
+            let f = &mut f[..n * CHANNELS];
+            self.fft.process_with_scratch(f, &mut self.scratch);
             // each hop is half an FFT length: odd bins turn by 180° per hop
-            let odd = self.hops & 1 == 1;
-            for (k, v) in f.iter().enumerate() {
-                let v = if odd && k & 1 == 1 { -v } else { *v };
-                self.y[(k + CHANNELS / 2) % CHANNELS].push(v);
+            for (hop, f) in f.chunks_exact_mut(CHANNELS).enumerate() {
+                if (self.hops + (first + hop) as u64) & 1 == 1 {
+                    f.iter_mut().skip(1).step_by(2).for_each(|v| *v = -*v);
+                }
             }
-            self.hops += 1;
-            at += HOP;
+            for k in 0..CHANNELS {
+                self.y[(k + CHANNELS / 2) % CHANNELS]
+                    .extend((0..n).map(|hop| f[hop * CHANNELS + k]));
+            }
         }
+        self.hops += hops as u64;
         self.x.drain(..at);
+    }
 
+    /// Processes 20 MS/s samples and appends the packets found.
+    pub fn process(&mut self, x: &[C32], out: &mut Vec<ClassicPacket>) {
+        self.filter_bank(x);
         let from = out.len();
         for ch in 0..CHANNELS {
             self.scan_channel(ch, out);
@@ -251,10 +288,23 @@ impl ClassicReceiver {
             .windows(FINE + 1)
             .map(|w| (w[FINE] * w[0].conj()).arg())
             .collect();
-        let mut best: Option<(u32, usize, u32, f32)> = None; // errors, start, LAP, offset
+        // errors, clearness of the bits, start, LAP, frequency offset
+        let mut best: Option<(u32, f32, usize, u32, f32)> = None;
+        // sum of |v| over the 64 bits, for each of the bit timings, moved along bit by bit
+        let mut advance = [0f32; FINE];
         for s in 0..START_SLACK * FINE {
-            if s + 64 * FINE > v.len() {
+            let done = best.is_some_and(|b| b.0 == 0 && s > b.2 + 2 * FINE);
+            if done || s + 64 * FINE > v.len() {
                 break;
+            }
+            let sum = &mut advance[s % FINE];
+            if s < FINE {
+                *sum = (0..64).map(|b| v[s + b * FINE].abs()).sum();
+            } else {
+                *sum += v[s + 63 * FINE].abs() - v[s - FINE].abs();
+            }
+            if *sum > 64.0 * MAX_ADVANCE {
+                continue;
             }
             let at = |b: usize| v[s + b * FINE];
             // Sync words hold about as many ones as zeros, so their mean is the frequency error
@@ -270,20 +320,26 @@ impl ClassicReceiver {
                     .filter(|h| h.0 <= 7),
             };
             if let Some((e, lap)) = hit {
-                if best.is_none_or(|b| e < b.0) {
-                    best = Some((e, s, lap, c));
+                // several timings fit: the clearest bits are in the middle of these
+                let clear = (0..64).map(|b| (at(b) - c).abs()).sum::<f32>();
+                if best.is_none_or(|b| e < b.0 || e == b.0 && clear > b.1) {
+                    best = Some((e, clear, s, lap, c));
                 }
             }
         }
-        let (errors, s, lap, c) = best?;
+        let (errors, _, s, lap, c) = best?;
         if errors == 0 && !self.known.iter().any(|k| k.0 == lap) {
             if self.known.len() >= 64 {
                 self.known.remove(0);
             }
             self.known.push((lap, sync_word(lap)));
         }
+        // From the preamble's 4 bits before the sync word on: what came before is not the packet.
+        // Nor is what comes after the longest possible one, when Wi-Fi follows without a gap.
+        let dur_us = (to - from) as f32 / SPS as f32 - s as f32 / FINE as f32 + 4.0;
+        let dur_us = dur_us.min(LONGEST_US);
         // header: each bit three times, after the 4 trailer bits
-        let long_enough = to - from >= 100 * SPS && s + NEED_BITS * FINE - 4 * FINE <= v.len();
+        let long_enough = dur_us >= 110.0 && s + NEED_BITS * FINE - 4 * FINE <= v.len();
         let header = long_enough.then(|| {
             (0..18).fold(0u32, |h, b| {
                 let m: f32 = (0..3).map(|r| v[s + (68 + 3 * b + r) * FINE] - c).sum();
@@ -298,7 +354,7 @@ impl ClassicReceiver {
             lap,
             header,
             rssi_db: 10.0 * power.max(1e-20).log10(),
-            dur_us: (to - from) as f32 / SPS as f32,
+            dur_us,
         })
     }
 }
@@ -376,15 +432,22 @@ fn packet_type(data: u32) -> u8 {
     ((data >> 3) & 15) as u8
 }
 
+/// Bursts shorter than this, as measured, are access code and header without payload (126 µs); the
+/// shortest packet with a payload is 171 µs.
+pub const BARE_US: f32 = 150.0;
+
+/// The longest packet, 5 slots.
+const LONGEST_US: f32 = 2871.0;
+
 /// Can a packet of this type last this long? NULL and POLL are access code and header alone,
 /// 126 µs; the others have a payload of up to 1, 3 (types 10–13) or 5 slots.
 fn plausible(kind: u8, dur_us: f32) -> bool {
     match kind {
-        0 | 1 => dur_us < 148.0,
+        0 | 1 => dur_us < BARE_US,
         2 => (340.0..400.0).contains(&dur_us),
-        3..=9 => (148.0..420.0).contains(&dur_us),
-        10..=13 => (148.0..1700.0).contains(&dur_us),
-        _ => dur_us >= 148.0,
+        3..=9 => (BARE_US..420.0).contains(&dur_us),
+        10..=13 => (BARE_US..1700.0).contains(&dur_us),
+        _ => dur_us >= BARE_US,
     }
 }
 
@@ -461,7 +524,7 @@ impl Piconet {
         }
         self.ref_us = p.t_us;
         self.phases
-            .sort_by_key(|f| std::cmp::Reverse((f.hits, f.fits)));
+            .sort_by_key(|f| std::cmp::Reverse((f.fits, f.hits)));
         // Several misses in a row: the first header was damaged, so every phase started from a wrong
         // UAP, or samples were lost and the slots no longer add up. Start again.
         let (data, check) = read(self.phases[0].clk);
@@ -489,14 +552,16 @@ impl Piconet {
 
     /// Does one clock phase stand out?
     ///
-    /// Checksum and whitening are both linear, so the phase 32 slots away from the right one always
-    /// passes too, with another UAP and other packet types (POLL and DM1 swap places, for example).
-    /// The packet lengths decide between these two.
+    /// The checksum alone can't tell: checksum and whitening are both linear, so the phase 32 slots
+    /// away from the right one always passes too, and on an idle link, polled in the same slot of
+    /// the cycle every time, all phases do. Each gives other packet types, though (POLL and DM1 swap
+    /// places, for example), and those have to go with the packets' lengths.
+    /// A link that never leaves its slot can stay undecided even so.
     fn locked(&self) -> bool {
-        let Some([a, b, c]) = self.phases.first_chunk::<3>() else {
+        let Some([a, b]) = self.phases.first_chunk::<2>() else {
             return false;
         };
-        a.hits >= 6 && a.hits >= c.hits + 4 && a.fits >= b.fits + 3
+        a.fits >= 6 && a.fits >= b.fits + 4
     }
 }
 
@@ -530,6 +595,8 @@ pub mod tests {
     }
 
     /// Packets of one piconet on random channels at 20 MS/s: access code, header, random payload.
+    /// As a strong phone sends them: with a carrier rising for 8 µs and steady for 20 before the
+    /// packet.
     pub fn piconet_signal(lap: u32, uap: u8, clk0: u8, packets: usize, snr_db: f32) -> Vec<C32> {
         let mut seed = 12345u64;
         let mut rnd = move || {
@@ -544,20 +611,21 @@ pub mod tests {
         for i in 0..packets {
             let clk = (clk0 as usize + 3 * i) as u8 & 63;
             let sync = sync_word(lap);
-            let mut bits: Vec<u8> = Vec::new();
+            // 2 = carrier without modulation
+            let mut bits = vec![2u8; 28];
             let first = (sync & 1) as u8;
             bits.extend([first, first ^ 1, first, first ^ 1]);
             bits.extend((0..64).map(|b| ((sync >> b) & 1) as u8));
             let last = (sync >> 63) as u8;
             bits.extend([last ^ 1, last, last ^ 1, last]);
-            // LT_ADDR 1; DH1, and every third packet a POLL (header only)
-            let poll = i % 3 == 0;
-            let data = 1 | (if poll { 1 } else { 4 } << 3) | ((i as u32 & 1) << 8);
+            // LT_ADDR 1; POLL (header only), DH1 and DH3 in turn
+            let (kind, payload) = [(1, 0), (4, 200), (11, 1300)][i % 3];
+            let data = 1 | (kind << 3) | ((i as u32 & 1) << 8);
             let head = (data | (hec(data, uap) as u32) << 10) ^ header_whitening(clk);
             for b in 0..18 {
                 bits.extend([((head >> b) & 1) as u8; 3]);
             }
-            bits.extend((0..if poll { 0 } else { 200 }).map(|_| (rnd() & 1) as u8));
+            bits.extend((0..payload).map(|_| (rnd() & 1) as u8));
             let ch = 2 + rnd() % 16;
             let f0 = (ClassicReceiver::offset_mhz(ch as usize) as f32 + 0.02) / 20.0;
             let (mut ph, mut dev) = (0f32, 0f32);
@@ -566,10 +634,11 @@ pub mod tests {
                 .take(bits.len() * 20)
                 .enumerate()
             {
-                let b = if bits[k / 20] == 1 { 1.0 } else { -1.0 };
+                let b = [-1.0, 1.0, 0.0][bits[k / 20] as usize];
+                let level = if k < 160 { 0.01 } else { 0.2 };
                 dev += (b - dev) * 0.15; // roughly the Gaussian filter
                 ph += std::f32::consts::TAU * (f0 + dev * 0.16 / 20.0);
-                *o = C32::from_polar(0.2, ph % std::f32::consts::TAU);
+                *o = C32::from_polar(level, ph % std::f32::consts::TAU);
             }
         }
         let sigma = 0.2 * 10f32.powf(-snr_db / 20.0) / 2f32.sqrt();
@@ -599,7 +668,15 @@ pub mod tests {
         let heads: Vec<_> = out.iter().filter_map(|p| net.add(p)).collect();
         assert_eq!(net.uap(), Some(0x5E));
         assert!(heads.len() > 15, "{} headers", heads.len());
-        assert!(heads.iter().all(|&kind| kind == 1 || kind == 4));
+        for (i, p) in out.iter().enumerate().filter(|_| out.len() == 40) {
+            let want = [126.0, 326.0, 1426.0][i % 3];
+            assert!(
+                (p.dur_us - want).abs() < 14.0,
+                "{} µs, not {want}",
+                p.dur_us
+            );
+        }
+        assert!(heads.iter().all(|&kind| [1, 4, 11].contains(&kind)));
     }
 
     #[test]
@@ -612,7 +689,7 @@ pub mod tests {
         let kinds: Vec<_> = out.iter().map(|p| net.add(p)).collect();
         assert_eq!(net.uap(), Some(0x5E));
         assert!(
-            kinds.iter().flatten().all(|&k| k == 1 || k == 4),
+            kinds.iter().flatten().all(|&k| [1, 4, 11].contains(&k)),
             "{kinds:?}"
         );
         assert!(kinds[45..].iter().flatten().count() >= 8, "{kinds:?}");
@@ -628,6 +705,62 @@ pub mod tests {
             rx.process(&x, &mut out);
         }
         assert!(out.is_empty(), "{out:?}");
+    }
+
+    /// cargo test --release classic_speed -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn classic_speed() {
+        let x = piconet_signal(0x3A5C71, 0x5E, 23, 530, 8.0);
+        let secs = x.len() as f64 / 20e6;
+        let mut rx = ClassicReceiver::new();
+        let mut out = Vec::new();
+        let t0 = std::time::Instant::now();
+        for b in x.chunks(131_072) {
+            rx.process(b, &mut out);
+        }
+        let took = t0.elapsed().as_secs_f64();
+        eprintln!("load {:.0} %, {} packets", 100.0 * took / secs, out.len());
+    }
+
+    /// An idle link: the master polls in the same slot of the 64-slot cycle every time, the slave
+    /// answers in the next one. The checksum fits every clock phase then; the types don't.
+    #[test]
+    fn idle_connection() {
+        let (lap, uap) = (0x3A5C71, 0x5E);
+        let mut net = Piconet::new();
+        let mut kinds = Vec::new();
+        for i in 0..40 {
+            for (clk, kind) in [(20u8, 1u32), (21, 0)] {
+                let data = 1 | kind << 3;
+                let slot = i * 64 + clk as i64;
+                kinds.extend(net.add(&ClassicPacket {
+                    t_us: slot as f64 * 625.0,
+                    channel: 3,
+                    lap,
+                    header: Some((data | (hec(data, uap) as u32) << 10) ^ header_whitening(clk)),
+                    rssi_db: -40.0,
+                    dur_us: 128.0,
+                }));
+            }
+        }
+        // four clock phases fit such a link perfectly, so nothing may be claimed
+        assert_eq!(net.uap(), None);
+        assert!(kinds.is_empty());
+        // polls in other slots settle it
+        for i in 0..12 {
+            let clk = (20 + 5 * i) as u8 & 63;
+            let data = 1 | 1 << 3;
+            net.add(&ClassicPacket {
+                t_us: (40 * 64 + 20 + 5 * i) as f64 * 625.0,
+                channel: 3,
+                lap,
+                header: Some((data | (hec(data, uap) as u32) << 10) ^ header_whitening(clk)),
+                rssi_db: -40.0,
+                dur_us: 128.0,
+            });
+        }
+        assert_eq!(net.uap(), Some(uap));
     }
 
     /// RFA_BLE=recording.cs8 cargo test --release classic_recording -- --ignored --nocapture
